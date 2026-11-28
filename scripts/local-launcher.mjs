@@ -3,6 +3,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 
 const home = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(await fs.readFile(path.join(home, 'local-settings.json'), 'utf8'));
@@ -15,29 +16,57 @@ async function removeAccountAutostart() {
   await fs.rm(target, { force: true });
 }
 
-async function startAccountAgent() {
-  const stateDir = path.join(config.dataDir, 'account');
+const accountRoot = path.join(config.dataDir, 'account');
+function workbenchOrigin(value) {
+  const url = new URL(value);
+  if (url.origin !== value || url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Use an HTTPS Workbench origin or a local loopback address');
+  return url.origin;
+}
+async function accountDirectory(account, origin) {
+  if (origin) {
+    origin = workbenchOrigin(origin);
+    try { if (await account.accountWorkbenchOrigin(accountRoot) === origin) return accountRoot; }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+    return path.join(accountRoot, 'profiles', createHash('sha256').update(origin).digest('hex'));
+  }
+  try { await fs.access(path.join(accountRoot, 'linked-account.json')); return accountRoot; }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  const base = path.join(accountRoot, 'profiles');
+  const entries = await fs.readdir(base, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  const linked = [];
+  for (const entry of entries) if (entry.isDirectory()) {
+    const dir = path.join(base, entry.name);
+    try { await fs.access(path.join(dir, 'linked-account.json')); linked.push(dir); }
+    catch (error) { if (error.code !== 'ENOENT') throw error; }
+  }
+  if (linked.length > 1) throw new Error('Choose an account with --workbench URL.');
+  return linked[0] || accountRoot;
+}
+async function startAccountAgent(stateDir, origin) {
   try { await fs.access(path.join(stateDir, 'linked-account.json')); } catch { throw new Error('This installation is not linked. Choose Link a computer in the Workbench first.'); }
   const log = await fs.open(path.join(stateDir, 'computer.log'), 'a', 0o600);
   try {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'account-run'], { detached: true, stdio: ['ignore', log.fd, log.fd], windowsHide: true });
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'account-run', '--workbench', origin], { detached: true, stdio: ['ignore', log.fd, log.fd], windowsHide: true });
     child.unref();
   } finally { await log.close(); }
 }
 if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js'));
-  const stateDir = path.join(config.dataDir, 'account');
+  const at = args.indexOf('--workbench');
+  if (at >= 0 && !args[at + 1]) throw new Error('Provide a Workbench URL after --workbench.');
+  let stateDir = command === 'protocol-link' || command === 'account-autostart' ? accountRoot : await accountDirectory(account, at >= 0 ? args[at + 1] : undefined);
   if (command === 'protocol-link') {
     const link = new URL(args[0] || '');
     const workbench = link.searchParams.get('workbench');
     if (link.protocol !== 'devint:' || !['link', 'connect'].includes(link.hostname) || link.pathname || link.hash || [...link.searchParams.keys()].some(key => !['workbench', 'computer'].includes(key)) || link.searchParams.getAll('workbench').length !== 1 || !workbench) throw new Error('Invalid computer link. Start again in the Workbench.');
     const destination = new URL(workbench);
     if (destination.origin !== workbench || destination.username || destination.password || (destination.protocol !== 'https:' && !(destination.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(destination.hostname)))) throw new Error('Invalid Workbench address. Start again in the Workbench.');
+    stateDir = await accountDirectory(account, destination.origin);
     if (link.hostname === 'connect') {
       if (link.searchParams.getAll('computer').length !== 1) throw new Error('Choose a linked computer in the Workbench.');
       const identity = await account.accountComputerIdentity(stateDir);
       if (identity.origin !== destination.origin || identity.computerId !== link.searchParams.get('computer')) throw new Error('This is a different linked computer. Start DI on the selected computer.');
-      await startAccountAgent();
+      await startAccountAgent(stateDir, destination.origin);
       console.log('Connecting this computer.');
       process.exit(0);
     }
@@ -51,7 +80,7 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
   } else if (command === 'link') {
     const at = args.indexOf('--workbench');
     if (at < 0 || !args[at + 1]) throw new Error('Start linking in your Workbench and run the displayed command on this computer');
-    if (await account.prepareComputerLink(stateDir, args[at + 1]) === 'linked') { console.log('This computer is already linked. Connect it from the Workbench when needed.'); process.exit(0); }
+    if (await account.prepareComputerLink(stateDir, workbenchOrigin(args[at + 1])) === 'linked') { console.log('This computer is already linked. Connect it from the Workbench when needed.'); process.exit(0); }
     await account.linkComputer(stateDir, args[at + 1], url => { const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }); opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref(); });
   } else if (command === 'unlink-local') { await account.forgetLocalComputer(stateDir); console.log('Removed this installation’s local link. Its account association must be unlinked in the Workbench.'); }
   else if (command === 'account-status') await account.computerHeartbeat(stateDir);
@@ -82,7 +111,7 @@ if (!commands[command]) {
   process.exit(command === 'help' ? 0 : 2);
 }
 const executable = process.execPath;
-const forwardedArgs = command === 'open' ? args.filter(arg => arg !== '--local') : args;
+const forwardedArgs = command === 'open' ? args.filter((arg, index) => arg !== '--local' && arg !== '--workbench' && args[index - 1] !== '--workbench') : args;
 const defaults = ['--repo-path', config.repoPath, '--project', config.project, '--data-dir', config.dataDir, '--retain', String(config.retain), '--port', String(config.port)];
 const argv = command === 'oss-evidence' || command === 'joern-build'
   ? [path.join(home, 'scripts', 'run-oss-understanding.mjs'), ...args, '--repo-path', config.repoPath, '--project', config.project,
@@ -95,7 +124,8 @@ if (command === 'open') {
   if (!args.includes('--local')) {
     try {
       const account = await import(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js'));
-      const origin = await account.accountWorkbenchOrigin(path.join(config.dataDir, 'account'));
+      const at = args.indexOf('--workbench');
+      const origin = await account.accountWorkbenchOrigin(await accountDirectory(account, at >= 0 ? args[at + 1] : undefined));
       const response = await fetch(new URL('/health', origin), { signal: AbortSignal.timeout(3000) });
       if (response.ok) {
         const url = new URL('/account', origin).href;
