@@ -214,7 +214,7 @@ export function createDevelopmentIntelligenceServer() {
       res.writeHead(200, htmlHeaders()); res.end(renderAbout()); return;
     }
     if (requestUrl.pathname === '/account' && req.method === 'GET') {
-      try { const branchHost = process.env.VERCEL_BRANCH_URL?.trim(); const origin = branchHost ? `https://${branchHost}` : accountOrigin(req); const page = renderAccountWorkbench(process.env.CLERK_PUBLISHABLE_KEY?.trim() ?? '', origin); res.writeHead(200, htmlHeaders()); res.end(page); }
+      try { const branchHost = process.env.VERCEL_ENV === 'production' ? undefined : process.env.VERCEL_BRANCH_URL?.trim(); const origin = branchHost ? `https://${branchHost}` : accountOrigin(req); const page = renderAccountWorkbench(process.env.CLERK_PUBLISHABLE_KEY?.trim() ?? '', origin); res.writeHead(200, htmlHeaders()); res.end(page); }
       catch { json(res, 503, { error: 'Account sign-in is not configured' }); }
       return;
     }
