@@ -1,24 +1,39 @@
-# Product direction
+# Product direction — revision-bound implementation context
+
+**Documentation authority:** [DI Product Vision and Principles](https://docs.google.com/document/d/1BmHkf7Hz2CatjbvMUtui-0BS1V9zVliEgYVNAzYGKAk/edit) and its [public product-version roadmap](https://pyralisholdings.atlassian.net/wiki/spaces/PYPH/pages/4128770) own durable product vision, intended outcomes, future milestone scope, and acceptance meaning. This Git document records the currently described product interfaces, implementation boundaries and technical improvement context for the source revision that contains it; it is **not a competing product roadmap**. The [documentation and evidence guide](https://pyralisholdings.atlassian.net/wiki/spaces/PYPH/pages/4030466) defines how immutable source, CI and provider observations establish implemented truth.
 
 ## Identity
 
 Development Intelligence is the **evidence layer for software development**.
 
-It turns exact Git revisions and bounded technical observations into one inspectable model of what a software project contains, how its parts connect, what changed, what remains uncertain, and whether important representations agree. Integrated owner products consume that intelligence through stable service contracts; agents use MCP directly; the Workbench remains a direct specialist surface for inspection, diagnostics, and independent verification.
+It turns exact Git revisions and bounded technical observations into one inspectable model of what a software project contains, how its parts connect, what changed, what remains uncertain, and whether important representations agree. People use the account-centered Workbench, local CLI and installed computers; agents and integrated products use service and MCP contracts over that same intelligence.
 
 The graph is the internal model, not the product identity. The product outcome is faster, more trustworthy understanding before a person or agent decides or changes anything.
+
+The product works graph-first: source producers build reusable nodes, relationships, values and provenance before questions arrive. Shared language interpretation selects subjects, scope, relationship direction and constraints over that knowledge; graph operations and evidence compose the answer. Do not create routes for particular wording, questions or repositories. Repository-wide orientation is a graph scope, not a separate question system. The local CLI, Workbench, visualization and MCP expose this same understanding for human and agent use.
+
+The roadmap's 0.1.0 experience direction describes a configurable graph-led workspace, one question surface, retained source targets and connected comparisons, account and device settings, and recovery. It is an intended user journey under refinement, not a claim that these features are already implemented by this revision.
 
 ## Who it is for
 
 Development Intelligence is built first for a solo software owner working with coding agents across many repositories, languages, revisions, providers, and long-running product histories.
 
-Its quality bar is enterprise-grade evidence discipline—exact revision identity, explicit coverage, bounded credentials, deterministic accepted history, inspectable uncertainty, and reproducible release proof—without making teams, organizational administration, or process governance a prerequisite. Team capability may be added later when it directly improves the solo-owner repository experience; it is not a current product promise.
+Its quality bar is enterprise-grade evidence discipline—exact revision identity for committed states, explicit content identity for local working files, coverage, bounded credentials, deterministic accepted history, inspectable uncertainty, and reproducible release proof—without making teams, organizational administration, or process governance a prerequisite. Team capability may be added later when it directly improves the solo-owner repository experience; it is not a current product promise.
+
+## Account and graph journey
+
+A DI account retains projects, integration connections, graph definitions and Workbench layout preferences even when a linked computer is offline. The hosted Workbench and installed Linux and Windows clients share this account. Graph name, source, build location, storage location, query service and update policy are separate choices; snapshots are the default and `working` has no special policy meaning. A query service accesses a selected saved graph through an available connection to its store; changing that service does not itself rebuild the graph. The user may select local folders or connected repository revisions, and inspect availability before opening a stored graph.
+
+The Workbench is one configurable workspace beneath a top bar for account and global controls and above a compact status and notification rail. Its default arrangement can use left, center, right and bottom regions, but those positions do not determine what a panel may contain. A panel is a resizable region whose active tab fills it; workspace tabs can move between panels or form a new region. A tab owns its content and investigation context, so moving or hiding it preserves its work. Layouts follow the account, and moving, resizing, closing and reopening tabs should work with pointer and keyboard. The top menu selects the project; its available graphs are a workspace tab. Graph views, questions, evidence, files and activity follow the same model. One project and one active graph investigation are loaded at a time; switching either replaces that investigation. Graph exploration, questions, audit, changes and parity are views and operations over the same selected intelligence.
+
+The account remembers a computer separately from its connection. Sign-in links the installation; a person explicitly starts it when needed, pauses without unlinking, and may reconnect an active session after an interruption. Unlinking revokes access and leaves a clear path to link the installation again. Availability is checked on request or when an operation needs it, not by an idle connection polling loop. Account and connection controls remain accessible without displacing the workspace. GitHub sign-in should carry the user's GitHub identity forward to repository selection; additional repository authorization is requested only where required.
 
 ## The job it owns
 
 Development Intelligence helps answer:
 
 - What exists in this exact revision?
+- What exists in the current local files, including changes not yet committed?
 - How are code, product concepts, routes, APIs, tools, providers, UI representations, and technical evidence connected?
 - What changed between accepted, proposed, historical, and working states?
 - Where is the evidence complete, partial, unsupported, skipped, failed, candidate, or unresolved?
@@ -32,16 +47,16 @@ It is most valuable when an agent or owner must reason across a repository witho
 Development Intelligence is a standalone evidence service with one canonical intelligence model and multiple clients:
 
 - **MCP / service contracts** — the canonical programmatic integration surface for project, revision, graph, code, architecture, coverage, evidence, change, parity, and assessment intelligence.
-- **Workbench** — the direct specialist human surface for engine development, diagnostics, deep inspection, debugging, and independent verification.
-- **AI Systems Control** — the canonical integrated owner-facing product for routine use of Development Intelligence alongside other specialist development systems. ASC is a separate product and deployment; it consumes DI capabilities without owning DI graph/evidence semantics.
+- **Workbench** — the account-centered home for projects, connected computers, graph configuration, investigation and visual exploration.
+- **AI Systems Control and other integrations** — separate products may consume DI capabilities without owning DI graph/evidence semantics or replacing the DI Workbench.
 
-These surfaces must not create separate truth. Capabilities that ASC or another client presents should come from Development Intelligence contracts rather than reimplementing intelligence logic outside DI. The Workbench remains supported until integrated clients demonstrate equivalent or intentionally improved access to the relevant capability.
+These surfaces must not create separate truth. Capabilities that ASC or another client presents should come from Development Intelligence contracts rather than reimplementing intelligence logic outside DI. The Workbench is a first-class DI experience alongside CLI and MCP.
 
 Each inspected project remains autonomous:
 
 - Git/source owns implementation truth.
 - The project owns product intent and project-specific architecture rules.
-- Development Intelligence keeps the current accepted semantic authority needed to understand the project now; historical semantic interpretation is reconstructed from exact Git revisions when an audit asks for it rather than accumulated as a parallel archive.
+- Development Intelligence rebuilds semantic understanding from the exact selected source graph. Historical interpretation is reconstructed by inspecting that historical Git revision, never replayed as authority over today's code.
 - Development Intelligence owns its generic graph model, analyzers, evidence discipline, and query contracts.
 - Runtime observations, external analyzers, and technical sources may contribute evidence but never become hidden authorities.
 
@@ -54,9 +69,10 @@ Each inspected project remains autonomous:
 5. **Uncertainty stays visible.** Candidate, unresolved, unavailable, partial, and conflicting evidence are valid outcomes.
 6. **Clients share capability contracts.** MCP, the Workbench, AI Systems Control, and future clients must not drift into separate intelligence backends or duplicate DI semantics.
 7. **Projects keep their meaning.** Generic analysis may understand technologies and explicit source-adjacent declarations; it may not invent product intent or branch on project identity.
-8. **Current truth is durable; history is reconstructable.** DI canonical persistence owns the current accepted semantic authority, Git owns immutable source/history, and service caches, transition reviews, and checkouts are disposable once they no longer serve current truth.
+8. **Current truth is reconstructed; history is selected.** DI's present code and semantic understanding comes from the exact inspected graph; Git owns immutable history. Optional review/release records remain separate decisions, not an input to current technical truth. Caches, indexes and checkouts are disposable.
 9. **Observation is bounded.** Repository, runtime, and technical-source access is allowlisted, read-only, credential-safe, and explicit.
 10. **Complexity must earn permanence.** New persistence, providers, abstractions, team concepts, or workflow controls must improve trustworthy understanding enough to justify their carrying cost.
+11. **Exact questions have reproducible answers.** The same normalized query, scope, source revision, analyzer version, and relevant configuration must produce the same conclusion and evidence regardless of agent or date. A changed answer must be attributable to changed source/input or a versioned analyzer improvement. Determinism does not turn heuristics into facts: supported, inferred, candidate, and unknown conclusions remain explicitly distinct.
 
 ## What Development Intelligence is not
 
@@ -73,16 +89,16 @@ Development Intelligence is not:
 
 These are product boundaries, not temporary omissions. Integrations may connect these systems, but Development Intelligence should not absorb their authority.
 
-## Current truth
+## Described v2.9.0 production capabilities (verify deployed identity)
 
-As of release **v2.9.0**, the production service at `https://devint.cardforges.com` provides:
+The following is this repository document's account of release **v2.9.0** at `https://devint.cardforges.com`, not a fresh provider observation or a claim that all newer Preview capabilities have shipped. Establish current production truth from its actual deployed revision, runtime capability schema and provider checks. This source-revision context describes:
 
 - one schema-v2 intrinsic graph with semantic, structural, and representation layers;
 - exact Git revision resolution for commits, branches, tags, and explicit pull-request head/base/result identities;
 - accepted/working/candidate graph lifecycle with deterministic Git-owned semantic checkpoints;
 - graph search, grouped multi-query search, relationship tracing, exact-revision source search/snippets, architecture, coverage, evidence, change, parity, caller-owned Parity Contract evaluation, and deterministic evidence-backed assessment;
 - a human Workbench and modern MCP `2026-07-28` surface over the same intelligence;
-- shared Claim/Proof, Capability Realization, and audit-finding projections through `query_intelligence` and the Workbench, without creating a second graph authority;
+- a shared language-to-graph filter through `investigate`, ordinary `query_intelligence` questions and the Workbench; explicit realization expectations retain their assessment projection over the same graph;
 - TypeScript/JavaScript, C#, Java, Python, CSS, structured-text, and Unity serialized/configuration analysis at the precision disclosed by `get_graph_schema`;
 - optional source-adjacent generic semantic declarations;
 - allowlisted runtime observations and generic bounded read-only HTTP technical sources, with provider-neutral normalized external evidence for generic JSON, deployment state, and database schema responses;
@@ -95,19 +111,19 @@ Current boundaries are equally important:
 
 - TypeScript/JavaScript has the deepest cross-file call intelligence; other language analyzers expose narrower, disclosed precision.
 - CSS structure is searchable, but component-to-selector usage is not inferred.
-- Runtime and configured technical-source observations do not automatically become accepted semantic topology.
-- Assessment results and caller-required realization facets are ephemeral projections; they are not accepted semantic topology or inferred product intent.
+- Runtime and configured technical-source observations retain their own provenance and do not rewrite source facts.
+- Assessment results and caller-required realization facets are ephemeral projections, not inferred product intent.
 - Source-adjacent declarations can state generic current semantics; Development Intelligence does not determine whether those semantics are desirable product intent.
 - Arbitrary external analyzers may contribute evidence only after a generic adapter contract exists; no plugin may dictate graph identity or lifecycle.
 - The service inspects and explains. It does not write inspected repositories or operate their providers.
 
 For mechanically current details, prefer the deployed `GET /health`, MCP tool schemas, `project_status`, `get_graph_schema`, DI canonical persistence/currentness, `package.json`, source, and CI over prose. Repository-local `.development-intelligence` files are legacy/self-test compatibility artifacts, not the semantic authority for inspected projects.
 
-## Direction
+## Implementation-facing improvement areas
 
-Development Intelligence should become more useful by increasing the **fidelity, reach, and efficiency of trustworthy project understanding**, not by accumulating unrelated agent powers.
+The durable cross-version product vision lives in Google Docs; milestone direction is described by the product roadmap. The following source-authored engineering themes explain the focus of this revision; they are neither an accepted product-version release plan nor proof of implementation. Improve **fidelity, reach, and efficiency of trustworthy project understanding**, rather than accumulate unrelated agent powers.
 
-The next durable improvements should come from five directions:
+Relevant technical improvement areas are:
 
 1. **Deeper technical fidelity.** Improve cross-file and cross-language relationships, framework/protocol understanding, evidence quality, ranking, and honest coverage where real repository questions expose gaps.
 2. **Stronger temporal intelligence.** Reconstruct and compare distant commits, PR proposals, accepted results, regressions, and architectural evolution on demand without turning those comparisons into a second storage authority.
@@ -139,7 +155,7 @@ It should be rejected, integrated externally, or kept project-owned when its pri
 
 ## Documentation authority
 
-This file owns Development Intelligence's product identity, direction, current product position, and enduring non-goals.
+The Google Docs Product Vision and Principles owns DI's durable product identity, cross-version vision and intended non-goals; the product roadmap describes milestone direction. This file is an exact-Git-revision technical context for current described interfaces, implementation design decisions, and constraints. The source and live provider/runtime evidence decide what truly runs at that revision; this document does not grant additional capabilities or override the adopted product vision.
 
 - `README.md` is the concise entry point and usage orientation.
 - `docs/architecture.md` owns system design, graph semantics, lifecycle, and technical boundaries.
@@ -150,4 +166,4 @@ This file owns Development Intelligence's product identity, direction, current p
 - `AGENTS.md` owns contributor/agent invariants.
 - Source, provider state, generated MCP schemas, deployed health, and Git history establish current implementation and operational fact when prose drifts.
 
-Update this document when product identity, intended direction, current capability boundaries, or enduring non-goals materially change. Do not use it as a changelog, task tracker, or speculative roadmap.
+Update the Google Docs product vision when product identity, intended direction or enduring product boundaries change; update the roadmap when milestone acceptance changes. Update this revision-bound document when the implementation's interfaces, verified capabilities, limitations or technical decisions change. Preserve immutable Git/release/provider evidence; do not use either document as a changelog, issue tracker, or substitute for measured runtime truth.

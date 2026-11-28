@@ -1,7 +1,5 @@
-import csharpRegistration from '@ast-grep/lang-csharp';
-import javaRegistration from '@ast-grep/lang-java';
-import pythonRegistration from '@ast-grep/lang-python';
-import { parse, registerDynamicLanguage, type SgNode } from '@ast-grep/napi';
+import { parse, type SgNode } from '@ast-grep/napi';
+import './treeSitterLanguages.js';
 import type { AnalyzeContext, AnalyzeResult } from '../model.js';
 import { observation, resolution } from '../model.js';
 import { stableHash } from '../../util/hash.js';
@@ -29,12 +27,6 @@ const LANGUAGE_BY_EXTENSION: Record<string, Language> = {
   '.java': 'java',
   '.py': 'python',
 };
-
-registerDynamicLanguage({
-  csharp: csharpRegistration,
-  java: javaRegistration,
-  python: pythonRegistration,
-});
 
 function safeIdentityPart(value: string): string {
   return value.replace(/[^a-zA-Z0-9_.@/\-[\]]+/gu, '_');
@@ -66,6 +58,24 @@ function nearestAncestorKind(node: SgNode, kinds: string[]): string | null {
     current = current.parent();
   }
   return null;
+}
+
+/**
+ * Python module bindings are source-declared names, not inferred runtime values.
+ * Only a single identifier assignment directly in module scope creates the
+ * unique declaration used for a local "from module import NAME" binding.
+ * Conditional, function/class-local, destructuring, chained and annotation-only
+ * forms are not promoted by this conservative source parser.
+ */
+function pythonModuleBinding(node: SgNode): string | null {
+  if (String(node.kind()) !== 'assignment') return null;
+  const parent = node.parent();
+  const container = String(parent?.kind()) === 'expression_statement' ? parent?.parent() : parent;
+  if (String(container?.kind()) !== 'module') return null;
+  const left = node.field('left');
+  const right = node.field('right');
+  if (!left || String(left.kind()) !== 'identifier' || !right || String(right.kind()) === 'assignment') return null;
+  return left.text().trim() || null;
 }
 
 function declarationFor(language: Language, node: SgNode): Declaration | null {
@@ -114,6 +124,10 @@ function declarationFor(language: Language, node: SgNode): Declaration | null {
     return null;
   }
 
+  if (syntaxKind === 'assignment') {
+    const binding = pythonModuleBinding(node);
+    return binding ? { kind: 'declaration', name: binding, opensScope: false, callable: false } : null;
+  }
   if (syntaxKind === 'class_definition' && name) return { kind: 'class', name, opensScope: true, callable: false };
   if (syntaxKind === 'function_definition' && name) {
     const ownerKind = nearestAncestorKind(node, ['class_definition', 'function_definition']);

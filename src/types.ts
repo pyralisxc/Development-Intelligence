@@ -1,7 +1,8 @@
 export type ProjectCredential =
   | { type: 'none' }
   | { type: 'token-env'; tokenEnv: string; username?: string }
-  | { type: 'github-app-env'; appIdEnv: string; privateKeyEnv: string; username?: string };
+  | { type: 'github-app-env'; appIdEnv: string; privateKeyEnv: string; username?: string }
+  | { type: 'github-app-bound'; binding: string };
 
 export interface RuntimeHeaderConfig {
   name: string;
@@ -40,6 +41,7 @@ export interface TechnicalEvidenceCorrelation {
 }
 
 export interface TechnicalEvidenceEnvelope {
+  sanitization: import('./intelligence/externalSanitization.js').RedactionSummary;
   source: {
     id: string;
     label: string;
@@ -129,6 +131,21 @@ export interface EvidenceRecord {
   value?: unknown;
 }
 
+/** A derived context membership. The subject and supporting relationships already exist in the graph. */
+export interface GraphFamilyMembership {
+  id: string;
+  roles: string[];
+  via: string[];
+}
+
+/** Producer identities enrich the same source subject without replacing it. */
+export interface GraphProducerContribution {
+  producer: string;
+  version: string;
+  symbol: string;
+  locator: string;
+}
+
 export interface GraphNode {
   id: string;
   sourceId: string;
@@ -137,14 +154,23 @@ export interface GraphNode {
   field?: string;
   name?: string;
   value: unknown;
-  raw: string;
+  /** Distinct captured source text; omitted when it only repeats name/value. */
+  raw?: string;
   tags?: string[];
   layer?: GraphNodeLayer;
   checkpoint?: boolean;
   evidenceIds?: string[];
+  contributions?: GraphProducerContribution[];
 }
 
 export type RelationshipStatus = 'resolved' | 'candidate' | 'unresolved';
+
+/** Producer or source-context evidence references entries in the owning relationship's evidence array. */
+export interface GraphEdgeEvidenceLayer {
+  strategy: string;
+  evidenceIndexes: number[];
+  evidenceIds?: string[];
+}
 
 export interface GraphEdge {
   id: string;
@@ -155,6 +181,7 @@ export interface GraphEdge {
   confidence: number | null;
   status: RelationshipStatus;
   evidence: string[];
+  evidenceLayers?: GraphEdgeEvidenceLayer[];
   layer?: GraphNodeLayer;
   checkpoint?: boolean;
   evidenceIds?: string[];
@@ -175,6 +202,9 @@ export interface ExplicitValueConflict {
   key: string;
   leftValue: unknown;
   rightValue: unknown;
+  /** Explicit same-claim reconciliation, not silent evidence deletion. */
+  resolution?: 'higher-source-proof-preferred' | 'contested';
+  preferredEvidenceIds?: string[];
 }
 
 export type GraphCoverageStatus = 'complete' | 'partial' | 'unsupported' | 'skipped' | 'failed';
@@ -182,6 +212,7 @@ export type GraphCoverageStatus = 'complete' | 'partial' | 'unsupported' | 'skip
 export interface GraphCoverageFile {
   path: string;
   status: GraphCoverageStatus;
+  contentSha256?: string;
   reason?: string;
 }
 
@@ -202,14 +233,29 @@ export interface GraphCoverage {
 
 export type GraphRole = 'A' | 'W' | 'B';
 
+export interface GraphRelationshipCoverage {
+  relationshipKind: string;
+  subjectId: string;
+  direction: 'inbound' | 'outbound';
+  complete: boolean;
+  allTargets?: boolean;
+  comparisonIds?: string[];
+  basis: string;
+  evidenceIds?: string[];
+}
+
+export const GRAPH_SCHEMA_VERSION = 2 as const;
+
 export interface IntelligenceGraph {
-  schemaVersion: 2;
+  schemaVersion: typeof GRAPH_SCHEMA_VERSION;
   analyzerVersion: string;
   graphId: string;
   project: string;
   role: GraphRole;
   createdAt: string;
   repositoryRevision: string | null;
+  /** Working copies have their own content identity; HEAD is context, not their revision. */
+  sourceState?: { kind: 'working-tree'; headRevision: string };
   sourceFingerprint: string | null;
   topologyFingerprint: string | null;
   evidenceFingerprint: string | null;
@@ -222,6 +268,20 @@ export interface IntelligenceGraph {
   unmatchedNodeIds: string[];
   unavailableSourceIds: string[];
   coverage?: GraphCoverage;
+  producerCoverage?: Array<{
+    producer: string;
+    state: 'complete' | 'partial' | 'failed';
+    version?: string;
+    indexSha256?: string;
+    documents?: number;
+    matchedDocuments?: number;
+    skippedDocuments?: number;
+    unindexedSourcePaths?: string[];
+    definitions?: number;
+    references?: number;
+    reason?: string;
+  }>;
+  relationshipCoverage?: GraphRelationshipCoverage[];
 }
 
 export interface GraphCheckpointSummary {
@@ -263,7 +323,7 @@ export type ResolutionStatus = RelationshipStatus;
 export type ParityScan = IntelligenceGraph;
 
 export type ParityExpectationRequirement = 'required' | 'forbidden';
-export type ParityExpectationResultStatus = 'satisfied' | 'missing' | 'forbidden-present' | 'unproven';
+export type ParityExpectationResultStatus = 'satisfied' | 'missing' | 'forbidden-present' | 'unproven' | 'not-applicable';
 
 export interface ParityEntityExpectation {
   id: string;
@@ -279,10 +339,34 @@ export interface ParityRelationshipExpectation {
   rationale?: string;
 }
 
+export interface ParityNodeSelector {
+  ids?: string[];
+  kinds?: string[];
+  layers?: GraphNodeLayer[];
+  sourceIds?: string[];
+}
+
+export interface ParityReachabilityPredicate {
+  id: string;
+  type: 'reachability';
+  from: ParityNodeSelector;
+  to: ParityNodeSelector;
+  requirement?: ParityExpectationRequirement;
+  quantifier?: 'any' | 'all';
+  direction?: 'outbound' | 'inbound';
+  relationshipKinds?: string[];
+  maxDepth?: number;
+  /** Caller-defined bounded source claim; not repository-wide negative proof. */
+  scopeSourceIds?: string[];
+  rationale?: string;
+  originalClaim?: string;
+}
+
 export interface ParityContract {
   version: 1;
   name?: string;
   description?: string;
   entities?: ParityEntityExpectation[];
   relationships?: ParityRelationshipExpectation[];
+  predicates?: ParityReachabilityPredicate[];
 }

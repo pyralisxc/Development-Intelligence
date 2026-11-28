@@ -1,6 +1,7 @@
 import type { EvidenceRecord, GraphCoverageStatus, GraphEdge, GraphNode, IntelligenceGraph } from '../types.js';
 import { stableHash } from '../util/hash.js';
-import { graphQueryContext } from './queryContext.js';
+import { graphQueryContext, existingGraphQueryContext } from './queryContext.js';
+import { nodeKindsForFacet, relationshipKindContract } from './graphKnowledge.js';
 import { projectTypedReach } from './reach.js';
 import { currentGraph } from './service.js';
 import { projectOrientation } from './orientation.js';
@@ -56,7 +57,7 @@ export interface RealizationHypothesis {
 
 export interface IntelligenceClaim {
   id: string;
-  type: 'entity-exists' | 'relationship-resolved' | 'facet-observed' | 'contract-facet' | 'hypothesis-ruled-out';
+  type: 'entity-exists' | 'relationship-resolved' | 'facet-observed' | 'contract-facet' | 'hypothesis-ruled-out' | 'source-derived-execution';
   status: AssessmentStatus;
   statement: string;
   subjectId: string | null;
@@ -75,24 +76,13 @@ export interface AuditFinding {
 }
 
 const FACET_KINDS: Record<RealizationFacet, Set<string>> = {
-  human: new Set(['surface', 'ui-element', 'component-prop-handler', 'component-prop-binding']),
-  agent: new Set(['mcp', 'tool']),
-  transport: new Set(['api', 'route', 'http-call', 'rpc-call', 'navigation-call']),
-  implementation: new Set(['feature', 'function', 'method', 'class', 'sql-function']),
-  persistence: new Set(['sql-table', 'sql-reference', 'state-binding', 'state-write']),
-  provider: new Set(['provider']),
+  human: new Set(nodeKindsForFacet('human')),
+  agent: new Set(nodeKindsForFacet('agent')),
+  transport: new Set(nodeKindsForFacet('transport')),
+  implementation: new Set(nodeKindsForFacet('implementation')),
+  persistence: new Set(nodeKindsForFacet('persistence')),
+  provider: new Set(nodeKindsForFacet('provider')),
 };
-
-const NON_REALIZATION_PROOF_KINDS = new Set([
-  'contains',
-  'declares',
-  'imports',
-  'reexports',
-  'resolves_to',
-  'same_observed_name',
-  'same_observed_value',
-  'similar_identifier',
-]);
 
 function graphCoverage(graph: IntelligenceGraph): AssessmentCoverage | null {
   if (!graph.coverage) return null;
@@ -145,7 +135,7 @@ function coverageForClaim(graph: IntelligenceGraph, nodes: readonly GraphNode[],
 function edgeAdmissible(edge: GraphEdge, purpose: ProofPurpose): boolean {
   if (purpose === 'audit') return true;
   if (edge.status !== 'resolved') return false;
-  if ((purpose === 'realization' || purpose === 'contract') && NON_REALIZATION_PROOF_KINDS.has(edge.kind)) return false;
+  if ((purpose === 'realization' || purpose === 'contract') && !relationshipKindContract(edge.kind).realizationEligible) return false;
   return true;
 }
 
@@ -191,15 +181,26 @@ function searchableText(value: string): string {
 }
 
 function candidates(graph: IntelligenceGraph, query: string): GraphNode[] {
+  // Exact graph identities are authority, not a fuzzy text-search hint. Check
+  // the already-built exact index if present, avoiding a full graph scan.
+  const exact = existingGraphQueryContext(graph)?.node(query)
+    ?? graph.nodes.find(node => node.id === query);
+  if (exact) return [exact];
+  // An explicitly supplied stable identity that is missing must not silently
+  // match a different symbol because it happens to share words or source text.
+  if (/^(?:symbol:|file:|feature:|capability:|mcp:|provider:|surface:|route:|api:)[^\s?]+$/u.test(query)) return [];
   const needle = searchableText(query);
   if (!needle) return [];
-  const exact = graph.nodes.find(node => node.id === query);
-  if (exact) return [exact];
   const named = graph.nodes.filter(node => node.name && searchableText(node.name) === needle);
-  return (named.length ? named : graph.nodes.filter(node => searchableText(nodeText(node)).includes(needle))).slice(0, 20);
+  return named.length ? named : graph.nodes.filter(node => searchableText(nodeText(node)).includes(needle));
 }
 
 function subjectFromQuestion(question: string): string {
+  const literal = question.trim();
+  // Do not strip '#' from graph identities (e.g. #function:qualifiedName).
+  // Otherwise an exact request degrades into an expensive and misleading
+  // whole-repository fuzzy search over every node's structured JSON.
+  if (/^(?:symbol:|file:|feature:|capability:|mcp:|provider:|surface:|route:|api:)[^\s?]+$/u.test(literal)) return literal;
   return question
     .replace(/\b(?:can\s+(?:we|you)\s+)?(?:rule|ruled)\s+out\b/giu, ' ')
     .replace(/\b(audit|assess|findings?|problems?|risks?|how|is|are|does|do|implemented|implementation|realized|realization|capability|proof|prove|evidence|supports?|supporting|depends?|dependency|dependencies|used|uses|callers?|called|connect(?:ed|s|ion)?|relationships?|related|show|inspect|what|where|the|for|of|in|on|to|by|exists?|existence|works?|working|whether|hypothesis|hypotheses|and|also|it|this|that)\b/giu, ' ')
@@ -227,13 +228,16 @@ function resolvedNeighborhood(graph: IntelligenceGraph, seed: GraphNode, depth =
 
 function realizationTraversal(graph: IntelligenceGraph, seed: GraphNode, depth = 5, limit = 300): { nodes: GraphNode[]; edges: GraphEdge[]; paths: RealizationPath[] } {
   const context = graphQueryContext(graph);
-  const edgesById = new Map(graph.edges.map(edge => [edge.id, edge]));
+  const edgesById = context.edgesById;
   const pathByNode = new Map<string, { nodeIds: string[]; edgeIds: string[] }>([[seed.id, { nodeIds: [seed.id], edgeIds: [] }]]);
   let frontier = [seed.id];
   for (let level = 0; level < depth && frontier.length && pathByNode.size < limit; level += 1) {
     const next: string[] = [];
     for (const id of frontier) for (const edge of context.incident(id)) {
       if (!edgeAdmissible(edge, 'realization') || !edge.from || !edge.to) continue;
+      // A caller may reach its callee, but a callee cannot acquire its caller's
+      // unrelated dependencies as proof of its own implementation.
+      if (edge.kind === 'calls' && edge.from !== id) continue;
       const neighbor = edge.from === id ? edge.to : edge.to === id ? edge.from : null;
       if (!neighbor || pathByNode.has(neighbor) || pathByNode.size >= limit) continue;
       const parent = pathByNode.get(id)!;
@@ -308,7 +312,11 @@ function answerStatus(claims: readonly IntelligenceClaim[]): AssessmentStatus {
 }
 
 function summarizeFindings(graph: IntelligenceGraph, findings: readonly AuditFinding[], scope: { rootId: string; resolvedDepth: number; nodeCount: number } | null): Record<string, unknown> {
-  const edges = new Map(graph.edges.map(edge => [edge.id, edge]));
+  const indexedEdges = existingGraphQueryContext(graph)?.edgesById;
+  const referencedEdgeIds = indexedEdges ? null : new Set(findings.flatMap(item => item.proof.edgeIds));
+  const edges = indexedEdges ?? new Map((referencedEdgeIds?.size
+    ? graph.edges.filter(edge => referencedEdgeIds.has(edge.id))
+    : []).map(edge => [edge.id, edge]));
   const grouped = new Map<string, { category: AuditFinding['category']; ruleId: string; relationshipKind: string | null; count: number; affectedIds: Set<string>; sampleFindingIds: string[] }>();
   for (const item of findings) {
     const relationshipKind = item.proof.edgeIds.map(id => edges.get(id)?.kind).find(Boolean) ?? null;
@@ -339,28 +347,74 @@ export function auditGraph(graph: IntelligenceGraph, affectedIds?: ReadonlySet<s
   }));
   if (includes('conflict')) for (const conflict of graph.explicitValueConflicts.filter(item => !affectedIds || affectedIds.has(item.entityId))) findings.push(finding(graph, {
     ruleId: 'evidence.explicit-conflict', category: 'conflict', status: 'attention',
-    summary: `Conflicting observed values for ${conflict.entityId}.${conflict.key}.`, affectedIds: [conflict.entityId],
+    summary: conflict.resolution === 'higher-source-proof-preferred'
+      ? `Competing evidence for ${conflict.entityId}.${conflict.key}: exact source-derived proof takes precedence over a weaker assertion, and the disagreement remains recorded.`
+      : conflict.resolution === 'contested'
+        ? `Competing equally grounded or incomparable evidence for ${conflict.entityId}.${conflict.key} remains contested; inspect exact source and scope.`
+        : `Conflicting observed values for ${conflict.entityId}.${conflict.key}.`,
+    affectedIds: [conflict.entityId],
     proof: proof(graph, 'evidence.explicit-conflict', graph.nodes.filter(node => node.id === conflict.entityId), [], 'audit'),
   }));
-  if (includes('relationship')) for (const edge of graph.edges.filter(item => item.status === 'unresolved' && (!affectedIds || (typeof item.from === 'string' && affectedIds.has(item.from)) || (typeof item.to === 'string' && affectedIds.has(item.to))))) findings.push(finding(graph, {
-    ruleId: `relationship.${edge.status}`, category: 'relationship', status: 'attention',
-    summary: `${edge.kind} relationship remains ${edge.status}; it cannot satisfy a proof requiring resolved evidence.`,
-    affectedIds: [edge.from, edge.to].filter((id): id is string => Boolean(id)),
-    proof: proof(graph, 'relationship.' + edge.status, graph.nodes.filter(node => node.id === edge.from || node.id === edge.to), [edge], 'audit'),
-  }));
-  const context = graphQueryContext(graph);
-  if (includes('realization')) for (const node of graph.nodes.filter(item => item.layer === 'semantic' && ['capability', 'action'].includes(item.kind) && (!affectedIds || affectedIds.has(item.id)))) {
-    const incident = context.incident(node.id);
-    if (!incident.some(edge => edgeAdmissible(edge, 'realization'))) findings.push(finding(graph, {
-      ruleId: 'realization.disconnected', category: 'realization', status: 'attention',
-      summary: `${node.name ?? node.id} has no resolved realization relationship. This is an observed disconnection, not a product-level defect unless a caller contract requires realization.`,
-      affectedIds: [node.id], proof: proof(graph, 'realization.disconnected', [node], incident, 'audit'),
+  if (includes('relationship')) {
+    // Only exact-scoped relationship audits need native neighborhood traversal;
+    // the default repository audit already owns a complete edge collection.
+    const relationshipEdges: readonly GraphEdge[] = affectedIds
+      ? [...new Map([...affectedIds].flatMap(id =>
+        graphQueryContext(graph).incident(id).map(edge => [edge.id, edge] as const))).values()]
+      : graph.edges;
+    for (const edge of relationshipEdges.filter(item => item.status === 'unresolved')) findings.push(finding(graph, {
+      ruleId: `relationship.${edge.status}`, category: 'relationship', status: 'attention',
+      summary: `${edge.kind} relationship remains ${edge.status}; it cannot satisfy a proof requiring resolved evidence.`,
+      affectedIds: [edge.from, edge.to].filter((id): id is string => Boolean(id)),
+      proof: proof(graph, 'relationship.' + edge.status, graph.nodes.filter(node => node.id === edge.from || node.id === edge.to), [edge], 'audit'),
     }));
+  }
+  if (includes('realization')) {
+    // A finite capability-disconnection census is a one-pass fact filter, not
+    // a graph traversal. Avoid materializing native adjacency for a full
+    // repository just to inspect a few exact semantic node IDs.
+    const subjects = graph.nodes.filter(item => item.layer === 'semantic'
+      && ['capability', 'action'].includes(item.kind) && (!affectedIds || affectedIds.has(item.id)));
+    const subjectIds = new Set(subjects.map(item => item.id));
+    const incidentBySubject = new Map<string, GraphEdge[]>();
+    for (const edge of graph.edges) {
+      if (edge.from && subjectIds.has(edge.from)) {
+        const bucket = incidentBySubject.get(edge.from) ?? [];
+        bucket.push(edge);
+        incidentBySubject.set(edge.from, bucket);
+      }
+      if (edge.to && edge.to !== edge.from && subjectIds.has(edge.to)) {
+        const bucket = incidentBySubject.get(edge.to) ?? [];
+        bucket.push(edge);
+        incidentBySubject.set(edge.to, bucket);
+      }
+    }
+    for (const node of subjects) {
+      const incident = incidentBySubject.get(node.id) ?? [];
+      if (!incident.some(edge => edgeAdmissible(edge, 'realization'))) findings.push(finding(graph, {
+        ruleId: 'realization.disconnected', category: 'realization', status: 'attention',
+        summary: `${node.name ?? node.id} has no resolved realization relationship. This is an observed disconnection, not a product-level defect unless a caller contract requires realization.`,
+        affectedIds: [node.id], proof: proof(graph, 'realization.disconnected', [node], incident, 'audit'),
+      }));
+    }
   }
   return findings.sort((a, b) => a.ruleId.localeCompare(b.ruleId) || a.id.localeCompare(b.id));
 }
 
-export function assessGraph(graph: IntelligenceGraph, question: string, requiredFacets: RealizationFacet[] = []): Record<string, unknown> {
+/** Optional request-local benchmark stages; never persisted graph authority. */
+export interface AssessmentPhaseDiagnostics {
+  phaseMs: Record<string, number>;
+}
+export function assessGraph(graph: IntelligenceGraph, question: string,
+  requiredFacets: RealizationFacet[] = [],
+  diagnostics?: AssessmentPhaseDiagnostics): Record<string, unknown> {
+  let phaseStart = diagnostics ? performance.now() : 0;
+  const markPhase = (phase: string): void => {
+    if (!diagnostics) return;
+    const now = performance.now();
+    diagnostics.phaseMs[phase] = Number((now - phaseStart).toFixed(3));
+    phaseStart = now;
+  };
   const lower = question.toLowerCase();
   const mode = /\b(?:rule|ruled)\s+out\b/u.test(lower)
     ? 'rule-out'
@@ -381,6 +435,7 @@ export function assessGraph(graph: IntelligenceGraph, question: string, required
         ? semanticRoots[0]
         : undefined;
   const ambiguous = matches.length > 1 && !selected;
+  markPhase('subjectAndCandidates');
   const claims: IntelligenceClaim[] = [];
   let realization: Record<string, unknown> | null = null;
   let reach: ReturnType<typeof projectTypedReach> | null = null;
@@ -472,6 +527,7 @@ export function assessGraph(graph: IntelligenceGraph, question: string, required
     }
   }
 
+  markPhase('claimsTraversalAndReach');
   const globalAudit = mode === 'audit' && (!subject || /^(?:all|global|graph|project|repository)$/u.test(searchableText(subject)));
   const auditNeighborhood = selected && mode === 'audit' ? resolvedNeighborhood(graph, selected, 2) : null;
   const findingScope = auditNeighborhood ? new Set(auditNeighborhood.nodes.map(node => node.id)) : undefined;
@@ -483,6 +539,7 @@ export function assessGraph(graph: IntelligenceGraph, question: string, required
   const findingSummary = summarizeFindings(graph, findings, selected && auditNeighborhood
     ? { rootId: selected.id, resolvedDepth: 2, nodeCount: auditNeighborhood.nodes.length }
     : null);
+  markPhase('auditAndCoverage');
   const hypothesisScope = globalAudit
     ? undefined
     : auditNeighborhood
@@ -493,7 +550,9 @@ export function assessGraph(graph: IntelligenceGraph, question: string, required
           ? new Set([selected.id])
           : new Set<string>();
   const hypotheses = candidateHypotheses(graph, hypothesisScope);
+  markPhase('candidateHypotheses');
   const orientation = projectOrientation(graph, selected, matches, ambiguous, claims);
+  markPhase('orientationAndMotifs');
   return {
     project: graph.project, graphId: graph.graphId, revision: graph.repositoryRevision, analyzerVersion: graph.analyzerVersion,
     question, mode, interpretedSubject: subject || null, ambiguous, candidates: matches.map(node => ({ id: node.id, name: node.name ?? node.id, kind: node.kind })),

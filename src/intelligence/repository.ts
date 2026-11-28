@@ -1,7 +1,12 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
+import os from 'node:os';
 import ts from 'typescript';
+import { fromBinary, toBinary } from '@bufbuild/protobuf';
+import { DocumentSchema, SymbolInformationSchema } from '@scip-code/scip';
+import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import type { EvidenceRecord, ExplicitValueConflict, GraphCoverage, GraphCoverageFile, GraphEdge, GraphNode, IntelligenceGraph, SourceDescriptor } from '../types.js';
 import type { RepositoryChangedFile } from '../source/git.js';
 import { runChecked } from '../util/process.js';
@@ -12,18 +17,144 @@ import { evidenceRecord, observation, resolution, semanticEntity, semanticRelati
 import { deriveNamingDivergences, deriveUnmatched, resolveCrossSource } from './resolver.js';
 import { resolveEvidenceSpine } from './spine.js';
 import { resolveFrameworkSpine } from './frameworkSpine.js';
+import { compilerTypeScriptReferences, compilerPrecisionWarning, TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
+import { isCanonicalSourceFact, reconcileCanonicalSourceFact } from './graphKnowledge.js';
+import { prepareGraphSubjects } from './graphFamilies.js';
+import { withPreparedProducerInputs, type GraphBuildProgress } from './producerInputs.js';
+import { positiveIntegerSetting } from './capacity.js';
+import { SourceStageCache } from './sourceStageCache.js';
 
 export const GRAPH_DIRECTORY = '.development-intelligence';
-export const ANALYZER_VERSION = '2.14.0-usecallback-functions';
+export const ANALYZER_VERSION = '2.49.0-layered-binding-evidence';
 
-const MAX_FILE_BYTES = Number(process.env.DEVINT_GRAPH_MAX_FILE_BYTES ?? process.env.DEVINT_PARITY_MAX_FILE_BYTES ?? 1_000_000);
-const MAX_FILES = Number(process.env.DEVINT_GRAPH_MAX_FILES ?? process.env.DEVINT_PARITY_MAX_FILES ?? 10_000);
+type LanguageProducerInput = { bytes: Uint8Array; fallbackError?: string } | { error: string } | null;
+
+/** Produce the index before allocating the full native graph so the producer
+ * and graph builder do not hold their largest heaps at the same time. */
+async function prepareLanguageProducer(root: string, files: Array<{ path: string }>, workingTree = false): Promise<LanguageProducerInput> {
+  if (!files.some(file => /\.[cm]?[jt]sx?$/iu.test(file.path))) return null;
+  const scratch = path.resolve(process.env.DEVINT_SCRATCH_DIR ?? os.tmpdir());
+  await fs.mkdir(scratch, { recursive: true });
+  const temp = await fs.mkdtemp(path.join(scratch, 'di-scip-'));
+  try {
+    const dirty = (await runChecked('git', ['-C', root, 'status', '--porcelain', '--untracked-files=no'])).stdout.trim();
+    if (dirty && !workingTree) throw new Error('Language producer requires the selected Git checkout without tracked modifications');
+    const configs = files.filter(file => /(^|\/)(?:tsconfig|jsconfig)\.json$/iu.test(file.path))
+      .map(file => path.join(root, file.path));
+    if (!configs.length) {
+      const generated = path.join(temp, 'tsconfig.json');
+      await fs.writeFile(generated, JSON.stringify({ compilerOptions: {
+        allowJs: true, checkJs: false, noEmit: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext',
+      }, include: [path.join(root, '**/*')], exclude: [path.join(root, '**/node_modules/**')] }));
+      configs.push(generated);
+    }
+    const indexPath = path.join(temp, 'index.scip');
+    const indexer = createRequire(import.meta.url).resolve('@sourcegraph/scip-typescript');
+    const configuredHeap = process.env.DEVINT_SCIP_HEAP_MB?.trim();
+    const scipNodeArgs = configuredHeap ? [`--max-old-space-size=${positiveIntegerSetting(configuredHeap, 1, 'DEVINT_SCIP_HEAP_MB')}`] : [];
+    await runChecked(process.execPath, [...scipNodeArgs, indexer, 'index', '--cwd', root, '--output', indexPath,
+      '--no-progress-bar', '--max-file-byte-size', '0', ...configs]);
+    const writer = new BinaryWriter();
+    const indexed = new Set<string>();
+    const external = new Set<string>();
+    const appendIndex = async (file: string, fallback: boolean): Promise<void> => {
+      const reader = new BinaryReader(await fs.readFile(file));
+      while (reader.pos < reader.len) {
+        const [field, wire] = reader.tag();
+        if ((field === 1 || field === 2 || field === 3) && wire !== WireType.LengthDelimited) throw new Error('Malformed SCIP index field');
+        if (field === 1) {
+          const body = reader.bytes();
+          if (!fallback) writer.tag(field, wire).bytes(body);
+        } else if (field === 2) {
+          const document = fromBinary(DocumentSchema, reader.bytes());
+          document.relativePath = document.relativePath.replace(/\\/gu, '/');
+          if (!fallback || !indexed.has(document.relativePath)) {
+            indexed.add(document.relativePath);
+            writer.tag(field, wire).bytes(toBinary(DocumentSchema, document));
+          }
+        } else if (field === 3) {
+          const body = reader.bytes();
+          const symbol = fromBinary(SymbolInformationSchema, body).symbol;
+          if (!fallback || !external.has(symbol)) { external.add(symbol); writer.tag(field, wire).bytes(body); }
+        } else {
+          const body = reader.skip(wire, field);
+          if (!fallback) writer.tag(field, wire).raw(body);
+        }
+      }
+    };
+    await appendIndex(indexPath, false);
+    let fallbackError: string | undefined;
+    const missing = files.map(file => file.path)
+      .filter(file => /\.[cm]?[jt]sx?$/iu.test(file) && !indexed.has(file));
+    if (missing.length) {
+      const fallback = path.join(temp, 'remaining-sources.json');
+      await fs.writeFile(fallback, JSON.stringify({ compilerOptions: {
+        allowJs: true, checkJs: false, noEmit: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext',
+      }, files: missing.map(file => path.join(root, file)) }));
+      const fallbackIndex = path.join(temp, 'remaining.scip');
+      try {
+        await runChecked(process.execPath, [...scipNodeArgs, indexer, 'index', '--cwd', root, '--output', fallbackIndex,
+          '--no-progress-bar', '--max-file-byte-size', '0', fallback]);
+        await appendIndex(fallbackIndex, true);
+      } catch (error) {
+        // The ordinary producer output remains useful; uncovered paths are
+        // reported by reconciliation rather than disappearing from coverage.
+        fallbackError = error instanceof Error ? error.message : String(error);
+      }
+    }
+    const bytes = writer.finish();
+    return { bytes, ...(fallbackError ? { fallbackError } : {}) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+/** Reconcile producer facts into the same graph used by ordinary queries. */
+async function addLanguageProducerFacts(root: string, graph: IntelligenceGraph, producer: LanguageProducerInput): Promise<IntelligenceGraph> {
+  if (!producer) return graph;
+  if ('error' in producer) return { ...graph, producerCoverage: [{ producer: 'scip-typescript', state: 'failed', reason: producer.error }] };
+  try {
+    const { projectLocalScipEvidence } = await import('./scipEvidence.js');
+    const result = await projectLocalScipEvidence({ root, graph, indexBytes: producer.bytes,
+      producerRanOnCheckout: true, legacyPositionEncoding: 'utf16' });
+    const nodes = result.graph.nodes;
+    // Native edges were already reconciled and SCIP owns distinct strategy
+    // identities and deduplicates its own emissions. Sort without creating a
+    // second graph-sized map; graph integrity still checks every identity.
+    const edges = result.graph.edges.sort((a, b) => a.id.localeCompare(b.id));
+    const fingerprints = graphFingerprints(nodes, edges, graph.evidence);
+    return { ...graph, nodes, edges, ...fingerprints,
+      graphId: graph.sourceState ? `worktree-${graph.sourceFingerprint}-${stableHash([graph.sourceState.headRevision, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}` : `repo-${graph.repositoryRevision}-${stableHash([graph.sourceFingerprint, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}`,
+      producerCoverage: [{ producer: result.index.producer.name,
+        state: result.counts.sourceDocumentsSkipped || result.counts.sourceDocumentsNotIndexed || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition ? 'partial' : 'complete',
+        version: result.index.producer.version, indexSha256: result.index.sha256,
+        documents: result.index.documents, matchedDocuments: result.counts.sourceDocumentsMatched,
+        skippedDocuments: result.counts.sourceDocumentsSkipped, unindexedSourcePaths: result.unindexedSourcePaths,
+        definitions: result.counts.definitionsMatched,
+        references: result.counts.referencedSymbolsMatched,
+        ...(result.counts.sourceDocumentsNotIndexed || result.counts.sourceDocumentsSkipped || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition
+          ? { reason: `${result.counts.sourceDocumentsNotIndexed} source files were not indexed; ${result.counts.sourceDocumentsSkipped} index documents were skipped; ${result.counts.unresolvedOrUnsafeOccurrences} occurrences could not be reconciled; ${result.counts.referencesWithoutIndexedDefinition} references retain symbols without definition locations (${result.counts.externalReferences} indexed external references)${producer.fallbackError ? `; remaining-source producer: ${producer.fallbackError}` : ''}` } : {}),
+      }],
+    };
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { ...graph, producerCoverage: [{ producer: 'scip-typescript', state: 'failed', reason }] };
+  }
+}
+
+// Source selection has no default file-count or file-size cutoff. Explicit
+// operator budgets remain available and omissions are reported in coverage.
+const MAX_FILE_BYTES = Number(process.env.DEVINT_GRAPH_MAX_FILE_BYTES ?? process.env.DEVINT_PARITY_MAX_FILE_BYTES ?? Number.MAX_SAFE_INTEGER);
+const MAX_FILES = Number(process.env.DEVINT_GRAPH_MAX_FILES ?? process.env.DEVINT_PARITY_MAX_FILES ?? Number.MAX_SAFE_INTEGER);
 const CODE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs']);
 const POLYGLOT_EXTENSIONS = new Set(['.cs', '.java', '.py', '.go', '.rs']);
 const UNITY_SERIALIZED_EXTENSIONS = new Set(['.meta', '.unity', '.prefab', '.asset', '.mat', '.anim', '.controller', '.mixer']);
 const UNITY_JSON_EXTENSIONS = new Set(['.asmdef', '.asmref', '.inputactions']);
 const SYMBOL_KINDS = new Set(['function', 'method', 'class', 'interface', 'type', 'declaration']);
 const SEMANTIC_PREFIXES = new Set(['surface', 'capability', 'action', 'feature', 'route', 'api', 'mcp', 'provider', 'tool', 'workflow']);
+
 
 interface TrackedFile {
   path: string;
@@ -75,6 +206,24 @@ async function trackedFiles(root: string): Promise<TrackedFile[]> {
   return output.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+async function workingFiles(root: string): Promise<TrackedFile[]> {
+  const indexed = new Map((await trackedFiles(root)).map(file => [file.path, file]));
+  const result = await runChecked('git', ['-C', root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z']);
+  const files: TrackedFile[] = [];
+  for (const relative of new Set(result.stdout.split('\0').filter(Boolean))) {
+    if (isRepositoryAnalysisIgnoredPath(relative)) continue;
+    try {
+      const stat = await fs.lstat(path.join(root, relative));
+      const existing = indexed.get(relative);
+      const mode = stat.isSymbolicLink() ? '120000' : existing?.mode === '160000' ? '160000' : stat.isFile() ? (stat.mode & 0o111 ? '100755' : '100644') : '';
+      if (mode) files.push({ path: relative, mode, blob: existing?.blob ?? '' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return files.sort((a, b) => a.path.localeCompare(b.path));
+}
+
 async function trackedSymlinkTarget(root: string, relative: string): Promise<string> {
   const absolute = path.join(root, relative);
   const stat = await fs.lstat(absolute);
@@ -85,12 +234,15 @@ async function trackedSymlinkTarget(root: string, relative: string): Promise<str
   return await fs.readFile(absolute, 'utf8');
 }
 
-export async function sourceFingerprint(root: string): Promise<string> {
-  const tracked = await trackedFiles(root);
+export async function sourceFingerprint(root: string, workingTree = false): Promise<string> {
+  const tracked = workingTree ? await workingFiles(root) : await trackedFiles(root);
   if (tracked.some(file => file.path.includes('\n'))) throw new Error('Tracked filenames containing newlines are not supported by graph sealing');
   const regular = tracked.filter(file => file.mode !== '120000' && file.mode !== '160000');
+  // Git's --stdin-paths resolves names from the repository root, even when
+  // ls-files was scoped to a selected directory inside that repository.
+  const prefix = regular.length ? (await runChecked('git', ['-C', root, 'rev-parse', '--show-prefix'])).stdout.trimEnd() : '';
   const regularHashes = regular.length
-    ? (await runChecked('git', ['-C', root, 'hash-object', '--stdin-paths'], { input: `${regular.map(file => file.path).join('\n')}\n` })).stdout.trim().split(/\r?\n/u)
+    ? (await runChecked('git', ['-C', root, 'hash-object', ...(workingTree ? ['--no-filters'] : []), '--stdin-paths'], { input: `${regular.map(file => prefix + file.path).join('\n')}\n` })).stdout.trim().split(/\r?\n/u)
     : [];
   if (regularHashes.length !== regular.length) throw new Error('Unable to fingerprint every tracked regular source file');
   const regularByPath = new Map(regular.map((file, index) => [file.path, regularHashes[index]!]));
@@ -154,7 +306,7 @@ function repositoryPath(root: string, absolute: string): string | null {
   return relative && !relative.startsWith('../') ? relative : null;
 }
 
-function loadCompilerOptions(root: string): ts.CompilerOptions {
+export function loadCompilerOptions(root: string): ts.CompilerOptions {
   const fallback: ts.CompilerOptions = {
     allowJs: true,
     jsx: ts.JsxEmit.Preserve,
@@ -213,7 +365,8 @@ function semanticConflicts(left: GraphNode, right: GraphNode): ExplicitValueConf
     }));
 }
 
-function mergeNodes(nodes: GraphNode[]): { nodes: GraphNode[]; conflicts: ExplicitValueConflict[] } {
+/** Deterministic evidence reconciliation inside canonical graph construction. */
+export function mergeNodes(nodes: GraphNode[]): { nodes: GraphNode[]; conflicts: ExplicitValueConflict[] } {
   const byId = new Map<string, GraphNode>();
   const conflicts: ExplicitValueConflict[] = [];
   for (const node of nodes) {
@@ -222,10 +375,31 @@ function mergeNodes(nodes: GraphNode[]): { nodes: GraphNode[]; conflicts: Explic
       byId.set(node.id, node);
       continue;
     }
-    const discovered = semanticConflicts(current, node);
+    const sameSourceFact = isCanonicalSourceFact(current) && current.kind === node.kind;
+    const factDiffers = sameSourceFact
+      && (!equivalentValue(current.value, node.value) || current.sourceId !== node.sourceId);
+    const sourceDecision = factDiffers ? reconcileCanonicalSourceFact(current, node) : null;
+    // A stronger exact-source derivation can determine the effective value of
+    // the SAME fact on the selected revision. A disagreement still remains an
+    // inspectable conflict; independent paths/observations are not overwritten.
+    const sourceConflict: ExplicitValueConflict[] = factDiffers ? [{
+      entityId: current.id, leftSourceId: current.sourceId, rightSourceId: node.sourceId,
+      key: 'value', leftValue: current.value, rightValue: node.value,
+      resolution: sourceDecision?.outcome === 'stronger-left' || sourceDecision?.outcome === 'stronger-right'
+        ? 'higher-source-proof-preferred' : 'contested',
+      ...(sourceDecision?.outcome === 'stronger-left' ? { preferredEvidenceIds: current.evidenceIds ?? [] } : {}),
+      ...(sourceDecision?.outcome === 'stronger-right' ? { preferredEvidenceIds: node.evidenceIds ?? [] } : {}),
+    }] : [];
+    const discovered = [...semanticConflicts(current, node), ...sourceConflict];
     conflicts.push(...discovered);
     let preferred: GraphNode;
-    if (current.layer === 'semantic' && node.layer === 'semantic') {
+    if (sourceDecision) {
+      if (sourceDecision.outcome === 'stronger-left') preferred = current;
+      else if (sourceDecision.outcome === 'stronger-right') preferred = node;
+      else preferred = [current, node].sort((a, b) =>
+        `${a.sourceId}\0${a.locator}\0${JSON.stringify(a.value)}`
+          .localeCompare(`${b.sourceId}\0${b.locator}\0${JSON.stringify(b.value)}`))[0]!;
+    } else if (current.layer === 'semantic' && node.layer === 'semantic') {
       preferred = [current, node].sort((a, b) => `${a.sourceId}\0${a.locator}`.localeCompare(`${b.sourceId}\0${b.locator}`))[0]!;
     } else {
       preferred = current.layer === 'semantic' ? current : node.layer === 'semantic' ? node : current;
@@ -233,8 +407,13 @@ function mergeNodes(nodes: GraphNode[]): { nodes: GraphNode[]; conflicts: Explic
     const conflicted = discovered.length > 0 || current.tags?.includes('conflicted') || node.tags?.includes('conflicted');
     byId.set(node.id, {
       ...preferred,
-      tags: [...new Set([...(current.tags ?? []), ...(node.tags ?? []), ...(conflicted ? ['conflicted'] : [])])].sort(),
+      tags: [...new Set([...(current.tags ?? []), ...(node.tags ?? []),
+        ...(conflicted ? ['conflicted'] : []),
+        ...(sourceDecision?.outcome === 'contested' ? ['source-fact-contested'] : []),
+        ...(sourceDecision && sourceDecision.outcome.startsWith('stronger-') ? ['weaker-source-assertion-overruled'] : []),
+      ])].sort(),
       evidenceIds: [...new Set([...(current.evidenceIds ?? []), ...(node.evidenceIds ?? [])])].sort(),
+      ...((current.contributions?.length || node.contributions?.length) ? { contributions: [...new Map([...(current.contributions ?? []), ...(node.contributions ?? [])].map(item => [JSON.stringify(item), item])).values()] } : {}),
       checkpoint: Boolean(current.checkpoint || node.checkpoint),
     });
   }
@@ -276,7 +455,7 @@ function unityGuidReference(value: unknown): value is UnityGuidReferenceValue {
 }
 
 function resolveUnityGraph(input: {
-  revision: string;
+  revision: string | null;
   createdAt: string;
   trackedPaths: Set<string>;
   nodes: GraphNode[];
@@ -459,6 +638,7 @@ function resolvePolyglotModules(input: {
   const moduleFiles = new Map<string, Set<string>>();
   const symbolsByQualifiedName = new Map<string, GraphNode[]>();
   const symbolsByFile = new Map<string, Map<string, GraphNode[]>>();
+  const pythonImportBindingsByFile = new Map<string, Set<string>>();
   const moduleNodes = new Map<string, GraphNode>();
   const declarationNodes: GraphNode[] = [];
 
@@ -470,8 +650,15 @@ function resolvePolyglotModules(input: {
   };
 
   for (const node of input.nodes) {
-    if (!node.sourceId.startsWith('repo:') || !polyglotSymbolValue(node.value)) continue;
+    if (!node.sourceId.startsWith('repo:')) continue;
     const file = node.sourceId.slice('repo:'.length);
+    if (node.kind === 'import-binding' && node.name
+      && polyglotImportValue(node.value) && node.value.language === 'python') {
+      const entries = pythonImportBindingsByFile.get(file) ?? new Set<string>();
+      entries.add(node.name);
+      pythonImportBindingsByFile.set(file, entries);
+    }
+    if (!polyglotSymbolValue(node.value)) continue;
     const value = node.value;
     if ((node.kind === 'namespace' || node.kind === 'package') && value.qualifiedName) {
       addModuleFile(value.language, value.qualifiedName, file);
@@ -568,6 +755,7 @@ function resolvePolyglotModules(input: {
     let moduleName = value.module;
     let targetFiles: string[] = [];
     let exactCandidates: GraphNode[] = [];
+    let pythonSubmoduleFile: string | null = null;
 
     if (value.language === 'python') {
       const resolvedModule = value.relative ? relativePythonModule(fromFile, value.module) : value.module;
@@ -577,6 +765,27 @@ function resolvePolyglotModules(input: {
       }
       if (value.imported !== '*') {
         exactCandidates = targetFiles.flatMap(file => symbolsByFile.get(file)?.get(value.imported) ?? []);
+      }
+      // "from package import submodule": the immediate package must have a
+      // unique checked-in __init__.py, and the named child must map to one
+      // exact checked-in Python module. An explicit package declaration/import
+      // of the name or __getattr__ can change binding meaning; do not guess.
+      if (value.mode === 'symbol' && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(value.imported)
+        && exactCandidates.length === 0 && targetFiles.length === 1) {
+        const packageFile = targetFiles[0]!;
+        if (packageFile.endsWith('/__init__.py')
+          && !(symbolsByFile.get(packageFile)?.get('__getattr__')?.length)
+          && !(pythonImportBindingsByFile.get(packageFile)?.has(value.imported))) {
+          const directory = path.posix.dirname(packageFile);
+          const namedModule = moduleName + '.' + value.imported;
+          const moduleSourceFiles = [...(moduleFiles.get('python:' + namedModule) ?? [])].sort();
+          if (moduleSourceFiles.length === 1 && [
+            path.posix.join(directory, value.imported + '.py'),
+            path.posix.join(directory, value.imported, '__init__.py'),
+          ].includes(moduleSourceFiles[0]!)) {
+            pythonSubmoduleFile = moduleSourceFiles[0]!;
+          }
+        }
       }
     } else if (value.language === 'java') {
       if (value.mode === 'static') {
@@ -616,6 +825,8 @@ function resolvePolyglotModules(input: {
     }
 
     const module = moduleNode(value.language, moduleName);
+    const pythonSubmodule = pythonSubmoduleFile
+      ? moduleNode('python', moduleName + '.' + value.imported) : null;
     for (const [source, kind] of [[from.id, 'imports'], [binding.id, 'targets-module']] as const) input.edges.push(resolution({
       from: source,
       to: module.id,
@@ -630,9 +841,11 @@ function resolvePolyglotModules(input: {
 
     const directTargetFiles = exactCandidates.length === 1 && exactCandidates[0]!.sourceId.startsWith('repo:')
       ? [exactCandidates[0]!.sourceId.slice('repo:'.length)]
-      : value.imported === '*' && targetFiles.length === 1
-        ? targetFiles
-        : [];
+      : pythonSubmoduleFile && pythonSubmodule
+        ? [pythonSubmoduleFile]
+        : value.imported === '*' && targetFiles.length === 1
+          ? targetFiles
+          : [];
     for (const file of directTargetFiles) {
       const target = input.fileNodes.get(file);
       if (!target || target.id === from.id) continue;
@@ -660,6 +873,18 @@ function resolvePolyglotModules(input: {
       layer: 'structural',
       checkpoint: false,
     }));
+    else if (pythonSubmodule && pythonSubmoduleFile) input.edges.push(resolution({
+      from: binding.id,
+      to: pythonSubmodule.id,
+      kind: 'resolves_to',
+      strategy: 'module-resolution',
+      confidence: 1,
+      status: 'resolved',
+      evidence: [binding.locator, pythonSubmoduleFile,
+        'Tracked unique Python package submodule; static import path only, not runtime execution'],
+      layer: 'structural',
+      checkpoint: false,
+    }));
     else if (exactCandidates.length > 1 || (targetFiles.length > 0 && value.imported !== '*')) input.edges.push(resolution({
       from: binding.id,
       to: null,
@@ -671,6 +896,60 @@ function resolvePolyglotModules(input: {
       layer: 'structural',
       checkpoint: false,
     }));
+  }
+}
+
+/** Connect Go source expressions to same-package declarations as candidates.
+ * Go's syntax alone does not rule out shadowing, conversions, build tags or
+ * dynamic receiver behavior; the compiler can strengthen these edges later. */
+function resolveGoCallCandidates(input: { nodes: GraphNode[]; edges: GraphEdge[] }): void {
+  const byId = new Map(input.nodes.map(node => [node.id, node]));
+  const parent = new Map<string, string>();
+  for (const edge of input.edges) if (edge.kind === 'contains' && edge.from && edge.to && edge.status === 'resolved') parent.set(edge.to, edge.from);
+  const symbolIndex = new Map<string, GraphNode[]>();
+  const key = (node: GraphNode, packageName: string, kind: string, name: string, receiver = '') =>
+    [path.posix.dirname(node.sourceId.slice('repo:'.length)), packageName, kind, receiver, name].join('\0');
+  for (const node of input.nodes) {
+    if (!node.sourceId.startsWith('repo:') || !node.name || !['function', 'method'].includes(node.kind)
+      || !node.value || typeof node.value !== 'object') continue;
+    const value = node.value as { language?: string; qualifiedName?: string; receiverType?: string };
+    if (value.language !== 'go' || !value.qualifiedName) continue;
+    const packageName = value.qualifiedName.split('.')[0]!;
+    const indexKey = key(node, packageName, node.kind, node.name, value.receiverType ?? '');
+    const group = symbolIndex.get(indexKey) ?? []; group.push(node); symbolIndex.set(indexKey, group);
+  }
+  for (const reference of input.nodes) {
+    if (reference.kind !== 'call-reference' || !reference.sourceId.startsWith('repo:') || !reference.name
+      || !reference.value || typeof reference.value !== 'object') continue;
+    const value = reference.value as { language?: string; functionId?: string; expressionKind?: string; qualifier?: string | null };
+    if (value.language !== 'go' || !value.functionId) continue;
+    const owner = byId.get(value.functionId);
+    if (!owner?.value || typeof owner.value !== 'object') continue;
+    const ownerValue = owner.value as { qualifiedName?: string };
+    const packageName = ownerValue.qualifiedName?.split('.')[0];
+    if (!packageName) continue;
+    let candidates: GraphNode[] = [];
+    if (value.expressionKind === 'identifier') candidates = symbolIndex.get(key(reference, packageName, 'function', reference.name)) ?? [];
+    else if (value.expressionKind === 'selector_expression' && value.qualifier) {
+      let lexical: GraphNode | undefined = owner;
+      const visited = new Set<string>();
+      while (lexical && !visited.has(lexical.id)) {
+        visited.add(lexical.id);
+        const receiver = lexical.value as { receiverName?: string; receiverType?: string } | null;
+        if (receiver?.receiverName === value.qualifier && receiver.receiverType) {
+          candidates = symbolIndex.get(key(reference, packageName, 'method', reference.name, receiver.receiverType)) ?? [];
+          break;
+        }
+        lexical = byId.get(parent.get(lexical.id) ?? '');
+      }
+    }
+    for (const target of candidates) {
+      const evidence = [reference.locator, target.locator, 'Same-package lexical match; Go target binding, shadowing and build constraints remain unresolved'];
+      input.edges.push(resolution({ from: reference.id, to: target.id, kind: 'resolves_to', strategy: 'go-lexical-candidate',
+        confidence: null, status: 'candidate', evidence, layer: 'structural', checkpoint: false }));
+      input.edges.push(resolution({ from: owner.id, to: target.id, kind: 'calls', strategy: 'go-lexical-candidate',
+        confidence: null, status: 'candidate', evidence, layer: 'structural', checkpoint: false }));
+    }
   }
 }
 
@@ -965,10 +1244,12 @@ async function crossFileTypeScriptGraph(
   root: string,
   sourceTexts: Map<string, string>,
   graphNodes: GraphNode[],
+  graphEdges: GraphEdge[],
   fileNodes: Map<string, GraphNode>,
 ): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; moduleInfos: Map<string, ModuleInfo> }> {
   const options = loadCompilerOptions(root);
   const symbolsByFile = new Map<string, Map<string, GraphNode[]>>();
+  const graphNodeById = new Map(graphNodes.map(node => [node.id, node]));
   for (const node of graphNodes) {
     if (!SYMBOL_KINDS.has(node.kind) || !node.name || !node.sourceId.startsWith('repo:')) continue;
     const file = node.sourceId.slice('repo:'.length);
@@ -1114,6 +1395,507 @@ async function crossFileTypeScriptGraph(
     return null;
   };
 
+  const bindingNameContains = (name: ts.BindingName, value: string): boolean => ts.isIdentifier(name)
+    ? name.text === value
+    : name.elements.some(element => ts.isBindingElement(element) && bindingNameContains(element.name, value));
+  const scopeDeclares = (scope: ts.Node, value: string): boolean => {
+    if (ts.isFunctionLike(scope) && (scope.parameters.some(parameter => bindingNameContains(parameter.name, value))
+      || (ts.isFunctionExpression(scope) && scope.name?.text === value))) return true;
+    if (ts.isCatchClause(scope) && scope.variableDeclaration && bindingNameContains(scope.variableDeclaration.name, value)) return true;
+    if ((ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope))) {
+      const initializer = scope.initializer;
+      if (initializer && ts.isVariableDeclarationList(initializer)
+        && initializer.declarations.some(declaration => bindingNameContains(declaration.name, value))) return true;
+    }
+    if (!ts.isBlock(scope) && !ts.isSourceFile(scope) && !ts.isCaseBlock(scope) && !ts.isModuleBlock(scope)) return false;
+    const statements: readonly ts.Statement[] = ts.isCaseBlock(scope)
+      ? scope.clauses.flatMap(clause => [...clause.statements])
+      : scope.statements;
+    return statements.some(statement => {
+      if (ts.isVariableStatement(statement)) return statement.declarationList.declarations.some(declaration => bindingNameContains(declaration.name, value));
+      if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === value) return true;
+      return false;
+    });
+  };
+  const functionHasNestedVar = (scope: ts.SignatureDeclaration, value: string): boolean => {
+    let found = false;
+    const inspect = (node: ts.Node): void => {
+      if (found || (ts.isFunctionLike(node) && node !== scope)) return;
+      if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0
+        && node.declarations.some(declaration => bindingNameContains(declaration.name, value))) found = true;
+      ts.forEachChild(node, inspect);
+    };
+    if ('body' in scope && scope.body) inspect(scope.body);
+    return found;
+  };
+  const isShadowed = (reference: ts.Identifier, value: string, stopAt: ts.Node): boolean => {
+    let current: ts.Node | undefined = reference.parent;
+    while (current && current !== stopAt) {
+      if (scopeDeclares(current, value)) return true;
+      if (ts.isFunctionLike(current) && functionHasNestedVar(current, value)) return true;
+      current = current.parent;
+    }
+    return false;
+  };
+
+  const importedCallTarget = (info: ModuleInfo, expression: ts.LeftHandSideExpression): GraphNode | null => {
+    if (ts.isIdentifier(expression)) {
+      const binding = info.imports.get(expression.text);
+      return binding?.targetFile && binding.imported !== '*' && !isShadowed(expression, expression.text, info.sourceFile)
+        ? resolveExportedSymbol(binding.targetFile, binding.imported)
+        : null;
+    }
+    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
+      const binding = info.imports.get(expression.expression.text);
+      return binding?.targetFile && binding.imported === '*' && !isShadowed(expression.expression, expression.expression.text, info.sourceFile)
+        ? resolveExportedSymbol(binding.targetFile, expression.name.text)
+        : null;
+    }
+    return null;
+  };
+
+  const staticPropertyName = (property: ts.ObjectLiteralElementLike): string | null => {
+    if (ts.isShorthandPropertyAssignment(property)) return property.name.text;
+    if (!ts.isPropertyAssignment(property) && !ts.isMethodDeclaration(property)) return null;
+    return ts.isIdentifier(property.name) || ts.isStringLiteralLike(property.name) || ts.isNumericLiteral(property.name)
+      ? property.name.text
+      : null;
+  };
+  const spreadMayDefine = (expression: ts.Expression, name: string): boolean => {
+    if (ts.isParenthesizedExpression(expression)) return spreadMayDefine(expression.expression, name);
+    if (ts.isConditionalExpression(expression)) return spreadMayDefine(expression.whenTrue, name) || spreadMayDefine(expression.whenFalse, name);
+    if (!ts.isObjectLiteralExpression(expression)) return true;
+    return expression.properties.some(property => ts.isSpreadAssignment(property)
+      ? spreadMayDefine(property.expression, name)
+      : staticPropertyName(property) === name || staticPropertyName(property) === null);
+  };
+  const effectiveObjectProperties = (object: ts.ObjectLiteralExpression): Array<{ property: ts.ObjectLiteralElementLike; name: string; uncertain: boolean }> => {
+    const result: Array<{ property: ts.ObjectLiteralElementLike; name: string; uncertain: boolean }> = [];
+    for (let index = 0; index < object.properties.length; index += 1) {
+      const property = object.properties[index]!;
+      const name = staticPropertyName(property);
+      if (!name) continue;
+      const later = object.properties.slice(index + 1);
+      if (later.some(candidate => staticPropertyName(candidate) === name)) continue;
+      result.push({
+        property,
+        name,
+        uncertain: later.some(candidate => ts.isSpreadAssignment(candidate)
+          ? spreadMayDefine(candidate.expression, name)
+          : staticPropertyName(candidate) === null),
+      });
+    }
+    return result;
+  };
+
+  const resolvedCallsByOwnerAndEvidence = new Map<string, GraphNode[]>();
+  const compilerBoundSites = new Set(graphEdges.filter(edge => edge.kind === 'resolves_to'
+    && edge.strategy === TYPESCRIPT_COMPILER_LENS && edge.status === 'resolved' && edge.from && edge.to)
+    .map(edge => `${edge.from}\0${edge.to}`));
+  const callSites = new Map<string, GraphNode>();
+  for (const node of graphNodeById.values()) {
+    if (node.kind !== 'call-reference' || !node.sourceId.startsWith('repo:') || !node.value || typeof node.value !== 'object') continue;
+    const value = node.value as { language?: string; sourceOffset?: number; sourceEnd?: number; functionId?: string };
+    if (value.language === 'typescript' && typeof value.sourceOffset === 'number' && typeof value.sourceEnd === 'number' && value.functionId)
+      callSites.set(`${node.sourceId}\0${value.functionId}\0${value.sourceOffset}\0${value.sourceEnd}`, node);
+  }
+  for (const edge of graphEdges) {
+    if (edge.kind !== 'calls' || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
+    const target = graphNodeById.get(edge.to);
+    if (!target) continue;
+    for (const evidence of edge.evidence ?? []) {
+      const key = `${edge.from}\0${evidence}`;
+      const targets = resolvedCallsByOwnerAndEvidence.get(key) ?? [];
+      targets.push(target);
+      resolvedCallsByOwnerAndEvidence.set(key, targets);
+    }
+  }
+
+  const resolvedLocalCallTarget = (owner: GraphNode, expression: ts.LeftHandSideExpression, relative: string, line: number): GraphNode | null => {
+    if (!ts.isIdentifier(expression)) return null;
+    const candidates = (resolvedCallsByOwnerAndEvidence.get(`${owner.id}\0${relative}:${line}`) ?? [])
+      .filter(node => node.name === expression.text);
+    return candidates.length === 1 ? candidates[0]! : null;
+  };
+
+  const functionLikeCache = new Map<string, ts.FunctionLikeDeclaration | null>();
+  const functionLikeFor = (target: GraphNode): ts.FunctionLikeDeclaration | null => {
+    if (functionLikeCache.has(target.id)) return functionLikeCache.get(target.id)!;
+    if (!target.sourceId.startsWith('repo:') || !target.name) return null;
+    const file = target.sourceId.slice('repo:'.length);
+    const info = moduleInfos.get(file);
+    if (!info) return null;
+    const targetLine = Number(/:(\d+)(?::|$)/u.exec(target.locator)?.[1] ?? -1);
+    let match: ts.FunctionLikeDeclaration | null = null;
+    const lineOf = (node: ts.Node) => info.sourceFile.getLineAndCharacterOfPosition(node.getStart(info.sourceFile)).line + 1;
+    const inspect = (node: ts.Node): void => {
+      if (match) return;
+      if (ts.isFunctionDeclaration(node) && node.name?.text === target.name && lineOf(node) === targetLine) match = node;
+      else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === target.name && lineOf(node) === targetLine) {
+        const initializer = node.initializer;
+        if (initializer && (ts.isArrowFunction(initializer) || ts.isFunctionExpression(initializer))) match = initializer;
+      }
+      if (!match) ts.forEachChild(node, inspect);
+    };
+    inspect(info.sourceFile);
+    functionLikeCache.set(target.id, match);
+    return match;
+  };
+
+  type CallbackBehavior = 'invoked' | 'not-invoked' | 'unresolved';
+  const callbackBehaviorCache = new Map<string, CallbackBehavior>();
+  const callbackBehavior = (target: GraphNode, parameterIndex: number, property: string | null, seen = new Set<string>()): CallbackBehavior => {
+    const key = `${target.id}:${parameterIndex}:${property}`;
+    const cached = callbackBehaviorCache.get(key);
+    if (cached) return cached;
+    if (seen.has(key)) return 'unresolved';
+    seen.add(key);
+    const wrapper = functionLikeFor(target);
+    if (!wrapper?.body || !target.sourceId.startsWith('repo:')) return 'unresolved';
+    const parameter = wrapper.parameters[parameterIndex];
+    if (!parameter || parameter.initializer || parameter.dotDotDotToken) return 'unresolved';
+    let boundName: ts.Identifier;
+    if (property === null && ts.isIdentifier(parameter.name)) boundName = parameter.name;
+    else if (property !== null && ts.isObjectBindingPattern(parameter.name)) {
+      if (parameter.name.elements.some(element => element.propertyName && ts.isComputedPropertyName(element.propertyName))) return 'unresolved';
+      const bindings = parameter.name.elements.filter(element => {
+        const external = element.propertyName && (ts.isIdentifier(element.propertyName) || ts.isStringLiteralLike(element.propertyName) || ts.isNumericLiteral(element.propertyName))
+          ? element.propertyName.text : ts.isIdentifier(element.name) ? element.name.text : '';
+        return external === property;
+      });
+      const bound = bindings[0];
+      if (bindings.length !== 1 || !bound || !ts.isIdentifier(bound.name) || bound.initializer) return 'unresolved';
+      boundName = bound.name;
+    } else return 'unresolved';
+    const local = boundName.text;
+    const file = target.sourceId.slice('repo:'.length);
+    const info = moduleInfos.get(file)!;
+    let directlyInvoked = false;
+    let ambiguous = false;
+    const forwarded: CallbackBehavior[] = [];
+    const adapterBehavior = (adapter: ts.ArrowFunction | ts.FunctionExpression): CallbackBehavior => {
+      let invoked = false;
+      let uncertain = false;
+      const initializerCaptures = (initializer: ts.Expression): boolean => {
+        let captures = false;
+        const inspectInitializer = (node: ts.Node): void => {
+          if (captures) return;
+          if (ts.isIdentifier(node) && node.text === local && !isShadowed(node, local, wrapper)) captures = true;
+          ts.forEachChild(node, inspectInitializer);
+        };
+        inspectInitializer(initializer);
+        return captures;
+      };
+      if (adapter.parameters.some(parameter => parameter.initializer && initializerCaptures(parameter.initializer))) uncertain = true;
+      const inspectAdapter = (node: ts.Node): void => {
+        if (ts.isFunctionLike(node) && node !== adapter) {
+          let captures = false;
+          const inspectCapture = (nested: ts.Node): void => {
+            if (captures) return;
+            if (ts.isIdentifier(nested) && nested.text === local && !isShadowed(nested, local, wrapper)) captures = true;
+            ts.forEachChild(nested, inspectCapture);
+          };
+          const nestedBody = 'body' in node ? node.body as ts.ConciseBody | undefined : undefined;
+          if (nestedBody) inspectCapture(nestedBody);
+          if (captures) uncertain = true;
+          return;
+        }
+        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === local
+          && !isShadowed(node.expression, local, wrapper)) invoked = true;
+        if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && node.left.text === local
+          && !isShadowed(node.left, local, wrapper)
+          && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) uncertain = true;
+        if (ts.isIdentifier(node) && node.text === local
+          && !isShadowed(node, local, wrapper)
+          && !(ts.isCallExpression(node.parent) && node.parent.expression === node)
+          && !(ts.isBinaryExpression(node.parent) && node.parent.left === node)) uncertain = true;
+        ts.forEachChild(node, inspectAdapter);
+      };
+      inspectAdapter(adapter.body);
+      return uncertain ? 'unresolved' : invoked ? 'invoked' : 'not-invoked';
+    };
+    const inspect = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node) && node !== wrapper) {
+        const property = node.parent;
+        const object = ts.isPropertyAssignment(property) && property.initializer === node && ts.isObjectLiteralExpression(property.parent)
+          ? property.parent
+          : null;
+        const forwardingCall = object && ts.isCallExpression(object.parent) ? object.parent : null;
+        const forwardingTarget = forwardingCall
+          ? importedCallTarget(info, forwardingCall.expression)
+            ?? resolvedLocalCallTarget(target, forwardingCall.expression, file, info.sourceFile.getLineAndCharacterOfPosition(forwardingCall.getStart(info.sourceFile)).line + 1)
+          : null;
+        if (forwardingTarget) return;
+        let captures = false;
+        const inspectCapture = (nested: ts.Node): void => {
+          if (captures) return;
+          if (ts.isIdentifier(nested) && nested.text === local && !isShadowed(nested, local, wrapper)) captures = true;
+          ts.forEachChild(nested, inspectCapture);
+        };
+        const nestedBody = 'body' in node ? node.body as ts.ConciseBody | undefined : undefined;
+        if (nestedBody) inspectCapture(nestedBody);
+        if (captures) ambiguous = true;
+        return;
+      }
+      const isPropertyName = (ts.isPropertyAssignment(node.parent) || ts.isMethodDeclaration(node.parent)) && node.parent.name === node;
+      if (ts.isIdentifier(node) && node.text === local && node !== boundName && !isPropertyName && !isShadowed(node, local, wrapper)) {
+        const directCallee = ts.isCallExpression(node.parent) && node.parent.expression === node;
+        const forwardedProperty = ((ts.isPropertyAssignment(node.parent) && node.parent.initializer === node)
+          || (ts.isShorthandPropertyAssignment(node.parent) && node.parent.name === node))
+          && ts.isObjectLiteralExpression(node.parent.parent) && ts.isCallExpression(node.parent.parent.parent)
+          && Boolean(importedCallTarget(info, node.parent.parent.parent.expression));
+        const forwardedArgument = ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)
+          && Boolean(importedCallTarget(info, node.parent.expression)
+            ?? resolvedLocalCallTarget(target, node.parent.expression, file, info.sourceFile.getLineAndCharacterOfPosition(node.parent.getStart(info.sourceFile)).line + 1));
+        if (!directCallee && !forwardedProperty && !forwardedArgument) ambiguous = true;
+      }
+      if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && node.left.text === local
+        && !isShadowed(node.left, local, wrapper)
+        && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment) ambiguous = true;
+      if (ts.isReturnStatement(node) && node.expression && ts.isIdentifier(node.expression) && node.expression.text === local
+        && !isShadowed(node.expression, local, wrapper)) ambiguous = true;
+      if (ts.isCallExpression(node)) {
+        if (ts.isIdentifier(node.expression) && node.expression.text === local && !isShadowed(node.expression, local, wrapper)) directlyInvoked = true;
+        const forwardedTarget = importedCallTarget(info, node.expression)
+          ?? resolvedLocalCallTarget(target, node.expression, file, info.sourceFile.getLineAndCharacterOfPosition(node.getStart(info.sourceFile)).line + 1);
+        for (const [argumentIndex, argument] of node.arguments.entries()) {
+          if (!ts.isObjectLiteralExpression(argument)) {
+            if (ts.isIdentifier(argument) && argument.text === local && !isShadowed(argument, local, wrapper)) {
+              if (!forwardedTarget) ambiguous = true;
+              else forwarded.push(callbackBehavior(forwardedTarget, argumentIndex, null, new Set(seen)));
+            }
+            continue;
+          }
+          for (const { property: item, name: forwardedProperty, uncertain } of effectiveObjectProperties(argument)) {
+            if (ts.isPropertyAssignment(item) && (ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer))) {
+              const downstream = forwardedTarget
+                ? callbackBehavior(forwardedTarget, argumentIndex, forwardedProperty, new Set(seen))
+                : 'unresolved';
+              const adapter = adapterBehavior(item.initializer);
+              forwarded.push(uncertain ? 'unresolved' : downstream === 'invoked' ? adapter : downstream === 'unresolved' ? 'unresolved' : 'not-invoked');
+              continue;
+            }
+            const forwardsLocal = ts.isPropertyAssignment(item) && ts.isIdentifier(item.initializer) && item.initializer.text === local
+              && !isShadowed(item.initializer, local, wrapper)
+              || ts.isShorthandPropertyAssignment(item) && item.name.text === local && !isShadowed(item.name, local, wrapper);
+            if (!forwardsLocal) continue;
+            if (uncertain || !forwardedTarget) ambiguous = true;
+            else forwarded.push(callbackBehavior(forwardedTarget, argumentIndex, forwardedProperty, new Set(seen)));
+          }
+        }
+      }
+      ts.forEachChild(node, inspect);
+    };
+    inspect(wrapper.body);
+    const result = ambiguous || forwarded.includes('unresolved')
+      ? 'unresolved'
+      : directlyInvoked || forwarded.includes('invoked') ? 'invoked' : 'not-invoked';
+    callbackBehaviorCache.set(key, result);
+    return result;
+  };
+
+  const unwrapValue = (expression: ts.Expression): ts.Expression => {
+    let current = expression;
+    while (ts.isParenthesizedExpression(current) || ts.isAwaitExpression(current) || ts.isAsExpression(current)
+      || ts.isNonNullExpression(current) || ts.isSatisfiesExpression(current)) current = current.expression;
+    return current;
+  };
+  const returnedExpression = (target: GraphNode): { info: ModuleInfo; expression: ts.Expression; wrapper: ts.FunctionLikeDeclaration } | null => {
+    const wrapper = functionLikeFor(target);
+    if (!wrapper?.body || !target.sourceId.startsWith('repo:')) return null;
+    const info = moduleInfos.get(target.sourceId.slice('repo:'.length));
+    if (!info) return null;
+    if (!ts.isBlock(wrapper.body)) return { info, expression: wrapper.body, wrapper };
+    const returns: ts.Expression[] = [];
+    const inspect = (node: ts.Node): void => {
+      if (ts.isFunctionLike(node) && node !== wrapper) return;
+      if (ts.isReturnStatement(node) && node.expression) returns.push(node.expression);
+      ts.forEachChild(node, inspect);
+    };
+    inspect(wrapper.body);
+    return returns.length === 1 && returns[0]!.parent.parent === wrapper.body ? { info, expression: returns[0]!, wrapper } : null;
+  };
+  const enclosingFunctionLike = (node: ts.Node): ts.FunctionLikeDeclaration | null => {
+    let current: ts.Node | undefined = node;
+    while (current && !ts.isSourceFile(current)) {
+      if (ts.isFunctionLike(current) && 'body' in current) return current as ts.FunctionLikeDeclaration;
+      current = current.parent;
+    }
+    return null;
+  };
+  const declarationsInScope = (scope: ts.Node, name: string): ts.Declaration[] => {
+    const declarations: ts.Declaration[] = [];
+    const addBinding = (declaration: ts.VariableDeclaration | ts.ParameterDeclaration): void => {
+      if (bindingNameContains(declaration.name, name)) declarations.push(declaration);
+    };
+    if (ts.isFunctionLike(scope)) {
+      scope.parameters.forEach(addBinding);
+      if (ts.isFunctionExpression(scope) && scope.name?.text === name) declarations.push(scope);
+      const inspectVar = (node: ts.Node): void => {
+        if (node !== scope && ts.isFunctionLike(node)) return;
+        if (ts.isVariableDeclarationList(node) && (node.flags & ts.NodeFlags.BlockScoped) === 0) node.declarations.forEach(addBinding);
+        ts.forEachChild(node, inspectVar);
+      };
+      if ('body' in scope && scope.body) inspectVar(scope.body);
+    }
+    if (ts.isCatchClause(scope) && scope.variableDeclaration) addBinding(scope.variableDeclaration);
+    if (ts.isForStatement(scope) || ts.isForInStatement(scope) || ts.isForOfStatement(scope)) {
+      const initializer = scope.initializer;
+      if (initializer && ts.isVariableDeclarationList(initializer)) initializer.declarations.forEach(addBinding);
+    }
+    if (ts.isBlock(scope) || ts.isSourceFile(scope) || ts.isCaseBlock(scope) || ts.isModuleBlock(scope)) {
+      const statements: readonly ts.Statement[] = ts.isCaseBlock(scope) ? scope.clauses.flatMap(clause => [...clause.statements]) : scope.statements;
+      for (const statement of statements) {
+        if (ts.isVariableStatement(statement)) statement.declarationList.declarations.forEach(addBinding);
+        else if ((ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) && statement.name?.text === name) declarations.push(statement);
+      }
+    }
+    return declarations;
+  };
+  const resolveLexicalDeclaration = (reference: ts.Identifier, stopAt: ts.Node): ts.Declaration | null => {
+    let current: ts.Node | undefined = reference.parent;
+    while (current) {
+      const matches = declarationsInScope(current, reference.text);
+      if (matches.length) return matches.length === 1 ? matches[0]! : null;
+      if (current === stopAt) break;
+      current = current.parent;
+    }
+    return null;
+  };
+  const bindingUseIsSafe = (
+    info: ModuleInfo,
+    declaration: ts.VariableDeclaration,
+    finalValue: ts.Expression,
+    path: string[],
+    allowReturn: boolean,
+    seen: Set<ts.VariableDeclaration>,
+    separatedSiblings = new Set<string>(),
+  ): boolean => {
+    if (!ts.isIdentifier(declaration.name) || !declaration.initializer || seen.has(declaration)) return false;
+    const declarationName = declaration.name.text;
+    if (declaration.getStart(info.sourceFile) >= finalValue.getStart(info.sourceFile)) return false;
+    seen.add(declaration);
+    const root = enclosingFunctionLike(declaration) ?? info.sourceFile;
+    let safe = true;
+    const assignmentKind = (node: ts.Node): boolean => ts.isBinaryExpression(node.parent) && node.parent.left === node
+      && node.parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && node.parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
+    const mutationThrough = (node: ts.Expression): boolean => {
+      let current: ts.Expression = node;
+      while (ts.isPropertyAccessExpression(current.parent) && current.parent.expression === current) current = current.parent;
+      return assignmentKind(current) || (ts.isPrefixUnaryExpression(current.parent) || ts.isPostfixUnaryExpression(current.parent)) && current.parent.operand === current;
+    };
+    const aliasDeclaration = (node: ts.Expression): ts.VariableDeclaration | null =>
+      ts.isVariableDeclaration(node.parent) && node.parent.initializer === node && ts.isIdentifier(node.parent.name) ? node.parent : null;
+    const useSafe = (node: ts.Expression, remainingPath: string[]): boolean => {
+      if (mutationThrough(node)) return false;
+      if (node === finalValue) return true;
+      const alias = aliasDeclaration(node);
+      if (alias) return bindingUseIsSafe(info, alias, finalValue, remainingPath, allowReturn, seen, separatedSiblings);
+      if (ts.isReturnStatement(node.parent) && node.parent.expression === node) return allowReturn && ts.isFunctionLike(root) && 'body' in root && node.parent.parent === root.body;
+      if (ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)) return false;
+      return false;
+    };
+    const inspect = (node: ts.Node): void => {
+      if (!safe) return;
+      if (ts.isIdentifier(node) && node.text === declarationName && node !== declaration.name
+        && resolveLexicalDeclaration(node, root) === declaration) {
+        if (enclosingFunctionLike(node) !== enclosingFunctionLike(declaration)) { safe = false; return; }
+        if (assignmentKind(node)) { safe = false; return; }
+        if (!path.length) { if (!useSafe(node, [])) safe = false; return; }
+        let value: ts.Expression = node;
+        let matched = true;
+        for (const segment of path) {
+          if (!ts.isPropertyAccessExpression(value.parent) || value.parent.expression !== value || value.parent.name.text !== segment) { matched = false; break; }
+          value = value.parent;
+        }
+        if (matched) { if (!useSafe(value, [])) safe = false; return; }
+        if (ts.isCallExpression(node.parent) && node.parent.arguments.includes(node)) { safe = false; return; }
+        if (!ts.isPropertyAccessExpression(node.parent) || node.parent.expression !== node || mutationThrough(node)) { safe = false; return; }
+        const sibling = node.parent;
+        if (!separatedSiblings.has(sibling.name.text)
+          || !(ts.isVoidExpression(sibling.parent)
+            || ts.isPropertyAssignment(sibling.parent) && sibling.parent.initializer === sibling)) safe = false;
+      }
+      ts.forEachChild(node, inspect);
+    };
+    inspect(root);
+    return safe;
+  };
+  type Separation = 'separated' | 'concrete-interference' | 'unknown';
+  const exactObjectSeparation = (info: ModuleInfo, object: ts.ObjectLiteralExpression, targetName: string): Map<string, Separation> => {
+    const result = new Map<string, Separation>();
+    const properties = object.properties;
+    if (properties.some(property => ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)
+      || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property) || ts.isMethodDeclaration(property))) return result;
+    const named = properties.map(property => ({ property, name: staticPropertyName(property) }));
+    if (named.some(item => !item.name || item.name === '__proto__') || new Set(named.map(item => item.name)).size !== named.length) return result;
+    const target = named.find(item => item.name === targetName)?.property;
+    if (!target || !ts.isPropertyAssignment(target)) return result;
+    const targetValue = unwrapValue(target.initializer);
+    const targetBinding = ts.isIdentifier(targetValue) ? resolveLexicalDeclaration(targetValue, enclosingFunctionLike(targetValue) ?? info.sourceFile) : null;
+    for (const item of named) {
+      if (item.name === targetName || !ts.isPropertyAssignment(item.property)) continue;
+      const value = unwrapValue(item.property.initializer);
+      const binding = ts.isIdentifier(value) ? resolveLexicalDeclaration(value, enclosingFunctionLike(value) ?? info.sourceFile) : null;
+      if (binding && targetBinding && binding === targetBinding) result.set(item.name!, 'concrete-interference');
+      else if (ts.isStringLiteralLike(value) || ts.isNumericLiteral(value)
+        || value.kind === ts.SyntaxKind.TrueKeyword || value.kind === ts.SyntaxKind.FalseKeyword || value.kind === ts.SyntaxKind.NullKeyword) result.set(item.name!, 'separated');
+      else result.set(item.name!, 'unknown');
+    }
+    return result;
+  };
+  const freshArrayValue = (info: ModuleInfo, input: ts.Expression, seen = new Set<string>(), scope?: ts.Node): boolean => {
+    const expression = unwrapValue(input);
+    const key = `${info.sourceFile.fileName}:${expression.pos}:${expression.end}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    if (ts.isArrayLiteralExpression(expression)) return true;
+    if (ts.isIdentifier(expression)) {
+      const root = scope ?? enclosingFunctionLike(expression) ?? info.sourceFile;
+      const declaration = resolveLexicalDeclaration(expression, root);
+      if (!declaration || !ts.isVariableDeclaration(declaration) || !bindingUseIsSafe(info, declaration, expression, [], ts.isReturnStatement(expression.parent), new Set())) return false;
+      return declaration.initializer ? freshArrayValue(info, declaration.initializer, seen, root) : false;
+    }
+    if (ts.isCallExpression(expression)) {
+      const target = importedCallTarget(info, expression.expression);
+      const returned = target ? returnedExpression(target) : null;
+      return returned ? freshArrayValue(returned.info, returned.expression, seen, returned.wrapper) : false;
+    }
+    if (ts.isPropertyAccessExpression(expression)) {
+      const object = unwrapValue(expression.expression);
+      let objectInfo = info;
+      let objectScope = scope;
+      let objectValue: ts.Expression | null = object;
+      let objectDeclaration: ts.VariableDeclaration | null = null;
+      if (ts.isIdentifier(object)) {
+        const root = scope ?? enclosingFunctionLike(object) ?? info.sourceFile;
+        const declaration = resolveLexicalDeclaration(object, root);
+        if (!declaration || !ts.isVariableDeclaration(declaration)) return false;
+        objectDeclaration = declaration;
+        objectValue = declaration.initializer ?? null;
+      }
+      if (objectValue) objectValue = unwrapValue(objectValue);
+      if (objectValue && ts.isCallExpression(objectValue)) {
+        const target = importedCallTarget(objectInfo, objectValue.expression);
+        const returned = target ? returnedExpression(target) : null;
+        if (!returned) return false;
+        objectInfo = returned.info;
+        objectScope = returned.wrapper;
+        objectValue = unwrapValue(returned.expression);
+      }
+      if (!objectValue || !ts.isObjectLiteralExpression(objectValue)) return false;
+      if (objectValue.properties.some(property => ts.isSpreadAssignment(property) || ts.isComputedPropertyName(property.name)
+        || ts.isGetAccessorDeclaration(property) || ts.isSetAccessorDeclaration(property) || ts.isMethodDeclaration(property))) return false;
+      const properties = objectValue.properties.filter(property => staticPropertyName(property) === expression.name.text);
+      if (properties.length !== 1 || !ts.isPropertyAssignment(properties[0]!)) return false;
+      const separation = exactObjectSeparation(objectInfo, objectValue, expression.name.text);
+      const separatedSiblings = new Set([...separation].filter(([, status]) => status === 'separated').map(([name]) => name));
+      if (objectDeclaration && !bindingUseIsSafe(info, objectDeclaration, expression, [expression.name.text], false, new Set(), separatedSiblings)) return false;
+      return freshArrayValue(objectInfo, properties[0]!.initializer, seen, objectScope);
+    }
+    return false;
+  };
+
   for (const [relative, info] of moduleInfos) {
     const fromFile = fileNodes.get(relative);
     for (const binding of info.imports.values()) {
@@ -1139,26 +1921,82 @@ async function crossFileTypeScriptGraph(
       const candidates = symbolsByFile.get(relative)?.get(name) ?? [];
       return candidates.find(node => node.locator.startsWith(`${relative}:${line}`)) ?? (candidates.length === 1 ? candidates[0]! : null);
     };
+    const callbackOwnerFor = (node: ts.ArrowFunction | ts.FunctionExpression): GraphNode | null => {
+      const isolated = graphNodeById.get(`symbol:${relative}#function:isolated-callback-${node.getStart(sourceFile)}`);
+      if (isolated) return isolated;
+      const invoked = graphNodeById.get(`symbol:${relative}#function:callback-${node.getStart(sourceFile)}`);
+      if (invoked) return invoked;
+      if (ts.isCallExpression(node.parent) && node.parent.arguments[2] === node && node.parent.expression.getText(sourceFile).endsWith('.registerTool')) {
+        return graphNodeById.get(`symbol:${relative}#function:mcp-handler-${lineOf(node.parent)}-${node.parent.getStart(sourceFile)}`) ?? null;
+      }
+      return null;
+    };
+    const callbackValuesInArgument = (argument: ts.Expression): Array<ts.ArrowFunction | ts.FunctionExpression> => {
+      const callbacks: Array<ts.ArrowFunction | ts.FunctionExpression> = [];
+      const inspect = (node: ts.Node): void => {
+        if (ts.isArrowFunction(node) || ts.isFunctionExpression(node)) {
+          callbacks.push(node);
+          return;
+        }
+        if (ts.isCallExpression(node)) return;
+        ts.forEachChild(node, inspect);
+      };
+      inspect(argument);
+      return callbacks;
+    };
+    const enclosingFunction = (node: ts.Node): ts.FunctionLikeDeclaration | undefined => {
+      let current: ts.Node | undefined = node.parent;
+      while (current && !ts.isSourceFile(current)) {
+        if (ts.isFunctionLike(current) && 'body' in current) return current as ts.FunctionLikeDeclaration;
+        current = current.parent;
+      }
+      return undefined;
+    };
     const visit = (node: ts.Node): void => {
       let pushed = false;
       let owner: GraphNode | null = null;
       if (ts.isFunctionDeclaration(node) && node.name) owner = ownerFor(node.name.text, lineOf(node));
       else if (ts.isMethodDeclaration(node) && node.name && ts.isIdentifier(node.name)) owner = ownerFor(node.name.text, lineOf(node));
       else if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer && (ts.isArrowFunction(node.initializer) || ts.isFunctionExpression(node.initializer))) owner = ownerFor(node.name.text, lineOf(node));
+      else if ((ts.isArrowFunction(node) || ts.isFunctionExpression(node))
+        && !(ts.isVariableDeclaration(node.parent) && node.parent.initializer === node)) owner = callbackOwnerFor(node);
       if (owner) { owners.push(owner); pushed = true; }
 
       if (ts.isCallExpression(node)) {
-        let target: GraphNode | null = null;
-        if (ts.isIdentifier(node.expression)) {
-          const binding = info.imports.get(node.expression.text);
-          if (binding?.targetFile && binding.imported !== '*') target = resolveExportedSymbol(binding.targetFile, binding.imported);
-        } else if (ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)) {
-          const binding = info.imports.get(node.expression.expression.text);
-          if (binding?.targetFile && binding.imported === '*') target = resolveExportedSymbol(binding.targetFile, node.expression.name.text);
+        const caller = owners.at(-1) ?? fromFile ?? null;
+        const classifiedCallbacks = new Set<string>();
+        const importedTarget = importedCallTarget(info, node.expression);
+        const target = importedTarget ?? (caller ? resolvedLocalCallTarget(caller, node.expression, relative, lineOf(node)) : null);
+        if (!target && caller && ts.isPropertyAccessExpression(node.expression) && node.expression.name.text === 'map'
+          && freshArrayValue(info, node.expression.expression, new Set(), enclosingFunction(node))) {
+          const candidate = node.arguments[0];
+          if (candidate && (ts.isArrowFunction(candidate) || ts.isFunctionExpression(candidate))) {
+            const callback = callbackOwnerFor(candidate);
+            if (callback) {
+              classifiedCallbacks.add(callback.id);
+              addedEdges.push(resolution({
+                from: caller.id,
+                to: callback.id,
+                kind: 'invokes',
+                strategy: 'fresh-array-callback-invocation',
+                confidence: 1,
+                status: 'resolved',
+                evidence: [`${relative}:${lineOf(node)}`, 'may invoke through ordinary unmodified Array built-in map'],
+                layer: 'structural',
+                checkpoint: false,
+              }));
+            }
+          }
         }
         if (target) {
-          const caller = owners.at(-1) ?? fromFile ?? null;
-          if (caller && caller.id !== target.id) addedEdges.push(resolution({
+          const site = caller ? callSites.get(`repo:${relative}\0${caller.id}\0${node.getStart(sourceFile)}\0${node.getEnd()}`) : undefined;
+          const compilerBound = Boolean(site && compilerBoundSites.has(`${site.id}\0${target.id}`));
+          if (site && importedTarget && !compilerBound) addedEdges.push(resolution({
+            from: site.id, to: target.id, kind: 'resolves_to', strategy: 'call-target-binding',
+            confidence: 1, status: 'resolved', evidence: [site.locator],
+            layer: 'structural', checkpoint: false,
+          }));
+          if (importedTarget && caller && caller.id !== target.id && !compilerBound) addedEdges.push(resolution({
             from: caller.id,
             to: target.id,
             kind: 'calls',
@@ -1169,6 +2007,97 @@ async function crossFileTypeScriptGraph(
             layer: 'structural',
             checkpoint: false,
           }));
+
+          const wrapper = functionLikeFor(target);
+          if (caller) {
+            for (const [argumentIndex, object] of node.arguments.entries()) {
+              const parameter = wrapper?.parameters[argumentIndex];
+              if (!ts.isObjectLiteralExpression(object)) continue;
+              for (const item of object.properties) {
+                if (!ts.isPropertyAssignment(item) || !(ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer))) continue;
+                if (!staticPropertyName(item)) continue;
+                const callback = callbackOwnerFor(item.initializer);
+                if (callback) classifiedCallbacks.add(callback.id);
+              }
+              for (const { property: item, name: property, uncertain } of effectiveObjectProperties(object)) {
+              if (!ts.isPropertyAssignment(item) || !(ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer))) continue;
+              const callback = callbackOwnerFor(item.initializer);
+              if (!callback) continue;
+              const behavior = uncertain || !parameter || !ts.isObjectBindingPattern(parameter.name)
+                ? 'unresolved'
+                : callbackBehavior(target, argumentIndex, property);
+              if (behavior === 'not-invoked') continue;
+              addedEdges.push(resolution({
+                from: caller.id,
+                to: callback.id,
+                kind: 'invokes',
+                strategy: behavior === 'invoked' ? 'callback-parameter-invocation' : 'callback-transfer-unresolved',
+                confidence: behavior === 'invoked' ? 1 : null,
+                status: behavior === 'invoked' ? 'resolved' : 'unresolved',
+                evidence: [`${relative}:${lineOf(node)}`, target.locator],
+                layer: 'structural',
+                checkpoint: false,
+              }));
+            }
+            }
+          }
+        } else {
+          const importedBinding = ts.isIdentifier(node.expression)
+            ? info.imports.get(node.expression.text)
+            : ts.isPropertyAccessExpression(node.expression) && ts.isIdentifier(node.expression.expression)
+              ? info.imports.get(node.expression.expression.text)
+              : null;
+          if (caller) {
+            for (const object of node.arguments) {
+              if (!ts.isObjectLiteralExpression(object)) continue;
+              for (const item of object.properties) {
+                if (!ts.isPropertyAssignment(item) || !(ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer))) continue;
+                if (!staticPropertyName(item)) continue;
+                const callback = callbackOwnerFor(item.initializer);
+                if (callback) classifiedCallbacks.add(callback.id);
+              }
+              for (const { property: item } of effectiveObjectProperties(object)) {
+              if (!ts.isPropertyAssignment(item) || !(ts.isArrowFunction(item.initializer) || ts.isFunctionExpression(item.initializer))) continue;
+              const callback = callbackOwnerFor(item.initializer);
+              if (!callback) continue;
+              classifiedCallbacks.add(callback.id);
+              addedEdges.push(resolution({
+                from: caller.id,
+                to: callback.id,
+                kind: 'invokes',
+                strategy: 'callback-transfer-unresolved',
+                confidence: null,
+                status: 'unresolved',
+                evidence: [`${relative}:${lineOf(node)}`, importedBinding?.module ?? node.expression.getText(sourceFile)],
+                layer: 'structural',
+                checkpoint: false,
+              }));
+            }
+            }
+          }
+        }
+        if (caller) {
+          for (const [argumentIndex, argument] of node.arguments.entries()) {
+            for (const callbackNode of callbackValuesInArgument(argument)) {
+              const callback = callbackOwnerFor(callbackNode);
+              if (!callback || classifiedCallbacks.has(callback.id)) continue;
+              classifiedCallbacks.add(callback.id);
+              const direct = callbackNode === argument;
+              const behavior = direct && target ? callbackBehavior(target, argumentIndex, null) : 'unresolved';
+              if (behavior === 'not-invoked') continue;
+              addedEdges.push(resolution({
+                from: caller.id,
+                to: callback.id,
+                kind: 'invokes',
+                strategy: behavior === 'invoked' ? 'callback-parameter-invocation' : 'callback-transfer-unresolved',
+                confidence: behavior === 'invoked' ? 1 : null,
+                status: behavior === 'invoked' ? 'resolved' : 'unresolved',
+                evidence: [`${relative}:${lineOf(node)}`, ...(target ? [target.locator] : [node.expression.getText(sourceFile)])],
+                layer: 'structural',
+                checkpoint: false,
+              }));
+            }
+          }
         }
       }
 
@@ -1315,11 +2244,40 @@ function addFrameworkSemantics(input: {
     input.evidence.push(proof);
     const mcpId = `mcp:${toolName}`;
     input.nodes.push(semanticEntity({ id: mcpId, sourceId: proof.sourceId, kind: 'mcp', locator: node.locator, name: toolName, value: { tool: toolName }, evidenceIds: [proof.id], tags: ['protocol-observed'] }));
+    input.edges.push(semanticRelationship({ from: mcpId, to: node.id, kind: 'registered-as', evidence: [node.locator], evidenceIds: [proof.id], strategy: 'protocol-registration' }));
     const feature = featureByFile.get(relative);
     if (feature) input.edges.push(semanticRelationship({ from: mcpId, to: `feature:${feature}`, kind: 'implemented-by', evidence: [node.locator], evidenceIds: [proof.id], strategy: 'protocol-registration' }));
     const route = routeByFile.get(relative);
     if (route) input.edges.push(semanticRelationship({ from: route.id, to: mcpId, kind: 'exposes', evidence: [node.locator], evidenceIds: [proof.id], strategy: 'protocol-registration' }));
   }
+}
+
+/**
+ * The cross-file pass holds complete TypeScript SourceFile ASTs in its temporary
+ * moduleInfos map. Finish framework derivation in this separate async frame
+ * before creating the independent TypeChecker program: their AST lifetimes must
+ * not overlap merely to preserve a map that is no longer used.
+ *
+ * Output is still appended to the same W graph, with the same source facts,
+ * compiler scope, graph IDs, edge ordering and incomplete-coverage policy.
+ */
+async function deriveCrossFileAndFrameworkFacts(input: {
+  root: string;
+  sourceTexts: Map<string, string>;
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  evidence: EvidenceRecord[];
+  fileNodes: Map<string, GraphNode>;
+}): Promise<void> {
+  const crossFile = await crossFileTypeScriptGraph(input.root, input.sourceTexts,
+    input.nodes, input.edges, input.fileNodes);
+  input.nodes.push(...crossFile.nodes);
+  input.edges.push(...crossFile.edges);
+  addFrameworkSemantics({
+    sourceTexts: input.sourceTexts, moduleInfos: crossFile.moduleInfos,
+    fileNodes: input.fileNodes, nodes: input.nodes, edges: input.edges,
+    evidence: input.evidence,
+  });
 }
 
 function ensureSemanticTargets(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
@@ -1501,8 +2459,11 @@ export async function advanceRepositoryGraph(input: {
   changedFiles: RepositoryChangedFile[];
   role?: 'A' | 'W' | 'B';
 }): Promise<RepositoryGraphAdvanceResult> {
-  const maxChanged = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_CHANGED_FILES ?? 32);
-  const maxFrontier = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_FRONTIER_FILES ?? 64);
+  const maxChanged = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_CHANGED_FILES ?? Number.MAX_SAFE_INTEGER);
+  const maxFrontier = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_FRONTIER_FILES ?? Number.MAX_SAFE_INTEGER);
+  if (!Number.isSafeInteger(maxChanged) || maxChanged < 1 || !Number.isSafeInteger(maxFrontier) || maxFrontier < 1) {
+    throw new Error('Incremental graph limits must be positive safe integers');
+  }
   const sourceChanges = input.changedFiles.filter(change =>
     !isGraphMetadataPath(change.path) || Boolean(change.previousPath && !isGraphMetadataPath(change.previousPath)));
   if (sourceChanges.length > maxChanged) {
@@ -1511,6 +2472,9 @@ export async function advanceRepositoryGraph(input: {
   if (input.previous.schemaVersion !== 2 || input.previous.analyzerVersion !== ANALYZER_VERSION) {
     return { graph: null, strategy: 'fallback', reason: 'previous canonical graph analyzer/schema is incompatible', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
   }
+  if (input.previous.producerCoverage?.length) {
+    return { graph: null, strategy: 'fallback', reason: 'language producer facts require refresh for the new revision', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
+  }
   if (!input.previous.coverage || input.previous.coverage.partialFiles || input.previous.coverage.failedFiles || input.previous.coverage.skippedFiles) {
     return { graph: null, strategy: 'fallback', reason: 'previous canonical graph coverage is incomplete', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
   }
@@ -1518,6 +2482,9 @@ export async function advanceRepositoryGraph(input: {
   const frontier = incrementalFrontier(input.previous, sourceChanges, maxFrontier);
   if (frontier.reason) return { graph: null, strategy: 'fallback', reason: frontier.reason, changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
 
+  const compilerSensitive = [...frontier.paths].some(relative =>
+    CODE_EXTENSIONS.has(path.extname(relative).toLowerCase())
+    || /(^|\/)(?:tsconfig(?:\.[^/]*)?\.json|jsconfig(?:\.[^/]*)?\.json|package\.json)$/iu.test(relative));
   for (const relative of frontier.paths) {
     const ext = path.extname(relative).toLowerCase();
     if (POLYGLOT_EXTENSIONS.has(ext) || UNITY_SERIALIZED_EXTENSIONS.has(ext) || UNITY_JSON_EXTENSIONS.has(ext)) {
@@ -1606,11 +2573,40 @@ export async function advanceRepositoryGraph(input: {
     return { graph: null, strategy: 'fallback', reason: 'incremental frontier did not retain complete coverage', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
   }
 
+  if (compilerSensitive) {
+    // The TypeChecker observes the entire TS project, not only the changed
+    // frontier. Replace prior compiler-only proof and reconstruct its exact
+    // current relationships while retaining the ordinary incremental graph.
+    edges = edges.filter(edge => edge.strategy !== TYPESCRIPT_COMPILER_LENS);
+    nodes = nodes.filter(node => !(node.value && typeof node.value === 'object'
+      && (node.value as { producer?: string }).producer === TYPESCRIPT_COMPILER_LENS));
+    const allTypescript = new Map<string, string>();
+    const trackedCode = tracked.filter(file => CODE_EXTENSIONS.has(path.extname(file.path).toLowerCase())
+      && file.mode !== '120000' && file.mode !== '160000');
+    for (const file of trackedCode) {
+      const absolute = path.join(input.root, file.path);
+      try {
+        const stat = await fs.lstat(absolute);
+        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) continue;
+        allTypescript.set(file.path, await fs.readFile(absolute, 'utf8'));
+      } catch {
+        return { graph: null, strategy: 'fallback', reason: 'compiler source refresh could not read tracked input',
+          changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
+      }
+    }
+    const compiler = compilerTypeScriptReferences({
+      root: input.root, sourceTexts: allTypescript, nodes, fileNodes, options: loadCompilerOptions(input.root),
+    });
+    for (const node of compiler.nodes) nodes.push(node);
+    for (const edge of compiler.edges) edges.push(edge);
+    const warning = compilerPrecisionWarning(compiler);
+    if (warning) warnings.push(warning);
+  }
+
   if (sourceTexts.size) {
-    const crossFile = await crossFileTypeScriptGraph(input.root, sourceTexts, nodes, fileNodes);
-    nodes.push(...crossFile.nodes);
-    edges.push(...crossFile.edges);
-    addFrameworkSemantics({ sourceTexts, moduleInfos: crossFile.moduleInfos, fileNodes, nodes, edges, evidence });
+    await deriveCrossFileAndFrameworkFacts({
+      root: input.root, sourceTexts, nodes, edges, evidence, fileNodes,
+    });
   }
 
   nodes.push(...ensureSemanticTargets(nodes, edges));
@@ -1669,7 +2665,7 @@ export async function advanceRepositoryGraph(input: {
     unavailableSourceIds: [],
     coverage,
   };
-  return { graph, strategy: 'incremental', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
+  return { graph: prepareGraphSubjects(graph), strategy: 'incremental', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
 }
 
 export async function buildRepositoryGraph(input: {
@@ -1678,9 +2674,39 @@ export async function buildRepositoryGraph(input: {
   revision: string;
   root: string;
   role?: 'A' | 'W' | 'B';
+  workingTree?: boolean;
+  disposableCheckout?: boolean;
+  sourceStageCacheRoot?: string;
+  progress?: (value: GraphBuildProgress) => void;
+  joern?: { bytes: Uint8Array; version: string; projectPrefix?: string };
+}): Promise<IntelligenceGraph> {
+  const before = input.workingTree ? await sourceFingerprint(input.root, true) : null;
+  return await withPreparedProducerInputs(input, isRepositoryAnalysisIgnoredPath, async prepared => {
+    if (before && before !== await sourceFingerprint(prepared.root, true)) throw new Error('Working files changed while preparing producer inputs');
+    const graph = await buildPreparedRepositoryGraph({ ...input, root: prepared.root });
+    if (before && before !== await sourceFingerprint(input.root, true)) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
+    return prepared.dependencyProducer
+      ? { ...graph, producerCoverage: [...(graph.producerCoverage ?? []), prepared.dependencyProducer] }
+      : graph;
+  });
+}
+
+async function buildPreparedRepositoryGraph(input: {
+  project: string;
+  repository: string;
+  revision: string;
+  root: string;
+  role?: 'A' | 'W' | 'B';
+  workingTree?: boolean;
+  sourceStageCacheRoot?: string;
+  progress?: (value: GraphBuildProgress) => void;
+  joern?: { bytes: Uint8Array; version: string; projectPrefix?: string };
 }): Promise<IntelligenceGraph> {
   const createdAt = new Date().toISOString();
-  const tracked = await trackedFiles(input.root);
+  const tracked = input.workingTree ? await workingFiles(input.root) : await trackedFiles(input.root);
+  const beforeFingerprint = input.workingTree ? await sourceFingerprint(input.root, true) : null;
+  input.progress?.({ stage: 'language-producer' });
+  const languageProducer = await prepareLanguageProducer(input.root, tracked, input.workingTree);
   const eligible = tracked.filter(file => supportsSourcePath(file.path));
   const selected = [...eligible]
     .sort((left, right) => {
@@ -1708,8 +2734,14 @@ export async function buildRepositoryGraph(input: {
   const fileNodes = new Map<string, GraphNode>();
   const sourceTexts = new Map<string, string>();
   const trackedPaths = new Set(tracked.map(file => file.path));
+  input.progress?.({ stage: 'analyzing-source', completed: 0, total: selected.length });
+  let analyzedProgress = 0;
+  let reusedSourceFiles = 0;
+  const sourceStageCache = await SourceStageCache.open(input.sourceStageCacheRoot, input.project, input.repository);
 
   for (const trackedFile of selected) {
+    if (analyzedProgress && analyzedProgress % 32 === 0) input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length, ...(sourceStageCache ? { reused: reusedSourceFiles } : {}) });
+    analyzedProgress++;
     const root = path.resolve(input.root);
     const absolute = path.resolve(root, trackedFile.path);
     if (absolute !== root && !absolute.startsWith(`${root}${path.sep}`)) {
@@ -1741,7 +2773,7 @@ export async function buildRepositoryGraph(input: {
       id: `repo:${trackedFile.path}`,
       kind: 'repository-file',
       locator: trackedFile.path,
-      revision: input.revision,
+      revision: input.workingTree ? null : input.revision,
       observedAt: createdAt,
       available: true,
     };
@@ -1756,37 +2788,43 @@ export async function buildRepositoryGraph(input: {
       continue;
     }
     if (CODE_EXTENSIONS.has(path.extname(trackedFile.path).toLowerCase())) sourceTexts.set(trackedFile.path, text);
-    const result = analyzeByTechnology({ source: fileSource, text, locatorBase: trackedFile.path });
+    const contentSha256 = createHash('sha256').update(text).digest('hex');
+    const cachedSource = await sourceStageCache?.read(trackedFile.path, contentSha256);
+    if (cachedSource) reusedSourceFiles++;
+    const result = cachedSource ?? analyzeByTechnology({ source: fileSource, text, locatorBase: trackedFile.path });
+    const analyzerFailure = result.resolutions.find(edge => edge.kind === 'analysis' && edge.status === 'unresolved' && !edge.from && !edge.to);
+    if (!cachedSource && !analyzerFailure) await sourceStageCache?.write(trackedFile.path, contentSha256, result);
     nodes.push(file, ...result.observations);
     edges.push(...result.resolutions, ...result.observations.filter(node => node.layer !== 'semantic').map(node => containsEdge(file, node, trackedFile.path)));
     evidence.push(...(result.evidence ?? []));
-    const analyzerFailure = result.resolutions.find(edge => edge.kind === 'analysis' && edge.status === 'unresolved' && !edge.from && !edge.to);
     if (analyzerFailure) {
       failedFiles += 1;
-      coverageFiles.push({ path: trackedFile.path, status: 'failed', reason: analyzerFailure.evidence.join('; ') || 'analyzer failure' });
+      coverageFiles.push({ path: trackedFile.path, status: 'failed', reason: analyzerFailure.evidence.join('; ') || 'analyzer failure', contentSha256 });
     } else if (result.coverage?.status === 'partial') {
       partialFiles += 1;
-      coverageFiles.push({ path: trackedFile.path, status: 'partial', reason: result.coverage.reason ?? 'analyzer reported partial coverage' });
+      coverageFiles.push({ path: trackedFile.path, status: 'partial', reason: result.coverage.reason ?? 'analyzer reported partial coverage', contentSha256 });
     } else {
       completeFiles += 1;
-      coverageFiles.push({ path: trackedFile.path, status: 'complete' });
+      coverageFiles.push({ path: trackedFile.path, status: 'complete', contentSha256 });
     }
   }
 
+  input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length, ...(sourceStageCache ? { reused: reusedSourceFiles } : {}) });
   if (skippedOversizedFiles > 0) warnings.push(`Skipped ${skippedOversizedFiles} tracked files larger than ${MAX_FILE_BYTES} bytes.`);
   if (failedFiles > 0) warnings.push(`${failedFiles} eligible tracked files failed analysis; negative/exhaustive claims must be qualified.`);
   const repositorySource: SourceDescriptor = {
     id: 'repository',
     kind: 'repository',
     locator: input.repository,
-    revision: input.revision,
+    revision: input.workingTree ? null : input.revision,
     observedAt: createdAt,
     available: true,
     ...(warnings.length ? { warnings } : {}),
   };
 
+  input.progress?.({ stage: 'resolving-relationships' });
   resolveUnityGraph({
-    revision: input.revision,
+    revision: input.workingTree ? null : input.revision,
     createdAt,
     trackedPaths,
     nodes,
@@ -1795,13 +2833,23 @@ export async function buildRepositoryGraph(input: {
     fileNodes,
   });
   resolvePolyglotModules({ nodes, edges, fileNodes });
+  resolveGoCallCandidates({ nodes, edges });
   resolveCSharpReferences({ nodes, edges });
   resolveUnityReverseUsage({ nodes, edges, fileNodes });
 
-  const crossFile = await crossFileTypeScriptGraph(input.root, sourceTexts, nodes, fileNodes);
-  nodes.push(...crossFile.nodes);
-  edges.push(...crossFile.edges);
-  addFrameworkSemantics({ sourceTexts, moduleInfos: crossFile.moduleInfos, fileNodes, nodes, edges, evidence });
+  const compiler = compilerTypeScriptReferences({
+    root: input.root, sourceTexts, nodes, fileNodes, options: loadCompilerOptions(input.root),
+  });
+  for (const node of compiler.nodes) nodes.push(node);
+  for (const edge of compiler.edges) edges.push(edge);
+  await deriveCrossFileAndFrameworkFacts({
+    root: input.root, sourceTexts, nodes, edges, evidence, fileNodes,
+  });
+  const compilerWarning = compilerPrecisionWarning(compiler);
+  if (compilerWarning) {
+    warnings.push(compilerWarning);
+    repositorySource.warnings = [...warnings];
+  }
   nodes.push(...ensureSemanticTargets(nodes, edges));
   const merged = mergeNodes(nodes);
   nodes = merged.nodes;
@@ -1809,7 +2857,9 @@ export async function buildRepositoryGraph(input: {
   edges = resolveFrameworkSpine(nodes, edges);
   edges = dedupeEdges(resolveEvidenceSpine(nodes, resolveCrossSource(nodes, edges)));
 
-  const fingerprint = await sourceFingerprint(input.root);
+  sourceTexts.clear();
+  const fingerprint = await sourceFingerprint(input.root, input.workingTree);
+  if (beforeFingerprint && beforeFingerprint !== fingerprint) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
   const fingerprints = graphFingerprints(nodes, edges, evidence);
   const skippedFileLimitFiles = Math.max(0, eligible.length - selected.length);
   const skippedFiles = skippedOversizedFiles + skippedNonRegularFiles + skippedFileLimitFiles;
@@ -1827,14 +2877,15 @@ export async function buildRepositoryGraph(input: {
     skippedFileLimitFiles,
     files: coverageFiles.sort((a, b) => a.path.localeCompare(b.path)),
   };
-  return {
+  const graph: IntelligenceGraph = {
     schemaVersion: 2,
     analyzerVersion: ANALYZER_VERSION,
-    graphId: `repo-${input.revision}-${stableHash([fingerprint, ANALYZER_VERSION]).slice(0, 10)}`,
+    graphId: input.workingTree ? `worktree-${fingerprint}-${stableHash([input.revision, ANALYZER_VERSION]).slice(0, 10)}` : `repo-${input.revision}-${stableHash([fingerprint, ANALYZER_VERSION]).slice(0, 10)}`,
     project: input.project,
     role: input.role ?? 'W',
     createdAt,
-    repositoryRevision: input.revision,
+    repositoryRevision: input.workingTree ? null : input.revision,
+    ...(input.workingTree ? { sourceState: { kind: 'working-tree' as const, headRevision: input.revision } } : {}),
     sourceFingerprint: fingerprint,
     topologyFingerprint: fingerprints.topologyFingerprint,
     evidenceFingerprint: fingerprints.evidenceFingerprint,
@@ -1842,10 +2893,33 @@ export async function buildRepositoryGraph(input: {
     evidence,
     nodes,
     edges,
-    namingDivergences: deriveNamingDivergences(nodes, edges),
+    namingDivergences: [],
     explicitValueConflicts: merged.conflicts,
-    unmatchedNodeIds: deriveUnmatched(nodes, edges),
+    unmatchedNodeIds: [],
     unavailableSourceIds: [],
     coverage,
   };
+  input.progress?.({ stage: 'reconciling-producers' });
+  let produced = await addLanguageProducerFacts(input.root, graph, languageProducer);
+  if (input.joern) {
+    const { projectJoernDataflowBytes } = await import('./joernDataflow.js');
+    const projection = await projectJoernDataflowBytes({ root: input.root, graph: produced, bytes: input.joern.bytes, producerVersion: input.joern.version, ...(input.joern.projectPrefix ? { projectPrefix: input.joern.projectPrefix } : {}) });
+    const counts = projection.counts;
+    const producerCoverage: NonNullable<IntelligenceGraph['producerCoverage']>[number] = {
+      producer: projection.producer.name, version: projection.producer.version,
+      indexSha256: projection.producer.sliceSha256, state: 'partial',
+      reason: `Bounded Joern candidate slice: ${counts.candidateFlowEdges} matched, ${counts.unlocatedFlowEdges} unlocated edges; ${counts.sourceLocatedNodes} matched, ${counts.sourceUnlocatedNodes} unlocated source nodes; ${counts.sourceExpressionAnchors} source-expression links. Missing flows do not prove absence; caller-supplied slice is not producer attestation or runtime proof.`,
+    };
+    const sourceIdentity = produced.sourceState?.headRevision ?? produced.repositoryRevision!;
+    const graphSuffix = stableHash([produced.graphId, projection.producer.version, projection.producer.sliceSha256, input.joern.projectPrefix ?? '']).slice(0, 10);
+    const graphId = produced.sourceState ? `worktree-${produced.sourceFingerprint}-${graphSuffix}` : `repo-${sourceIdentity}-${graphSuffix}`;
+    produced = { ...projection.graph, graphId, producerCoverage: [...(produced.producerCoverage ?? []), producerCoverage] };
+  }
+  if (beforeFingerprint && beforeFingerprint !== await sourceFingerprint(input.root, true)) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
+  produced.namingDivergences = deriveNamingDivergences(produced.nodes, produced.edges);
+  produced.unmatchedNodeIds = deriveUnmatched(produced.nodes, produced.edges);
+  input.progress?.({ stage: 'preparing-families' });
+  const prepared = prepareGraphSubjects(produced);
+  await sourceStageCache?.prune(trackedPaths);
+  return prepared;
 }

@@ -12,12 +12,10 @@ function append<K, V>(map: Map<K, V[]>, key: K, value: V): void {
 export interface GraphQueryContext {
   readonly graph: IntelligenceGraph;
   readonly nodesById: ReadonlyMap<string, GraphNode>;
+  readonly edgesById: ReadonlyMap<string, GraphEdge>;
   readonly nodesByKind: ReadonlyMap<string, readonly GraphNode[]>;
   readonly nodesByLayer: ReadonlyMap<string, readonly GraphNode[]>;
   readonly nodesBySource: ReadonlyMap<string, readonly GraphNode[]>;
-  readonly inboundByNode: ReadonlyMap<string, readonly GraphEdge[]>;
-  readonly outboundByNode: ReadonlyMap<string, readonly GraphEdge[]>;
-  readonly incidentByNode: ReadonlyMap<string, readonly GraphEdge[]>;
   readonly edgesByKind: ReadonlyMap<string, readonly GraphEdge[]>;
   readonly edgesByStatus: ReadonlyMap<RelationshipStatus, readonly GraphEdge[]>;
   node(id: string): GraphNode | undefined;
@@ -28,6 +26,11 @@ export interface GraphQueryContext {
 }
 
 const CACHE = new WeakMap<IntelligenceGraph, GraphQueryContext>();
+
+/** Read an already-built exact-graph index without allocating a new one. */
+export function existingGraphQueryContext(graph: IntelligenceGraph): GraphQueryContext | undefined {
+  return CACHE.get(graph);
+}
 
 export function graphQueryContext(graph: IntelligenceGraph): GraphQueryContext {
   const cached = CACHE.get(graph);
@@ -44,40 +47,44 @@ export function graphQueryContext(graph: IntelligenceGraph): GraphQueryContext {
     append(nodesBySource, node.sourceId, node);
   }
 
-  const inboundByNode = new Map<string, GraphEdge[]>();
-  const outboundByNode = new Map<string, GraphEdge[]>();
-  const incidentByNode = new Map<string, GraphEdge[]>();
+  const edgesById = new Map<string, GraphEdge>();
   const edgesByKind = new Map<string, GraphEdge[]>();
   const edgesByStatus = new Map<RelationshipStatus, GraphEdge[]>();
   for (const edge of graph.edges) {
+    edgesById.set(edge.id, edge);
     append(edgesByKind, edge.kind, edge);
     append(edgesByStatus, edge.status, edge);
-    if (edge.from) {
-      append(outboundByNode, edge.from, edge);
-      append(incidentByNode, edge.from, edge);
+  }
+
+  // The source graph already owns every edge. Index references in source
+  // order, including loops and unresolved edges with only one endpoint.
+  // Non-traversal queries never need this index.
+  let incidentById: Map<string, GraphEdge[]> | undefined;
+  function incident(id: string): readonly GraphEdge[] {
+    if (!incidentById) {
+      incidentById = new Map();
+      for (const edge of graph.edges) {
+        if (edge.from) append(incidentById, edge.from, edge);
+        if (edge.to && edge.to !== edge.from) append(incidentById, edge.to, edge);
+      }
     }
-    if (edge.to) {
-      append(inboundByNode, edge.to, edge);
-      if (edge.to !== edge.from) append(incidentByNode, edge.to, edge);
-    }
+    return incidentById.get(id) ?? EMPTY_EDGES;
   }
 
   const context: GraphQueryContext = {
     graph,
     nodesById,
+    edgesById,
     nodesByKind,
     nodesByLayer,
     nodesBySource,
-    inboundByNode,
-    outboundByNode,
-    incidentByNode,
     edgesByKind,
     edgesByStatus,
     node: id => nodesById.get(id),
     nodes: kind => nodesByKind.get(kind) ?? EMPTY_NODES,
-    incoming: id => inboundByNode.get(id) ?? EMPTY_EDGES,
-    outgoing: id => outboundByNode.get(id) ?? EMPTY_EDGES,
-    incident: id => incidentByNode.get(id) ?? EMPTY_EDGES,
+    incoming: id => incident(id).filter(edge => edge.to === id),
+    outgoing: id => incident(id).filter(edge => edge.from === id),
+    incident,
   };
   CACHE.set(graph, context);
   return context;

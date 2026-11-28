@@ -1,18 +1,23 @@
+import { graphFamilyMemberships } from './graphFamilies.js';
+import { lexicalActionHints } from './lexicalKnowledge.js';
+import { indexedIncidentEdges, materializeIndexedQuestionGraph } from './localGraphIndex.js';
+import { investigationSelection, questionSelection } from './investigation.js';
 import { listAuthorizedGithubOwners, loadRegistry } from '../config/registry.js';
 import { projectStatus } from '../projectStatus.js';
 import { listPublicProjects } from '../source/git.js';
 import type { GraphEdge, GraphNode, IntelligenceGraph, RelationshipStatus, TechnicalSourceCapability } from '../types.js';
-import { getCodeSnippet, searchCode } from './code.js';
-import { currentGraph } from './service.js';
-import { diffAcceptedToWorking, findGraphNodeCandidates, graphCoverage, parityLens, searchGraph, traceGraph } from './query.js';
+import { getCodeSnippet } from './code.js';
+import { currentGraph, graphCacheDiagnostics, graphContext, graphSourceMetadata, withIndexedLocalGraph } from './service.js';
+import { runtimeInstanceId } from '../observability.js';
+import { diffDefaultToSelected, findGraphNodeCandidates, searchGraph } from './query.js';
 import { listTechnicalSources, queryTechnicalSource } from './technicalSources.js';
-import { assessGraph, auditGraph, queryIntelligence, type AuditFinding } from './assessment.js';
+import { assessGraph, auditGraph, type AuditFinding } from './assessment.js';
 import { bootstrapSemanticCandidates } from './semanticBootstrap.js';
 import { auditSemanticCandidates } from './semanticAudit.js';
-import { latestAcceptedMeanings, loadSemanticAuthority } from './semanticAuthorityStore.js';
+import { deriveCurrentSemanticTruth } from './semanticCurrentTruth.js';
 import { graphRecordWeight } from './capacity.js';
-import { repositoryAudit } from './repositoryAudit.js';
 import { interfaceRuntimeObservationContract, isInterfaceRuntimeObservationSource } from './interfaceRuntimeObservation.js';
+import { filterGraph, interpretGraphLanguage, planGraphSubjects, rememberGraphSubjects, requestedActionTokens, ambiguousActionCandidates, type GraphFilterInput } from './graphFilter.js';
 
 function displayName(node: GraphNode | undefined, fallback?: string | null): string {
   return node?.name ?? fallback ?? node?.id ?? 'unknown';
@@ -33,10 +38,13 @@ function layerLabel(node: GraphNode): string {
 function coverageNote(graph: IntelligenceGraph): string {
   const coverage = graph.coverage;
   if (!coverage) return 'Coverage details are unavailable for this graph context.';
+  const producerNote = graph.producerCoverage?.length
+    ? ' Language producer coverage: ' + graph.producerCoverage.map(item => `${item.producer} ${item.state}${item.reason ? ` (${item.reason})` : ''}`).join('; ') + '.'
+    : '';
   if (coverage.failedFiles || coverage.partialFiles || coverage.skippedFiles) {
-    return `Coverage is incomplete: ${coverage.completeFiles}/${coverage.eligibleFiles} eligible files complete, ${coverage.partialFiles} partial, ${coverage.failedFiles} failed, ${coverage.skippedFiles} skipped.`;
+    return `Coverage is incomplete: ${coverage.completeFiles}/${coverage.eligibleFiles} eligible files complete, ${coverage.partialFiles} partial, ${coverage.failedFiles} failed, ${coverage.skippedFiles} skipped.${producerNote}`;
   }
-  return `Coverage is complete for ${coverage.eligibleFiles} eligible files (${coverage.trackedFiles} tracked files total).`;
+  return `Source-file analysis is complete for ${coverage.eligibleFiles} eligible files (${coverage.trackedFiles} ${graph.sourceState ? 'working source files' : 'tracked files'} total).${producerNote}`;
 }
 
 function edgeCounts(edges: GraphEdge[]): Record<RelationshipStatus, number> {
@@ -96,7 +104,7 @@ function compactCoverage(graph: IntelligenceGraph): Record<string, unknown> | nu
   const coverage = graph.coverage;
   if (!coverage) return null;
   const { files: _files, ...summary } = coverage;
-  return summary;
+  return { ...summary, producerCoverage: graph.producerCoverage ?? [] };
 }
 
 function projectSubjectBrief(graph: IntelligenceGraph, query: string): Record<string, unknown> {
@@ -127,7 +135,7 @@ function projectSubjectBrief(graph: IntelligenceGraph, query: string): Record<st
     };
   }
   const selected = candidates.find(node => node.id === query) ?? candidates[0]!;
-  const incident = graph.edges.filter(edge => edge.from === selected.id || edge.to === selected.id);
+  const incident = indexedIncidentEdges(graph, [selected.id]) ?? graph.edges.filter(edge => edge.from === selected.id || edge.to === selected.id);
   const assessment = assessGraph(graph, selected.id) as any;
   return {
     query,
@@ -170,27 +178,30 @@ export async function semanticAudit(input: {
   candidateLimit?: number | undefined;
 }): Promise<Record<string, unknown>> {
   const graph = await currentGraph(input.project, input.ref, input.graphId);
-  const candidateLimit = Math.min(Math.max(input.candidateLimit ?? 200, 1), 1000);
+  const candidateLimit = Math.max(input.candidateLimit ?? 200, 1);
   const bootstrap = bootstrapSemanticCandidates(graph, { limit: candidateLimit });
   const audit = auditSemanticCandidates(graph, bootstrap, { limit: input.limit ?? 30 });
-  const reviewed = audit.items.length;
+  const audited = audit.counts.audited;
+  const displayed = audit.items.length;
   const core = audit.counts.coreCandidates;
   const needsReview = audit.counts.factualityNeedsReview;
   return {
     project: input.project,
     graphId: graph.graphId,
-    summary: `${audit.candidateUniverse.eligible} evidence-qualified semantic candidate(s); ${core} of ${reviewed} audited candidate(s) satisfy the explicit core-candidate facets and ${needsReview} require factuality review.`,
+    // Total evaluated and bounded detail presentation are different populations.
+    summary: `${audit.candidateUniverse.eligible} evidence-qualified semantic candidate(s); ${audited} audited, ${core} meeting the explicit core-candidate facets and ${needsReview} requiring factuality review; ${displayed} detailed item(s) displayed. ${audit.candidateUniverse.truncated ? 'The eligible candidate population is truncated by the requested source-candidate budget.' : 'The eligible candidate population is complete for this request.'}`,
     ...audit,
     coverage: compactCoverage(graph),
-    policyNote: 'Core/supporting is an evidence-grounded audit classification, not semantic authority. Acceptance and verification remain separate.',
+    policyNote: 'Core/supporting is an evidence-grounded audit classification; source facts retain their evidence and scope.',
   };
 }
 
 export async function projectOverview(project: string, ref?: string | undefined, graphId?: string | undefined, subjects: string[] = []): Promise<Record<string, unknown>> {
   const graph = await currentGraph(project, ref, graphId);
+  const local = Boolean(process.env.DEVINT_LOCAL_GRAPH_DIR);
   const [status, diff, sources] = await Promise.all([
-    graphId ? Promise.resolve(null) : projectStatus(project, false),
-    graphId ? Promise.resolve(null) : diffAcceptedToWorking(project, ref),
+    graphId || local ? Promise.resolve(null) : projectStatus(project, false),
+    graphId || local ? Promise.resolve(null) : diffDefaultToSelected(project, ref),
     listTechnicalSources(project),
   ]);
   const semantic = graph.nodes.filter(node => node.layer === 'semantic');
@@ -204,15 +215,16 @@ export async function projectOverview(project: string, ref?: string | undefined,
     coverageNote(graph),
     `${relations.resolved} relationships are resolved; ${relations.candidate} remain candidates and ${relations.unresolved} are unresolved.`,
   ];
-  if (!graphId) notes.push(diffCounts.added || diffCounts.removed || diffCounts.changed
-    ? `Accepted → working semantic change: ${diffCounts.added} added, ${diffCounts.removed} removed, ${diffCounts.changed} changed records.`
-    : 'No accepted → working semantic topology change is currently detected.');
+  if (!graphId && !local) notes.push(diffCounts.added || diffCounts.removed || diffCounts.changed
+    ? `Default → selected semantic change: ${diffCounts.added} added, ${diffCounts.removed} removed, ${diffCounts.changed} changed records.`
+    : 'No semantic change is detected between the default and selected source states.');
   if (graph.explicitValueConflicts.length) notes.push(`${graph.explicitValueConflicts.length} explicit semantic value conflict(s) need attention.`);
   if (findings.length) notes.push(`${findings.length} deterministic evidence finding(s) currently deserve attention; findings remain revision-bound projections rather than accepted graph truth.`);
   return {
     project,
     graphId: graph.graphId,
     revision: graph.repositoryRevision,
+    ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
     role: graph.role,
     summary: notes[0],
     quickNotes: notes,
@@ -226,7 +238,7 @@ export async function projectOverview(project: string, ref?: string | undefined,
       conflicts: graph.explicitValueConflicts.length,
       relationships: relations,
     },
-    currentness: status ? (status as any).graph?.currentness ?? null : null,
+
     coverage: compactCoverage(graph),
     coverageDetailTool: 'check_graph_coverage',
     highlights: semanticHighlights(graph).map(node => ({ id: node.id, kind: node.kind, name: displayName(node), locator: node.locator })),
@@ -240,21 +252,16 @@ export async function projectOverview(project: string, ref?: string | undefined,
 }
 
 export async function projectStatistics(project: string, ref?: string | undefined, graphId?: string | undefined): Promise<Record<string, unknown>> {
-  const graph = await currentGraph(project, ref, graphId);
-  let graphStatus: any = null;
-  try {
-    const status = await projectStatus(project, false);
-    const candidate = (status as any).graph ?? null;
-    if (candidate?.revision === graph.repositoryRevision) graphStatus = candidate;
-  } catch {
-    graphStatus = null;
-  }
+  const { graph, access } = await graphContext(project, { ...(ref ? { ref } : {}), ...(graphId ? { graphId } : {}) });
   const semantic = graph.nodes.filter(node => node.layer === 'semantic').length;
   const structural = graph.nodes.filter(node => (node.layer ?? 'structural') === 'structural').length;
   const representation = graph.nodes.filter(node => node.layer === 'representation').length;
   const coverage = compactCoverage(graph) as any;
-  const cache = graphStatus?.cache ?? null;
-  const observability = graphStatus?.observability ?? null;
+  const cache: any = access ? graphCacheDiagnostics() : null;
+  // These timings describe the selected graph access in this request. Local
+  // and runtime snapshots without comparable diagnostics remain unknown.
+  const observability = access ? { graphAccess: access.accessTiming, coldBuild: access.buildTiming,
+    persistence: access.persistence, queryArtifacts: access.queryArtifacts } : null;
   const maxRetainedRecords = typeof cache?.maxRetainedRecords === 'number' ? cache.maxRetainedRecords : null;
   const retainedRecords = typeof cache?.retainedRecords === 'number' ? cache.retainedRecords : null;
   const cacheUtilization = maxRetainedRecords && retainedRecords !== null
@@ -297,7 +304,7 @@ export async function projectStatistics(project: string, ref?: string | undefine
       unresolvedNodeIds: graph.unmatchedNodeIds.length,
       unavailableSources: graph.unavailableSourceIds.length,
     },
-    currentness: graphStatus?.currentness ?? null,
+
     persistence: observability ? {
       canonical: observability.persistence ?? null,
       queryArtifacts: observability.queryArtifacts ?? null,
@@ -309,7 +316,8 @@ export async function projectStatistics(project: string, ref?: string | undefine
       } : null,
       coldBuild: observability?.coldBuild ?? null,
       graphAccess: observability?.graphAccess ?? null,
-      lastToolCall: observability?.lastToolCall ?? null,
+      // Process-wide last-tool records do not identify a graph revision.
+      lastToolCall: null,
       limits: {
         maxRetainedRecords,
         repositoryMaxEntries: cache?.repository?.maxEntries ?? null,
@@ -328,7 +336,7 @@ export async function projectStatistics(project: string, ref?: string | undefine
       semanticAuthority: false,
       unknownValuesRemainNull: true,
       operationalStatsRequireExactRevisionMatch: true,
-      operationalStatsAvailable: Boolean(graphStatus),
+      operationalStatsAvailable: Boolean(access),
     },
   };
 }
@@ -363,8 +371,24 @@ export async function inspectEntity(input: { project: string; node: string; ref?
     };
   }
   const selected = candidates.find(node => node.id === input.node) ?? candidates[0]!;
-  const incident = graph.edges.filter(edge => edge.from === selected.id || edge.to === selected.id);
+  const incident = indexedIncidentEdges(graph, [selected.id]) ?? graph.edges.filter(edge => edge.from === selected.id || edge.to === selected.id);
   const byId = new Map(graph.nodes.map(node => [node.id, node]));
+  const memberships = graphFamilyMemberships(graph);
+  const families = (memberships.get(selected.id) ?? []).map(family => ({ ...family,
+    subject: byId.has(family.id) ? { id: family.id, name: displayName(byId.get(family.id)!),
+      kind: byId.get(family.id)!.kind, locator: byId.get(family.id)!.locator } : null }));
+  const facts = incident.filter(edge => edge.from === selected.id && edge.to
+    && ['has-condition', 'has-effect', 'has-source-control'].includes(edge.kind))
+    .flatMap(edge => {
+      const fact = edge.to ? byId.get(edge.to) : undefined;
+      return fact ? [{ relationship: edge, fact }] : [];
+    });
+  const familyMembers = graph.nodes.flatMap(node => {
+    if (node.id === selected.id) return [];
+    const membership = memberships.get(node.id)?.find(family => family.id === selected.id);
+    return membership ? [{ id: node.id, name: displayName(node), kind: node.kind,
+      locator: node.locator, roles: membership.roles, via: membership.via }] : [];
+  }).sort((a, b) => a.locator.localeCompare(b.locator) || a.id.localeCompare(b.id));
   const counts = edgeCounts(incident);
   const connections = incident.map(edge => {
     const outgoing = edge.from === selected.id;
@@ -376,6 +400,9 @@ export async function inspectEntity(input: { project: string; node: string; ref?
       direction: outgoing ? 'outbound' : 'inbound',
       status: edge.status,
       confidence: edge.confidence,
+      strategy: edge.strategy ?? null,
+      evidence: edge.evidence,
+      evidenceLayers: edge.evidenceLayers ?? [],
       neighbor: neighborId ? { id: neighborId, name: displayName(neighbor, neighborId), kind: neighbor?.kind ?? 'unknown', layer: neighbor?.layer ?? 'structural', locator: neighbor?.locator ?? null } : null,
       evidenceIds: edge.evidenceIds ?? [],
     };
@@ -404,14 +431,20 @@ export async function inspectEntity(input: { project: string; node: string; ref?
   try { code = await getCodeSnippet({ project: input.project, ref: input.ref, graphId: input.graphId, node: selected.id, context: 5 }); } catch { /* semantic/runtime entities may not map to one source snippet */ }
   let change: unknown = null;
   if (!input.graphId) {
-    try { change = changeForNode(await diffAcceptedToWorking(input.project, input.ref), selected.id); } catch { change = null; }
+    try { change = changeForNode(await diffDefaultToSelected(input.project, input.ref), selected.id); } catch { change = null; }
   }
   return {
     project: input.project,
     graphId: graph.graphId,
     revision: graph.repositoryRevision,
+    ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
+    sourceFingerprint: graph.sourceFingerprint,
     ambiguous: false,
+    investigation: investigationSelection(graph, 'inspect-node', { nodeIds: [selected.id], edgeIds: incident.map(edge => edge.id) }),
     entity: selected,
+    families,
+    familyMembers,
+    facts,
     summary: quickNotes[0],
     quickNotes,
     connectionCounts: counts,
@@ -442,14 +475,6 @@ export async function exploreWorkbench(input: { project: string; query?: string 
 
 export type ScopeRankBy = 'fan-in' | 'fan-out' | 'cross-file' | 'relationship-diversity' | 'uncertainty';
 
-function graphArea(node: GraphNode): string | null {
-  const file = sourceFile(node.locator);
-  if (!file) return null;
-  const clean = file.replace(/^\.\//, '');
-  const parts = clean.split('/');
-  return parts[0] === 'src' && parts[1] ? 'src/' + parts[1] : parts[0] ?? null;
-}
-
 function scopeNodeIds(graph: IntelligenceGraph, requested?: string): {
   kind: 'repository' | 'path' | 'file' | 'entity' | 'ambiguous' | 'missing';
   value: string | null;
@@ -472,7 +497,7 @@ function scopeNodeIds(graph: IntelligenceGraph, requested?: string): {
   }).map(node => node.id);
   if (pathIds.length) return { kind: 'path', value: pathScope, ids: new Set(pathIds), entity: null, candidates: [] };
 
-  const candidates = findGraphNodeCandidates(graph, scope, 20);
+  const candidates = findGraphNodeCandidates(graph, scope, Number.MAX_SAFE_INTEGER);
   const exact = candidates.find(node => node.id === scope);
   if (exact || candidates.length === 1) {
     const entity = exact ?? candidates[0]!;
@@ -490,8 +515,9 @@ function scopeNodeIds(graph: IntelligenceGraph, requested?: string): {
 function orientationMetric(
   node: GraphNode,
   byId: ReadonlyMap<string, GraphNode>,
-  incident: GraphEdge[],
+  incident: readonly GraphEdge[],
   rankBy: ScopeRankBy,
+  neighborLocation: (node: GraphNode) => { file: string | null; area: string | null },
 ): {
   fanIn: number;
   fanOut: number;
@@ -506,21 +532,25 @@ function orientationMetric(
   callees: number;
   rankValue: number;
 } {
-  const resolved = incident.filter(edge => edge.status === 'resolved');
+  // One incident-edge pass, not separate resolved/candidate/inbound/outbound
+  // filters plus repeated locator parsing for both incident endpoints.
   const neighborFiles = new Set<string>();
   const neighborAreas = new Set<string>();
-  let semanticLinks = 0;
-  let representationLinks = 0;
-  let callers = 0;
-  let callees = 0;
-
-  for (const edge of resolved) {
+  const resolvedKinds = new Set<string>();
+  let fanIn = 0, fanOut = 0, candidate = 0, unresolved = 0;
+  let semanticLinks = 0, representationLinks = 0, callers = 0, callees = 0;
+  for (const edge of incident) {
+    if (edge.status === 'candidate') { candidate += 1; continue; }
+    if (edge.status === 'unresolved') { unresolved += 1; continue; }
+    if (edge.status !== 'resolved') continue;
+    resolvedKinds.add(edge.kind);
+    if (edge.to === node.id) fanIn += 1;
+    if (edge.from === node.id) fanOut += 1;
     const neighborId = edge.from === node.id ? edge.to : edge.from;
     const neighbor = neighborId ? byId.get(neighborId) : undefined;
     if (neighbor) {
-      const file = sourceFile(neighbor.locator);
+      const { file, area } = neighborLocation(neighbor);
       if (file) neighborFiles.add(file);
-      const area = graphArea(neighbor);
       if (area) neighborAreas.add(area);
       if (neighbor.layer === 'semantic') semanticLinks += 1;
       if (neighbor.layer === 'representation') representationLinks += 1;
@@ -530,19 +560,10 @@ function orientationMetric(
       if (edge.from === node.id) callees += 1;
     }
   }
-
   const metrics = {
-    fanIn: resolved.filter(edge => edge.to === node.id).length,
-    fanOut: resolved.filter(edge => edge.from === node.id).length,
-    crossFileReach: neighborFiles.size,
-    crossAreaReach: neighborAreas.size,
-    relationshipDiversity: new Set(resolved.map(edge => edge.kind)).size,
-    candidate: incident.filter(edge => edge.status === 'candidate').length,
-    unresolved: incident.filter(edge => edge.status === 'unresolved').length,
-    semanticLinks,
-    representationLinks,
-    callers,
-    callees,
+    fanIn, fanOut, crossFileReach: neighborFiles.size,
+    crossAreaReach: neighborAreas.size, relationshipDiversity: resolvedKinds.size,
+    candidate, unresolved, semanticLinks, representationLinks, callers, callees,
   };
   const rankValue = rankBy === 'fan-in' ? metrics.fanIn
     : rankBy === 'fan-out' ? metrics.fanOut
@@ -652,805 +673,167 @@ function semanticNameList(names: string[], limit: number): string {
 
 export type SemanticQueryDepth = 'nucleus' | 'expanded' | 'exhaustive';
 
-function semanticDepthForQuestion(text: string, explicit?: SemanticQueryDepth): SemanticQueryDepth {
-  if (explicit) return explicit;
-  const lower = text.toLowerCase();
-  if (/\b(exhaustive|exhaustively|every|everything|complete census|full census|entire semantic|all semantic)\b/u.test(lower)) return 'exhaustive';
-  if (/\b(go deep|deep dive|deeply|in depth|broaden|broad view|full picture|supporting systems?|supporting (?:areas|layers|substrates)|substrates?|underneath|across (?:the )?semantic|major capabilities)\b/u.test(lower)) return 'expanded';
-  return 'nucleus';
-}
-
-function implementationExplorationIntent(text: string): boolean {
-  const lower = text.toLowerCase();
-  const asksMechanism = /\b(how|where)\b/u.test(lower);
-  const mechanism = /\b(?:rout\w*|choos\w*|select\w*|dispatch\w*|decompos\w*|inherit\w*|prevent\w*|contaminat\w*|handl\w*|resolv\w*|plann\w*|shard\w*|index\w*|load\w*|map\w*|correlat\w*)\b/u.test(lower);
-  return asksMechanism && mechanism;
-}
-
-function implementationInventoryIntent(text: string): boolean {
-  const lower = text.toLowerCase();
-  const asksInventory = /\b(?:what|which|show|list|explain|describe)\b/u.test(lower)
-    && /\b(?:already|currently|now|exist|exists|available|implemented|supported|present|have|has)\b/u.test(lower);
-  const inventory = /\b(?:capabilit(?:y|ies)|infrastructure|projections?|routers?|routing|benchmarks?|benchmarking|tooling|mechanisms?|pipelines?|services?|systems?)\b/u.test(lower);
-  const implementationContext = /\b(?:graph|semantic|interface|interaction|accuracy|benchmark|query|investigation|analysis|runtime|source|code|repository|repo|project)\b/u.test(lower);
-  return asksInventory && inventory && implementationContext;
-}
-
-function implementationMetaInquiryIntent(text: string): boolean {
-  const lower = text.toLowerCase();
-  const asks = /\b(?:how|where|what|which|show|explain|describe)\b/u.test(lower);
-  const metaSubject = /\b(?:benchmarks?|benchmarking|scorecards?|scor(?:e|er|ing)|ground[- ]truth|corpus|corpora|manifests?|routers?|routing|projections?|tooling|pipelines?|planners?|index(?:ed|ing)?|shards?|sharding|caches?|metrics?|measure(?:d|ment|ments)|accuracy cases?)\b/u.test(lower);
-  const developmentContext = /\b(?:graph|semantic|interface|interaction|accuracy|benchmark|query|investigation|analysis|runtime|source|code|repository|repositories|repo|project|scripts?|tools?|calls?|relationships?|evidence)\b/u.test(lower);
-  return asks && metaSubject && developmentContext;
-}
-
-function deploymentPortabilityInquiryIntent(text: string): boolean {
-  const lower = text.toLowerCase();
-  const asks = /\b(?:can|could|does|do|is|are|what|which|how|where|show|explain|describe)\b/u.test(lower);
-  const deploymentTopic = /\b(?:self[- ]host(?:ed|ing)?|hosting|deploy(?:ed|ment|ments)?|portable|portability|vercel|docker|containers?|standalone|server startup|hardware|linux|macos|windows)\b/u.test(lower);
-  const operationalContext = /\b(?:runtime|server|provider|environment|configuration|config|packag(?:e|ing)|install(?:er|ation)?|storage|database|host|port|entrypoints?|dependencies|capabilit(?:y|ies)|infrastructure)\b/u.test(lower);
-  return asks && deploymentTopic && operationalContext;
-}
-
-function implementationExplorationTerms(text: string): string[] {
-  const stop = new Set([
-    'about', 'against', 'also', 'another', 'between', 'broader', 'choice', 'current', 'does', 'doing',
-    'evidence', 'exact', 'explain', 'from', 'graph', 'into', 'other', 'question', 'questions', 'read',
-    'reads', 'request', 'requests', 'system', 'that', 'their', 'them', 'then', 'there', 'these', 'they',
-    'this', 'those', 'what', 'when', 'where', 'which', 'with', 'without',
-  ]);
-  const words = text.match(/[A-Za-z][A-Za-z0-9_-]{3,}/gu) ?? [];
-  const stems = words
-    .map(word => word.replace(/(?:ing|edly|ed|es|s)$/iu, ''))
-    .map(word => word.length >= 5 ? word.toLowerCase() : '')
-    .filter(Boolean)
-    .filter(word => !stop.has(word));
-  return [...new Set(stems)].slice(0, 10);
-}
-
-function implementationExplorationPattern(text: string): string {
-  const terms = implementationExplorationTerms(text);
-  if (!terms.length) return '.+';
-  return terms.flatMap(term => {
-    const capitalized = term.charAt(0).toUpperCase() + term.slice(1);
-    return [term + '[A-Za-z0-9_-]*', capitalized + '[A-Za-z0-9_-]*'];
-  }).join('|');
-}
-
-function regexEscape(value: string): string {
-  return value.replace(/[.*+?^{}()|[\]\\]/gu, '\\$&');
-}
-
-function rankedMechanismSourceFiles(
-  graph: IntelligenceGraph,
-  text: string,
-  limit = 12,
-): Array<{ file: string; score: number; matchedTerms: string[]; nodeHits: number }> {
-  const terms = implementationExplorationTerms(text);
-  if (!terms.length) return [];
-  const files = new Map<string, { score: number; terms: Set<string>; nodeHits: number }>();
-  for (const node of graph.nodes) {
-    const file = sourceFile(node.locator)?.replace(/^\.\//u, '');
-    if (!file) continue;
-    const name = String(node.name ?? '').toLowerCase();
-    const identity = (String(node.id) + ' ' + String(node.locator)).toLowerCase();
-    const matched = terms.filter(term => name.includes(term) || identity.includes(term));
-    if (!matched.length) continue;
-    const current = files.get(file) ?? { score: 0, terms: new Set<string>(), nodeHits: 0 };
-    current.nodeHits += 1;
-    for (const term of matched) {
-      current.terms.add(term);
-      current.score += 2 + Number(name.includes(term)) * 2;
-    }
-    if (node.layer === 'structural' || node.layer === 'representation') current.score += 1;
-    files.set(file, current);
-  }
-  return [...files.entries()]
-    .map(([file, value]) => ({
-      file,
-      score: value.score + value.terms.size * 4,
-      matchedTerms: [...value.terms].sort(),
-      nodeHits: value.nodeHits,
-    }))
-    .sort((a, b) =>
-      b.matchedTerms.length - a.matchedTerms.length
-      || b.score - a.score
-      || b.nodeHits - a.nodeHits
-      || a.file.localeCompare(b.file))
-    .slice(0, Math.max(1, limit));
-}
-async function implementationMechanismProjection(input: {
-  project: string;
-  text: string;
-  ref?: string | undefined;
-  graphId?: string | undefined;
-  scope?: string | undefined;
-  limit?: number | undefined;
-}): Promise<Record<string, unknown>> {
-  const graph = await currentGraph(input.project, input.ref, input.graphId);
-  const pattern = implementationExplorationPattern(input.text);
-  const queryTerms = implementationExplorationTerms(input.text);
-  const explicitScope = input.scope?.trim() ?? '';
-  const rankedFiles = explicitScope ? [] : rankedMechanismSourceFiles(graph, input.text, 12);
-  const rankedFilePattern = rankedFiles.length
-    ? '^(?:' + rankedFiles.map(item => regexEscape(item.file)).join('|') + ')$'
-    : undefined;
-  const source = await searchCode({
-    project: input.project,
-    ref: input.ref,
-    graphId: graph.graphId,
-    pattern,
-    ...(explicitScope
-      ? {
-          filePattern: explicitScope.replace(/^\.\//u, ''),
-          filePatternMode: /\.[A-Za-z0-9]+$/u.test(explicitScope) ? 'literal' as const : 'prefix' as const,
-        }
-      : rankedFilePattern
-        ? { filePattern: rankedFilePattern, filePatternMode: 'regex' as const }
-        : {}),
-    regex: true,
-    context: 3,
-    limit: Math.min(Math.max(input.limit ?? 100, 1), 250),
-  }) as any;
-  const matches = Array.isArray(source.matches) ? source.matches : [];
-  const fileMap = new Map<string, any[]>();
-  for (const match of matches) {
-    const file = String(match.file ?? '').trim();
-    if (!file) continue;
-    const items = fileMap.get(file) ?? [];
-    items.push(match);
-    fileMap.set(file, items);
-  }
-  const matchedFiles = new Set(fileMap.keys());
-  const matchedSourceLines = new Map<string, Set<number>>();
-  for (const match of matches) {
-    const file = String(match.file ?? '').trim();
-    const line = Number(match.line ?? 0);
-    if (!file || !Number.isFinite(line) || line <= 0) continue;
-    const lines = matchedSourceLines.get(file) ?? new Set<number>();
-    lines.add(line);
-    matchedSourceLines.set(file, lines);
-  }
-  const endpointRelevance = (node: GraphNode | undefined): { queryTermHits: number; sourceMatch: boolean } => {
-    if (!node) return { queryTermHits: 0, sourceMatch: false };
-    const name = String(node.name ?? '').toLowerCase();
-    const queryTermHits = queryTerms.filter(term => name.includes(term)).length;
-    const file = sourceFile(node.locator)?.replace(/^\.\//u, '') ?? '';
-    const lineMatch = node.locator.match(/:(\d+)(?::|$)/u);
-    const line = Number(lineMatch?.[1] ?? 0);
-    return {
-      queryTermHits,
-      sourceMatch: Boolean(file && line > 0 && matchedSourceLines.get(file)?.has(line)),
-    };
-  };
-  const scopedNodes = graph.nodes.filter(node => {
-    const file = sourceFile(node.locator)?.replace(/^\.\//u, '');
-    return Boolean(file && matchedFiles.has(file));
-  });
-  const scopedIds = new Set(scopedNodes.map(node => node.id));
-  const byId = new Map(graph.nodes.map(node => [node.id, node]));
-
-  const touching = graph.edges.filter(edge =>
-    Boolean(edge.from && scopedIds.has(edge.from))
-    || Boolean(edge.to && scopedIds.has(edge.to)));
-  const relationshipItems = touching
-    .map(edge => {
-      const from = edge.from ? byId.get(edge.from) : undefined;
-      const to = edge.to ? byId.get(edge.to) : undefined;
-      const fromRelevance = endpointRelevance(from);
-      const toRelevance = endpointRelevance(to);
-      return {
-        queryTermHits: fromRelevance.queryTermHits + toRelevance.queryTermHits,
-        sourceMatchEndpointCount: Number(fromRelevance.sourceMatch) + Number(toRelevance.sourceMatch),
-        edgeId: edge.id,
-        kind: edge.kind,
-        status: edge.status,
-        confidence: edge.confidence,
-        from: edge.from ? {
-          id: edge.from,
-          name: displayName(from, edge.from),
-          kind: from?.kind ?? 'unknown',
-          locator: from?.locator ?? null,
-        } : null,
-        to: edge.to ? {
-          id: edge.to,
-          name: displayName(to, edge.to),
-          kind: to?.kind ?? 'unknown',
-          locator: to?.locator ?? null,
-        } : null,
-        evidenceIds: edge.evidenceIds ?? [],
-        bothEndpointsInMatchedFiles: Boolean(edge.from && edge.to && scopedIds.has(edge.from) && scopedIds.has(edge.to)),
-      };
-    })
-    .sort((a, b) =>
-      Number(b.status === 'resolved') - Number(a.status === 'resolved')
-      || b.sourceMatchEndpointCount - a.sourceMatchEndpointCount
-      || b.queryTermHits - a.queryTermHits
-      || Number(b.bothEndpointsInMatchedFiles) - Number(a.bothEndpointsInMatchedFiles)
-      || a.kind.localeCompare(b.kind)
-      || String(a.edgeId).localeCompare(String(b.edgeId)));
-
-  const resolved = relationshipItems.filter(item => item.status === 'resolved');
-  const unresolved = relationshipItems.filter(item => item.status !== 'resolved');
-  const resolvedDegree = new Map<string, number>();
-  for (const edge of resolved) {
-    if (edge.from?.id && scopedIds.has(edge.from.id)) resolvedDegree.set(edge.from.id, (resolvedDegree.get(edge.from.id) ?? 0) + 1);
-    if (edge.to?.id && scopedIds.has(edge.to.id)) resolvedDegree.set(edge.to.id, (resolvedDegree.get(edge.to.id) ?? 0) + 1);
-  }
-
-  const keyEntities = scopedNodes
-    .map(node => ({
-      id: node.id,
-      name: displayName(node),
-      kind: node.kind,
-      layer: node.layer ?? 'structural',
-      locator: node.locator,
-      queryTermHits: endpointRelevance(node).queryTermHits,
-      sourceMatch: endpointRelevance(node).sourceMatch,
-      resolvedRelationshipCount: resolvedDegree.get(node.id) ?? 0,
-      evidenceCount: (node.evidenceIds ?? []).length,
-    }))
-    .sort((a, b) =>
-      Number(b.sourceMatch) - Number(a.sourceMatch)
-      || b.queryTermHits - a.queryTermHits
-      || b.resolvedRelationshipCount - a.resolvedRelationshipCount
-      || b.evidenceCount - a.evidenceCount
-      || a.name.localeCompare(b.name)
-      || a.id.localeCompare(b.id))
-    .slice(0, 20);
-
-  const decisionEvidence = matches
-    .filter((match: any) => /\b(if|else|switch|case|return|fallback|strategy|mode|select|choose|plan|shard|index|cache|exact)\b/iu.test(String(match.text ?? '')))
-    .slice(0, 30)
-    .map((match: any) => ({
-      file: match.file,
-      line: match.line,
-      text: match.text,
-      before: match.before,
-      after: match.after,
-    }));
-
-  const files = [...fileMap.entries()]
-    .map(([file, items]) => ({
-      file,
-      matchCount: items.length,
-      sample: items.slice(0, 5).map((match: any) => ({
-        line: match.line,
-        text: match.text,
-        before: match.before,
-        after: match.after,
-      })),
-    }))
-    .sort((a, b) => b.matchCount - a.matchCount || a.file.localeCompare(b.file))
-    .slice(0, 20);
-
-  const fileNames = files.slice(0, 4).map(item => item.file);
-  const summary = matches.length
-    ? String(matches.length) + ' bounded source match(es) across ' + String(fileMap.size) + ' file(s); '
-      + String(resolved.length) + ' resolved graph relationship(s) connect entities in or directly adjacent to those files'
-      + (fileNames.length ? ', led by ' + semanticNameList(fileNames, 4) : '') + '.'
-    : 'No bounded source evidence matched the requested implementation mechanism in this graph context.';
-
-  return {
-    ...source,
-    summary,
-    mechanism: {
-      pattern,
-      selection: {
-        mode: explicitScope ? 'explicit-scope' : rankedFiles.length ? 'graph-ranked-files' : 'repository-fallback',
-        explicitScope: explicitScope || null,
-        candidateFiles: rankedFiles,
-        sourceFilePattern: explicitScope || rankedFilePattern || null,
-      },
-      files,
-      keyEntities,
-      relationships: resolved.slice(0, 50),
-      decisionEvidence,
-      uncertainty: {
-        candidateRelationships: unresolved.filter(item => item.status === 'candidate').length,
-        unresolvedRelationships: unresolved.filter(item => item.status === 'unresolved').length,
-        examples: unresolved.slice(0, 20),
-      },
-      policy: {
-        deterministic: true,
-        sourceObservedOnly: true,
-        graphRelationshipsRequireObservedEdges: true,
-        runtimeExecutionProven: false,
-        productIntentInferred: false,
-        semanticAuthority: false,
-        persisted: false,
-      },
-    },
-    coverage: compactCoverage(graph),
-  };
-}
-
-export type InvestigationQuestionLane =
-  | 'source-query'
-  | 'interface'
-  | 'semantic-lifecycle'
-  | 'implementation-explanation'
-  | 'change'
-  | 'statistics'
-  | 'coverage'
-  | 'parity'
-  | 'implementation-claim'
-  | 'code'
-  | 'semantic-audit'
-  | 'repository-audit'
-  | 'orientation'
-  | 'trace'
-  | 'evidence'
-  | 'overview'
-  | 'entity';
-
-export type InvestigationQuestionProofMode = 'descriptive' | 'evidence' | 'claim';
-export type InvestigationQuestionSubjectStrategy =
-  | 'external-source'
-  | 'repository'
-  | 'scope-or-entity'
-  | 'source-keyword-evidence'
-  | 'entity-or-query';
-
-export interface InvestigationQuestionPlan {
-  lane: InvestigationQuestionLane;
-  semanticDepth: SemanticQueryDepth;
-  proofMode: InvestigationQuestionProofMode;
-  subjectStrategy: InvestigationQuestionSubjectStrategy;
-  completeness: 'bounded' | SemanticQueryDepth;
-  continuity: 'immediate-exact-pronoun-only';
-}
-
-export function planInvestigationQuestion(input: {
-  text: string;
-  sourceId?: string;
-  semanticDepth?: SemanticQueryDepth;
-}): InvestigationQuestionPlan {
-  const text = input.text.trim();
-  if (!text) throw new Error('text must be non-empty');
-  const lower = text.toLowerCase();
-  const semanticDepth = semanticDepthForQuestion(text, input.semanticDepth);
-  const interfaceIntent = /\b(interface|interaction|interactive|ui\b|state owners?|state controls?|what changes when|handlers?|click|drag|drop|scroll|pointer|overlay|navigation|surfaces?)\b/u.test(lower);
-  const architectureSimplificationIntent =
-    /\b(simplif\w*|over[- ]?complicat\w*|over[- ]?complex\w*|maintenance burden|unnecessary (?:abstraction|layer|indirection)s?)\b/u.test(lower)
-    || (
-      /\b(overlap\w*|duplicat\w*|redundan\w*|indirection)\b/u.test(lower)
-      && /\b(parts?|areas?|layers?|responsibilit\w*|architecture|architectural|implementation|system|project|repository|repo|codebase|paths?|flows?)\b/u.test(lower)
-    );
-  const semanticLifecycleIntent =
-    /\b(semantic|meaning|meanings)\b/u.test(lower)
-    && /\b(propos(?:e|ed|al|als|ing)?|review(?:ed|ing)?|accept(?:ed|ance|ing)?|verif(?:y|ied|ication|ying)|authorit(?:y|ative)|evolv(?:e|ed|ing|ution)|preserv(?:e|ed|ing)|supersed(?:e|ed|ing)|split|merge(?:d|s|ing)?|replace(?:d|ment|s|ing)?|lineage|canonical|promot(?:e|ed|ion|ing))\b/u.test(lower);
-  const semanticLifecycleAuditIntent =
-    semanticLifecycleIntent
-    && /\b(gaps?|contradictions?|issues?|problems?|risks?|bugs?|weaknesses?)\b/u.test(lower)
-    && /\b(source|implementation|workflow|system|code)\b/u.test(lower);
-  const repositorySemanticOrientationIntent =
-    /\b(?:this|the)\s+(?:project|repository|repo|codebase)(?:['’]s)?\b/iu.test(text)
-    && /\b(main|major|moving parts|wide view|orientation|orient|overview|what does .+ do)\b/u.test(lower);
-  const semanticAuditIntent =
-    !repositorySemanticOrientationIntent
-    && (
-      /\b(semantic factuality|semantic meaning|semantic meanings|semantic candidate|semantic candidates|over[- ]?deriv|over[- ]?expand|core capabilities|core concepts|core meanings|supporting meanings|supporting capabilities)\b/u.test(lower)
-      || (/\bsemantic\b/u.test(lower) && /\b(core|supporting|factual|factuality|audit|meaning|candidate|candidates)\b/u.test(lower))
-    );
-  const orientationIntent = /\b(main|major|moving parts|wide view|around|important|most connected|call hubs?|orientation|orient|overview of|what does .+ do)\b/u.test(lower);
-  const implementationClaimIntent = /\b(write|writes|writing|mutate|mutates|mutation|persist|persists|persistence|write back|accepted graph|accepted checkpoint)\b/u.test(lower);
-  const codeIntent = /\b(code|source|implementation|implemented)\b/u.test(lower);
-  const traceIntent = /\b(depend(?:s)? on|dependency|dependencies|used by|uses|callers?|called by|calls?|constructs?|consumers?|connect(?:ed|s|ion)?|relationships?|related|exposed|exposes|route)\b/u.test(lower);
-  const evidenceIntent = /\b(evidence|supports?|supporting|audit|finding|problem|risk|realiz\w*|capability|proof|prove)\b/u.test(lower);
-  const claimIntent = /\b(no|none|not|only|second|absent|missing|without|actually|whether|cannot|can't)\b/u.test(lower);
-  const statisticsIntent =
-    /\b(?:project|repository|repo|codebase|graph)\b[^?.!]{0,60}\b(?:size|stats|statistics|capacity|footprint|limits?|big|large|resource pressure|storage usage)\b/u.test(lower)
-    || /\b(?:how (?:big|large) is (?:this|the) (?:project|repository|repo|codebase)|general (?:project )?stats|project stats|capacity profile|how many (?:files|nodes|edges|semantic concepts)|near (?:our )?capacity|close to (?:our )?capacity)\b/u.test(lower);
-  const repositoryAuditIntent =
-    (
-      /\b(?:this|the|our)\s+(?:project|repository|repo|codebase|system)\b/u.test(lower)
-      || /\b(?:itself|ourselves|self[- ]audit|repository-wide|project-wide|overall)\b/u.test(lower)
-      || /\bwhich\s+(?:current\s+)?(?:failures?|warnings?)\b/u.test(lower)
-    )
-    && /\b(?:audit|risks?|problems?|failures?|warnings?|blind spots?|weaknesses?|correctness|maintainability|architecture|architectural|fix(?:ed|es|ing)?|priorit(?:y|ize|ized|ization)|limitations?|issues?)\b/u.test(lower);
-
-  const implementationInventory = implementationInventoryIntent(text);
-  const implementationMetaInquiry = implementationMetaInquiryIntent(text);
-  const deploymentPortabilityInquiry = deploymentPortabilityInquiryIntent(text);
-
-  let lane: InvestigationQuestionLane;
-  if (input.sourceId) lane = 'source-query';
-  else if (implementationInventory || implementationMetaInquiry || deploymentPortabilityInquiry) lane = 'implementation-explanation';
-  else if (interfaceIntent) lane = 'interface';
-  else if (architectureSimplificationIntent || semanticLifecycleAuditIntent) lane = 'repository-audit';
-  else if (semanticLifecycleIntent) lane = 'semantic-lifecycle';
-  else if (implementationExplorationIntent(text)) lane = 'implementation-explanation';
-  else if (/\b(what changed|changes?|diff|delta)\b/u.test(lower)) lane = 'change';
-  else if (statisticsIntent) lane = 'statistics';
-  else if (/\bcoverage\b/u.test(lower)) lane = 'coverage';
-  else if (/\bparity\b/u.test(lower)) lane = 'parity';
-  else if (implementationClaimIntent) lane = 'implementation-claim';
-  else if (codeIntent) lane = 'code';
-  else if (semanticAuditIntent) lane = 'semantic-audit';
-  else if (repositoryAuditIntent) lane = 'repository-audit';
-  else if (orientationIntent) lane = 'orientation';
-  else if (traceIntent) lane = 'trace';
-  else if (evidenceIntent) lane = 'evidence';
-  else if (/\b(overview|summary|summarize|project status|what is this project)\b/u.test(lower)) lane = 'overview';
-  else lane = 'entity';
-
-  const proofMode: InvestigationQuestionProofMode =
-    lane === 'implementation-claim' || (lane === 'evidence' && claimIntent)
-      ? 'claim'
-      : lane === 'evidence'
-        ? 'evidence'
-        : 'descriptive';
-
-  const subjectStrategy: InvestigationQuestionSubjectStrategy =
-    lane === 'source-query'
-      ? 'external-source'
-      : lane === 'implementation-explanation'
-        ? 'source-keyword-evidence'
-        : lane === 'interface' || lane === 'orientation'
-          ? 'scope-or-entity'
-          : ['semantic-lifecycle', 'semantic-audit', 'repository-audit', 'change', 'statistics', 'coverage', 'overview'].includes(lane)
-            ? 'repository'
-            : 'entity-or-query';
-
-  return {
-    lane,
-    semanticDepth,
-    proofMode,
-    subjectStrategy,
-    completeness: lane === 'orientation' ? semanticDepth : 'bounded',
-    continuity: 'immediate-exact-pronoun-only',
-  };
-}
-
 async function repositorySemanticUnderstanding(
   project: string,
   graph: IntelligenceGraph,
   limit: number,
   depth: SemanticQueryDepth,
+  orientationReuse?: OrientationQueryReuse,
 ): Promise<Record<string, unknown>> {
-  const authority = await loadSemanticAuthority(project);
-  const accepted = latestAcceptedMeanings(authority.ledger);
-  const acceptedItems = accepted.map(meaning => ({
-    meaningId: meaning.meaningId,
-    name: meaning.proposal.name,
-    description: meaning.proposal.description,
-    kind: meaning.proposal.kind,
-    scope: meaning.scope,
-    acceptedBy: meaning.acceptance?.actor ?? null,
-    verified: Boolean(meaning.verification),
-    verification: meaning.verification
-      ? { actor: meaning.verification.actor, evidenceCount: meaning.verification.evidenceIds.length }
-      : null,
+  // The selected exact-revision graph is the sole input to present meaning.
+  // A prior review ledger, acceptance event, or recorded interpretation must
+  // never outrank the current code (including for historical Git selectors).
+  const truth = orientationReuse
+    ? (orientationReuse.currentSemanticTruth ??= deriveCurrentSemanticTruth(graph))
+    : deriveCurrentSemanticTruth(graph);
+  const proven = truth.provenTechnicalScopes;
+  const observed = truth.declaredConcepts.map(node => ({
+    id: node.id, name: node.name, kind: node.kind, locator: node.locator,
+    declared: true, evidenceCount: node.evidenceIds.length,
   }));
-
-  const observed = graph.nodes
-    .filter(node => node.layer === 'semantic' && ['feature', 'capability', 'domain', 'surface'].includes(node.kind))
-    .sort((a, b) =>
-      Number((b.evidenceIds ?? []).length) - Number((a.evidenceIds ?? []).length)
-      || a.kind.localeCompare(b.kind)
-      || displayName(a).localeCompare(displayName(b)));
-  const observedItems = observed.map(node => ({
-    id: node.id,
-    name: displayName(node),
-    kind: node.kind,
-    locator: node.locator,
-    declared: Boolean(node.tags?.includes('declared')),
-    evidenceCount: (node.evidenceIds ?? []).length,
-  }));
-
-  const candidateLimit = depth === 'exhaustive'
-    ? 1000
-    : depth === 'expanded'
-      ? Math.min(Math.max(limit * 6, 64), 250)
-      : Math.min(Math.max(limit * 2, 24), 100);
-  const bootstrap = bootstrapSemanticCandidates(graph, { limit: candidateLimit });
-  const audit = auditSemanticCandidates(graph, bootstrap, { limit: bootstrap.candidates.length });
-  const auditById = new Map(audit.items.map(item => [item.candidateId, item]));
-  const derivedItems = bootstrap.candidates
-    .map(candidate => {
-      const assessment = auditById.get(candidate.id);
-      const observedMatch = observed.find(node => normalizedMention(displayName(node)) === normalizedMention(candidate.proposal.name));
-      return {
-        id: candidate.id,
-        name: candidate.proposal.name,
-        description: candidate.proposal.description,
-        kind: candidate.proposal.kind,
-        scope: candidate.scope,
-        evidenceFamilies: candidate.provenance.evidenceFamilies,
-        evidenceFamilyCount: candidate.support.evidenceFamilyCount,
-        fileCount: candidate.support.fileCount,
-        resolvedEdgeCount: candidate.support.resolvedEdgeCount,
-        coreness: assessment?.coreness.classification ?? 'supporting-candidate',
-        factuality: assessment?.factuality.status ?? 'needs-review',
-        observedSemanticMatch: observedMatch?.id ?? null,
-        authority: {
-          accepted: false,
-          reviewed: false,
-          persisted: false,
-          proofEligible: false,
-          requiresExplicitReview: true,
-        },
-      };
-    })
-    .sort((a, b) =>
+  const derivedAll = truth.interpretations
+    .map(item => ({
+      id: item.candidateId, name: item.name, description: item.description,
+      kind: item.proposedKind, scope: item.scope,
+      evidenceFamilies: item.evidenceFamilies,
+      evidenceFamilyCount: item.evidenceFamilies.length,
+      fileCount: item.sourceFileCount,
+      resolvedEdgeCount: item.resolvedRelationships,
+      coreness: item.coreness, factuality: item.factuality,
+      sourceStatus: item.sourceStatus,
+      technicalScopeProven: item.technicalScopeProven,
+      proofBlockers: item.proofBlockers,
+      authority: {
+        source: 'selected-graph', acceptedFromHistory: false,
+        technicalEvidenceUsableWithoutReview: true,
+        productIntentProven: false, persisted: false,
+      },
+    }))
+    .sort((a,b) =>
       Number(b.coreness === 'core-candidate') - Number(a.coreness === 'core-candidate')
       || b.evidenceFamilyCount - a.evidenceFamilyCount
       || b.fileCount - a.fileCount
-      || a.name.localeCompare(b.name)
-      || a.scope.localeCompare(b.scope));
-
-  const coreDerived = derivedItems.filter(item => item.coreness === 'core-candidate' && item.factuality === 'supported');
-  const verifiedCount = accepted.filter(meaning => Boolean(meaning.verification)).length;
-  const primarySource = acceptedItems.length
-    ? 'accepted-authority'
-    : coreDerived.length || derivedItems.length
-      ? 'derived-candidates'
-      : observedItems.length
-        ? 'observed-semantic-graph'
-        : 'structural-only';
-
-  const primaryItems = primarySource === 'accepted-authority'
-    ? acceptedItems
-    : primarySource === 'derived-candidates'
-      ? (coreDerived.length ? coreDerived : derivedItems)
-      : primarySource === 'observed-semantic-graph'
-        ? observedItems
-        : [];
-
-  let summary: string;
-  if (primarySource === 'accepted-authority') {
-    const features = accepted.filter(meaning => meaning.proposal.kind === 'feature').map(meaning => meaning.proposal.name);
-    const capabilities = accepted.filter(meaning => meaning.proposal.kind === 'capability').map(meaning => meaning.proposal.name);
-    const allNames = accepted.map(meaning => meaning.proposal.name);
-    const lead = features.length
-      ? `${project} is represented by accepted semantic feature${features.length === 1 ? '' : 's'} ${semanticNameList(features, 3)}.`
-      : `DI's accepted semantic authority for ${project} includes ${semanticNameList(allNames, 5)}.`;
-    const capabilitySentence = capabilities.length
-      ? ` Connected accepted capabilities include ${semanticNameList(capabilities, 6)}.`
-      : '';
-    summary = `${lead}${capabilitySentence} ${accepted.length} accepted meaning${accepted.length === 1 ? '' : 's'} are recorded; ${verifiedCount} have separate evidence verification.`;
-  } else if (primarySource === 'derived-candidates') {
-    summary = `Evidence-derived semantic candidates for ${project} currently identify ${semanticNameList(primaryItems.map(item => String(item.name)), 6)}. These are source-backed proposals, not accepted product intent; deeper query modes expose supporting layers and uncertainty without upgrading their authority.`;
-  } else if (primarySource === 'observed-semantic-graph') {
-    summary = `Observed semantic graph concepts for ${project} include ${semanticNameList(observedItems.map(item => item.name), 6)}. These observations are evidence-backed but are not represented as accepted product intent.`;
-  } else {
-    summary = 'No semantic meaning has been accepted, observed, or evidence-qualified yet. DI can describe repository structure, but it should not invent product intent from topology alone.';
-  }
-
-  const expandedLimit = Math.min(Math.max(limit * 2, 24), 64);
-  const supportingDerived = derivedItems.filter(item => item.coreness !== 'core-candidate' || item.factuality !== 'supported');
-  const derivedLayerItems = depth === 'exhaustive'
-    ? derivedItems
-    : depth === 'expanded'
-      ? [...coreDerived, ...supportingDerived.slice(0, expandedLimit)]
-      : [];
-  const acceptedLayerItems = depth === 'nucleus'
-    ? []
-    : depth === 'exhaustive'
-      ? acceptedItems
-      : acceptedItems.slice(0, expandedLimit);
-  const observedLayerItems = depth === 'nucleus'
-    ? []
-    : depth === 'exhaustive'
-      ? observedItems
-      : observedItems.slice(0, expandedLimit);
-
-  const eligibleCoverageComplete = Boolean(
-    graph.coverage
-    && graph.coverage.eligibleFiles === graph.coverage.completeFiles
-    && graph.coverage.partialFiles === 0
-    && graph.coverage.failedFiles === 0
-    && graph.coverage.skippedFiles === 0
-  );
-  const nextDepth = depth === 'nucleus' ? 'expanded' : depth === 'expanded' ? 'exhaustive' : null;
-
+      || a.name.localeCompare(b.name) || a.scope.localeCompare(b.scope));
+  const coreDerived = derivedAll.filter(x => x.coreness === 'core-candidate' && x.factuality === 'supported');
+  const supportDerived = derivedAll.filter(x => x.coreness !== 'core-candidate' || x.factuality !== 'supported');
+  const candidateLimit = depth === 'exhaustive' ? derivedAll.length
+    : depth === 'expanded' ? Math.max(limit * 6,64)
+    : Math.max(limit * 2,24);
+  const bounded = derivedAll.slice(0,candidateLimit);
+  const censusExhausted = truth.counts.candidatePopulationExhausted;
+  const projectedExhausted = censusExhausted && bounded.length === derivedAll.length;
+  const source = proven.length ? 'current-source-proven'
+    : observed.length ? 'current-source-declared'
+      : derivedAll.length ? 'current-source-derived' : 'structural-only';
+  const primary = proven.length ? proven.map(x => x.scope)
+    : observed.length ? observed.map(x=>x.name) : coreDerived.length
+      ? coreDerived.map(x=>x.name) : derivedAll.map(x=>x.name);
+  const coverageNote = truth.exclusions.completeForEligibleSources
+    ? 'All eligible source files were analyzed.'
+    : 'Source coverage is incomplete; absence and exhaustive conclusions are unavailable.';
+  const sourceIdentity = graph.sourceState?.kind === 'working-tree'
+    ? 'working tree ' + graph.sourceFingerprint + ' (HEAD ' + graph.sourceState.headRevision + ')'
+    : graph.repositoryRevision ?? 'an unavailable revision';
+  const summary = primary.length
+    ? 'Current source understanding of ' + project + ' at ' + sourceIdentity
+      + ': ' + truth.counts.provenTechnicalScopes + ' independently proven technical source scope(s), '
+      + truth.counts.sourceDeclaredConcepts + ' source-declared semantic concept(s), '
+      + truth.counts.supportedInterpretations + ' source-supported interpretation(s). '
+      + 'Leading evidence-backed areas: ' + semanticNameList(primary,6) + '. '
+      + coverageNote + ' These facts do not establish desired product intent or runtime execution.'
+    : 'No currently source-proven technical scopes or semantic declarations were found for '
+      + project + '. ' + coverageNote + ' DI must not reuse older acceptance as current truth.';
+  const supportingLimit=Math.max(limit*2,24);
+  const derivedLayer = depth === 'nucleus' ? [] : depth === 'exhaustive'
+    ? bounded
+    : [...coreDerived.filter(x=>bounded.includes(x)),...supportDerived.filter(x=>bounded.includes(x)).slice(0,supportingLimit)];
+  const provenLayer = depth === 'nucleus' ? [] : depth === 'exhaustive'
+    ? proven : proven.slice(0,supportingLimit);
+  const observedLayer = depth === 'nucleus' ? [] : depth === 'exhaustive'
+    ? observed : observed.slice(0,supportingLimit);
+  const nextDepth = depth === 'nucleus' ? 'expanded'
+    : depth === 'expanded' ? 'exhaustive' : null;
   return {
-    source: primarySource,
-    depth,
-    summary,
+    source, depth, summary,
+    graphId: graph.graphId,
+    revision: graph.repositoryRevision,
+    analyzerVersion: graph.analyzerVersion,
     authority: {
-      storageState: authority.state,
-      durable: authority.durable,
-      acceptedCount: acceptedItems.length,
-      verifiedCount,
+      source: 'selected-exact-graph',
+      durable: false,
+      acceptedCount: 0,
+      verifiedCount: 0,
       acceptanceImpliesVerification: false,
+      previouslyAcceptedMeaningsNotConsulted: true,
+      currentProvenTechnicalScopeCount: proven.length,
+      currentSourceDeclaredCount: observed.length,
+      currentSourceSupportedInterpretationCount: truth.counts.supportedInterpretations,
     },
-    ...(primarySource === 'accepted-authority' ? { meanings: acceptedItems.slice(0, limit) } : {}),
-    ...(primarySource === 'derived-candidates' ? { candidates: primaryItems.slice(0, limit) } : {}),
-    ...(primarySource === 'observed-semantic-graph' ? { concepts: observedItems.slice(0, limit) } : {}),
+    ...(proven.length ? { meanings: proven.slice(0,limit) } : {}),
+    ...(!proven.length && observed.length ? { concepts: observed.slice(0,limit) } : {}),
+    ...(!proven.length && !observed.length && derivedAll.length ? { candidates: (coreDerived.length ? coreDerived : derivedAll).slice(0,limit) } : {}),
     layers: {
-      accepted: {
-        count: acceptedItems.length,
-        returned: acceptedLayerItems.length,
-        items: acceptedLayerItems,
-        authority: 'accepted',
-      },
-      observed: {
-        count: observedItems.length,
-        returned: observedLayerItems.length,
-        items: observedLayerItems,
-        authority: 'observed-not-accepted',
-      },
+      proven: { count: proven.length, returned: provenLayer.length, items: provenLayer,
+        authority: 'current-source-proven' },
+      observed: { count: observed.length, returned: observedLayer.length, items: observedLayer,
+        authority: 'current-source-declared' },
       derived: {
-        eligibleCount: bootstrap.capacity.eligibleCandidateCount,
-        returned: derivedLayerItems.length,
-        exhausted: bootstrap.capacity.exhausted,
-        truncated: bootstrap.capacity.truncated,
-        coreCandidateCount: audit.counts.coreCandidates,
-        coreReturned: derivedLayerItems.filter(item => item.coreness === 'core-candidate' && item.factuality === 'supported').length,
-        supportingCandidateCount: audit.counts.supportingCandidates,
-        supportingReturned: derivedLayerItems.filter(item => item.coreness !== 'core-candidate' || item.factuality !== 'supported').length,
-        supportingPresentationTruncated: depth === 'expanded' && supportingDerived.length > expandedLimit,
-        factualityNeedsReview: audit.counts.factualityNeedsReview,
-        items: derivedLayerItems,
-        authority: 'proposed-not-accepted',
+        eligibleCount: derivedAll.length, returned: derivedLayer.length,
+        exhausted: projectedExhausted, truncated: !projectedExhausted,
+        coreCandidateCount: coreDerived.length,
+        coreReturned: derivedLayer.filter(x=>x.coreness==='core-candidate'&&x.factuality==='supported').length,
+        supportingCandidateCount: supportDerived.length,
+        supportingReturned: derivedLayer.filter(x=>x.coreness!=='core-candidate'||x.factuality!=='supported').length,
+        supportingPresentationTruncated: depth === 'expanded' && supportDerived.length > supportingLimit,
+        factualityNeedsReview: derivedAll.filter(x=>x.factuality!=='supported').length,
+        items: derivedLayer, authority: 'current-source-interpretation-not-product-intent',
       },
+      accepted: { count: 0, returned: 0, items: [],
+        authority: 'not-a-current-source-evidence-input' },
     },
     completeness: {
       requestedDepth: depth,
-      semanticCandidateUniverseExhausted: bootstrap.capacity.exhausted,
-      candidateOperationalLimit: bootstrap.capacity.operationalLimit,
-      eligibleSourceCoverageComplete: eligibleCoverageComplete,
-      unsupportedFiles: graph.coverage?.unsupportedFiles ?? null,
+      semanticCandidateUniverseExhausted: censusExhausted && depth === 'exhaustive',
+      candidateOperationalLimit: null,
+      eligibleSourceCoverageComplete: truth.exclusions.completeForEligibleSources,
+      unsupportedFiles: truth.exclusions.unsupportedFiles,
       claim: depth === 'exhaustive'
-        ? (bootstrap.capacity.exhausted ? 'exhaustive-derived-candidate-census' : 'exhaustive-request-bounded-by-operational-limit')
+        ? (censusExhausted ? 'exhaustive-derived-candidate-census' : 'exhaustive-request-incomplete')
         : 'non-exhaustive-semantic-answer',
       repositoryOmissionMeansAbsent: false,
-      candidateOmissionWithinExhaustedCensusMeansAbsent: depth === 'exhaustive' && bootstrap.capacity.exhausted,
-      expandedCoreCoverageComplete: depth !== 'expanded' ? null : bootstrap.capacity.exhausted,
-      expandedSupportingPresentationComplete: depth !== 'expanded' ? null : supportingDerived.length <= expandedLimit,
+      candidateOmissionWithinExhaustedCensusMeansAbsent: depth === 'exhaustive' && censusExhausted,
+      expandedCoreCoverageComplete: depth !== 'expanded' ? null : censusExhausted,
+      expandedSupportingPresentationComplete: depth !== 'expanded' ? null : supportDerived.length <= supportingLimit,
     },
     expansion: {
-      currentDepth: depth,
-      nextDepth,
-      availableDepths: ['nucleus', 'expanded', 'exhaustive'],
+      currentDepth: depth, nextDepth,
+      availableDepths: ['nucleus','expanded','exhaustive'],
       note: nextDepth
-        ? `The same graph context can be expanded to ${nextDepth} without changing semantic authority.`
-        : 'Exhaustive depth enumerates the current evidence-qualified candidate census; it still does not convert proposals into accepted product intent.',
+        ? 'The same exact graph can be expanded to ' + nextDepth + ' without consulting prior semantic history.'
+        : 'Exhaustive depth enumerates the current qualified candidate census, not product intent.',
     },
     policy: {
-      layeredSemanticEvidence: true,
-      acceptedObservedDerivedRemainDistinct: true,
+      builtOnlyFromSelectedGraph: true,
+      historicalAcceptanceNeverInput: true,
+      technicalSourceFactsNeedNoManualReview: true,
+      sourceDerivedInterpretationDoesNotProveProductIntent: true,
       omissionIsNotAbsenceOutsideDeclaredCompleteScope: true,
-      productIntentInferred: false,
       persisted: false,
     },
   };
 }
 
-
-async function semanticLifecycleOverview(project: string): Promise<Record<string, unknown>> {
-  const authority = await loadSemanticAuthority(project);
-  const latestByMeaning = new Map<string, NonNullable<typeof authority.ledger>['records'][number]['review']>();
-  for (const record of authority.ledger?.records ?? []) latestByMeaning.set(record.meaningId, record.review);
-  const reviews = [...latestByMeaning.values()];
-  const active = reviews.filter(review => !['superseded', 'split', 'merged'].includes(review.state));
-  const accepted = active.filter(review => review.accepted);
-  const verified = active.filter(review => Boolean(review.verification));
-  const humanAccepted = accepted.filter(review => review.acceptance?.actor.kind === 'human');
-  const humanVerified = verified.filter(review => review.verification?.actor.kind === 'human');
-  const aiVerified = verified.filter(review => review.verification?.actor.kind === 'ai-model');
-  const enrollment = authority.ledger?.enrollment ?? null;
-
-  return {
-    summary: 'Semantic meaning moves from evidence-backed proposal → shared AI/human review → independent acceptance and/or evidence-backed verification → stable meaning identity across revisions → explicit lineage for replacement, supersession, split, or merge → current-revision approval at the Preview→Main boundary. Acceptance never implies verification, and verification never implies acceptance.',
-    stages: [
-      {
-        stage: 'proposal',
-        authority: false,
-        description: 'Intrinsic graph evidence can propose feature/capability/surface/domain meaning. A proposal is not accepted authority and requires explicit review.',
-      },
-      {
-        stage: 'review',
-        authority: false,
-        description: 'AI or human reviewers can amend the same proposal while its original provenance is preserved.',
-      },
-      {
-        stage: 'acceptance',
-        authority: true,
-        description: 'Acceptance records who accepted the meaning and why. Acceptance is independent from semantic verification; human acceptance can approve the current Preview semantic delta.',
-      },
-      {
-        stage: 'verification',
-        authority: false,
-        description: 'Verification requires explicit evidence IDs and remains independent from acceptance. A trusted human or delegated agent may verify the factual SEM change itself; that verification can satisfy the Preview promotion gate without becoming semantic acceptance.',
-      },
-      {
-        stage: 'evolution',
-        authority: 'evidence-led-current-meaning',
-        description: 'A meaning identity may carry forward when current evidence supports continuity, but continuity is not a goal by itself. Changed, unsupported, ambiguous, split, merged, or replaced meaning is handled as a Preview transition rather than forcing yesterday\'s interpretation onto the current revision.',
-      },
-      {
-        stage: 'promotion',
-        authority: 'preview-gate',
-        description: 'A current-revision human acceptance or explicit current-revision SEM verification may satisfy a promotion item. Verification proves the observed change, not product intent; ambiguous or disputed changes remain directly auditable by SEM ID.',
-      },
-    ],
-    authority: {
-      storageState: authority.state,
-      durable: authority.durable,
-      storedRecords: authority.ledger?.records.length ?? 0,
-      latestMeanings: reviews.length,
-      activeMeanings: active.length,
-      acceptedMeanings: accepted.length,
-      verifiedMeanings: verified.length,
-      humanAcceptedMeanings: humanAccepted.length,
-      humanVerifiedMeanings: humanVerified.length,
-      aiVerifiedMeanings: aiVerified.length,
-    },
-    governance: {
-      enrollmentState: enrollment?.state ?? 'not-enrolled',
-      baselineRevision: enrollment?.baselineRevision ?? null,
-      baselineCandidateCount: enrollment?.baselineCandidateIds.length ?? 0,
-      gateCanBlockMain: enrollment?.state === 'enforced',
-    },
-    policy: {
-      sharedHumanAiReviewSurface: true,
-      acceptanceImpliesVerification: false,
-      verificationImpliesAcceptance: false,
-      verificationRequiresEvidence: true,
-      proposalProvenancePreserved: true,
-      acceptedMeaningCannotBeSilentlyAmended: true,
-      lineageRequiredForReplacementSplitMergeSupersession: true,
-      promotionApprovalAlternatives: ['human-accepted', 'human-verified', 'ai-verified'],
-      previousRevisionApprovalDoesNotApprovePreviewDelta: true,
-      projection: 'read-only-explanation',
-      persisted: false,
-    },
-  };
-}
-
-function semanticLifecycleAnswer(question: string, overview: Record<string, unknown>): string {
-  const lower = question.toLowerCase();
-  const authority = (overview.authority ?? {}) as Record<string, unknown>;
-  const governance = (overview.governance ?? {}) as Record<string, unknown>;
-  const accepted = Number(authority.acceptedMeanings ?? 0);
-  const verified = Number(authority.verifiedMeanings ?? 0);
-  const enrollmentState = String(governance.enrollmentState ?? 'not-enrolled');
-  const baselineRevision = typeof governance.baselineRevision === 'string' ? governance.baselineRevision : null;
-  const baselineCandidateCount = Number(governance.baselineCandidateCount ?? 0);
-
-  if (/\b(gate|enroll(?:ed|ment)?|enforc(?:e|ed|ement)?|advisory|block(?:s|ing)? main)\b/u.test(lower)) {
-    if (enrollmentState === 'not-enrolled') {
-      return `The semantic promotion gate is not enrolled, so it is currently non-blocking. There is no enforced Preview→Main semantic baseline; accepted authority must be established and the gate explicitly enrolled before semantic changes can block Main.`;
-    }
-    if (enrollmentState === 'advisory') {
-      return `The semantic promotion gate is advisory, so it reports semantic deltas but does not block Main. The recorded baseline is ${baselineRevision ?? 'not set'} with ${baselineCandidateCount} baseline candidate(s).`;
-    }
-    return `The semantic promotion gate is enforced against baseline ${baselineRevision ?? 'unknown'} with ${baselineCandidateCount} baseline candidate(s). In enforced mode, unapproved current-revision semantic deltas can block Main until they are accepted or evidence-verified.`;
-  }
-
-  if (/\b(missing|remain(?:s|ing)?|still|before|baseline)\b/u.test(lower)
-    && /\b(semantic|accept(?:ed|ance)?|baseline|authority|main)\b/u.test(lower)) {
-    if (accepted === 0) {
-      return `DI does not yet have an accepted semantic baseline: there are 0 accepted active meanings and ${verified} verified active meaning(s), and gate enrollment is ${enrollmentState}. Establish accepted semantic authority first, then explicitly record/enforce a baseline revision for Preview→Main governance.`;
-    }
-    if (!baselineRevision) {
-      return `DI has ${accepted} accepted active semantic meaning(s), but no baseline revision is recorded and gate enrollment is ${enrollmentState}. The remaining governance step is to explicitly enroll the promotion gate against the accepted Main baseline.`;
-    }
-    return `DI has ${accepted} accepted active semantic meaning(s) and a recorded baseline at ${baselineRevision}. Gate enrollment is ${enrollmentState}; current Preview deltas still require revision-specific approval whenever enforcement is active.`;
-  }
-
-  return String(overview.summary ?? 'Semantic lifecycle explanation complete.');
-}
-
-function repositoryAuditAnswer(result: Record<string, any>): string {
-  const findings = Array.isArray(result.findings) ? result.findings : [];
-  const blockers = Array.isArray(result.coverageBlockers) ? result.coverageBlockers : [];
-  const targets = Array.isArray(result.investigationTargets) ? result.investigationTargets : [];
-  if (findings.length === 0 && blockers.length === 0) {
-    return targets.length
-      ? `No deterministic repository defects or coverage blockers were found on the pinned revision. DI did surface ${targets.length} investigation target(s); those are evidence-backed areas worth inspecting, not proven defects.`
-      : 'No deterministic repository defects or coverage blockers were found on the pinned revision.';
-  }
-  const summaries = findings
-    .slice(0, 3)
-    .map((item: any) => String(item.summary ?? item.message ?? '').trim())
-    .filter(Boolean);
-  const detail = summaries.length ? ` Leading findings: ${summaries.join(' ')}` : '';
-  return `Repository audit found ${findings.length} deterministic finding(s) and ${blockers.length} coverage blocker(s) on the pinned revision.${detail}`;
-}
+// Per-investigation, revision-pinned orientation work. Never shared globally:
+ // batches can resolve distinct graph snapshots even for the same project.
+type OrientationQueryReuse = {
+  graph: IntelligenceGraph;
+  byId?: Map<string, GraphNode>;
+  incidentByNode?: Map<string, GraphEdge[]>;
+  metrics?: Map<string, ReturnType<typeof orientationMetric>>;
+  rankBy?: ScopeRankBy;
+  semanticCensus?: ReturnType<typeof bootstrapSemanticCandidates>;
+  currentSemanticTruth?: ReturnType<typeof deriveCurrentSemanticTruth>;
+};
 
 export async function scopeOrientation(input: {
   project: string;
@@ -1460,11 +843,27 @@ export async function scopeOrientation(input: {
   rankBy?: ScopeRankBy | undefined;
   semanticDepth?: SemanticQueryDepth | undefined;
   limit?: number | undefined;
+  orientationReuse?: OrientationQueryReuse | undefined;
+  semanticSummaryOnly?: boolean | undefined;
 }): Promise<Record<string, unknown>> {
-  const graph = await currentGraph(input.project, input.ref, input.graphId);
+  // Reuse is valid only for an exact graph identity selected by the caller.
+  // A ref selector needs fresh resolution: never infer ref equivalence from
+  // project identity or carry indexes from an unrelated graph snapshot.
+  const orientationStarted = Date.now();
+  // Request-local timings: no second graph, persisted trace or question text.
+  const phaseMs = { graphAccess: 0, scopeSelection: 0, adjacencyIndex: 0,
+    rankingAndRoles: 0, semanticUnderstanding: 0 };
+  const candidateReuse = input.orientationReuse;
+  const reusable = candidateReuse && candidateReuse.graph.project === input.project
+    && !input.ref
+    && input.graphId === candidateReuse.graph.graphId
+    ? candidateReuse : undefined;
+  const graph = reusable?.graph ?? await currentGraph(input.project, input.ref, input.graphId);
+  phaseMs.graphAccess = Date.now() - orientationStarted;
   const rankBy = input.rankBy ?? 'cross-file';
-  const limit = Math.min(Math.max(input.limit ?? 12, 1), 50);
+  const limit = Math.max(input.limit ?? 12, 1);
   const selected = scopeNodeIds(graph, input.scope);
+  phaseMs.scopeSelection = Date.now() - orientationStarted - phaseMs.graphAccess;
 
   if (selected.kind === 'ambiguous') {
     return {
@@ -1473,7 +872,7 @@ export async function scopeOrientation(input: {
       revision: graph.repositoryRevision,
       ambiguous: true,
       scope: { kind: selected.kind, value: selected.value },
-      candidates: selected.candidates.slice(0, 10).map(node => ({ id: node.id, name: displayName(node), kind: node.kind, layer: node.layer ?? 'structural', locator: node.locator })),
+      candidates: selected.candidates.map(node => ({ id: node.id, name: displayName(node), kind: node.kind, layer: node.layer ?? 'structural', locator: node.locator })),
       policy: { subjectiveImportanceScore: false, persisted: false },
     };
   }
@@ -1491,7 +890,45 @@ export async function scopeOrientation(input: {
     };
   }
 
-  const byId = new Map(graph.nodes.map(node => [node.id, node]));
+  // Ordinary repository-description questions need the source-backed semantic
+  // explanation, not a complete ranking of every structural node in W.
+  // Direct orient_scope still returns full ranked entities and boundaries.
+  if (selected.kind === 'repository' && input.semanticSummaryOnly) {
+    const semanticStarted = Date.now();
+    const understanding = await repositorySemanticUnderstanding(
+      input.project, graph, limit, input.semanticDepth ?? 'nucleus', reusable);
+    phaseMs.semanticUnderstanding = Date.now() - semanticStarted;
+    return {
+      project: input.project,
+      graphId: graph.graphId,
+      revision: graph.repositoryRevision,
+      ambiguous: false,
+      scope: { kind: 'repository', value: selected.value,
+        nodeCount: selected.ids.size, resolvedBoundaryCount: 0 },
+      rankBy,
+      summary: understanding.summary,
+      semanticUnderstanding: understanding,
+      projection: { kind: 'repository-semantic-summary',
+        structuralOrientationMaterialized: false, detailTool: 'orient_scope' },
+      observability: {
+        owner: 'di-query-orientation', graphId: graph.graphId,
+        revision: graph.repositoryRevision, phaseMs,
+        totalMeasuredMs: Date.now() - orientationStarted,
+        ephemeral: true,
+        note: 'Request-local timings; no source content, credentials or question text are logged or retained.',
+      },
+      coverage: compactCoverage(graph),
+      policy: {
+        subjectiveImportanceScore: false, rankFacet: rankBy,
+        evidenceLinked: true, summaryInfersProductIntent: false,
+        persisted: false,
+        note: 'Semantic summary selects current graph evidence; detailed structural ranking is available through orient_scope.',
+      },
+    };
+  }
+
+  const byId = reusable?.byId ?? new Map(graph.nodes.map(node => [node.id, node]));
+  if (reusable) reusable.byId = byId;
   let scopedIds = selected.ids;
   if (selected.kind === 'entity' && selected.entity) {
     scopedIds = new Set([selected.entity.id]);
@@ -1514,23 +951,61 @@ export async function scopeOrientation(input: {
 
   const nodes = [...scopedIds].map(id => byId.get(id)).filter((node): node is GraphNode => Boolean(node));
   const scopedSet = new Set(nodes.map(node => node.id));
-  const incidentByNode = new Map<string, GraphEdge[]>();
-  for (const edge of graph.edges) {
-    if (edge.from && scopedSet.has(edge.from)) {
-      const current = incidentByNode.get(edge.from) ?? [];
-      current.push(edge);
-      incidentByNode.set(edge.from, current);
+  let incidentByNode = reusable?.incidentByNode;
+  if (!incidentByNode) {
+    incidentByNode = new Map<string, GraphEdge[]>();
+    for (const edge of graph.edges) {
+      if (edge.from) {
+        const current = incidentByNode.get(edge.from) ?? [];
+        current.push(edge);
+        incidentByNode.set(edge.from, current);
+      }
+      if (edge.to && edge.to !== edge.from) {
+        const current = incidentByNode.get(edge.to) ?? [];
+        current.push(edge);
+        incidentByNode.set(edge.to, current);
+      }
     }
-    if (edge.to && scopedSet.has(edge.to) && edge.to !== edge.from) {
-      const current = incidentByNode.get(edge.to) ?? [];
-      current.push(edge);
-      incidentByNode.set(edge.to, current);
-    }
+    if (reusable) reusable.incidentByNode = incidentByNode;
   }
+
+  phaseMs.adjacencyIndex = Date.now() - orientationStarted
+    - phaseMs.graphAccess - phaseMs.scopeSelection;
+  // The ranked list and role summaries inspect the same scoped nodes at the
+  // same graph revision/rank criterion. Reuse metrics per node within this
+  // single orientation, never across revisions or distinct graph contexts.
+  if (reusable && reusable.rankBy !== rankBy) {
+    delete reusable.metrics;
+    reusable.rankBy = rankBy;
+  }
+  const metricCache = reusable?.metrics ?? new Map<string, ReturnType<typeof orientationMetric>>();
+  if (reusable) reusable.metrics = metricCache;
+  // Node locations are stable inside the same exact-revision graph. Derive
+  // path/area once rather than parsing the same neighbor locator for each edge.
+  const sourceLocationById = new Map<string, { file: string | null; area: string | null }>();
+  const neighborLocation = (node: GraphNode) => {
+    const cached = sourceLocationById.get(node.id);
+    if (cached) return cached;
+    const file = sourceFile(node.locator);
+    const area = file ? (() => {
+      const parts = (file.startsWith('./') ? file.slice(2) : file).split('/');
+      return parts[0] === 'src' && parts[1] ? 'src/' + parts[1] : parts[0] ?? null;
+    })() : null;
+    const location = { file, area };
+    sourceLocationById.set(node.id, location);
+    return location;
+  };
+  const scopedMetrics = (node: GraphNode): ReturnType<typeof orientationMetric> => {
+    const existing = metricCache.get(node.id);
+    if (existing) return existing;
+    const calculated = orientationMetric(node, byId, incidentByNode.get(node.id) ?? [], rankBy, neighborLocation);
+    metricCache.set(node.id, calculated);
+    return calculated;
+  };
 
   const preferredKinds = new Set(['feature','capability','route','api','mcp','provider','file','function','method','class','interface','constructor']);
   const ranked = nodes
-    .map(node => ({ node, metrics: orientationMetric(node, byId, incidentByNode.get(node.id) ?? [], rankBy) }))
+    .map(node => ({ node, metrics: scopedMetrics(node) }))
     .sort((a, b) =>
       b.metrics.rankValue - a.metrics.rankValue
       || Number(preferredKinds.has(b.node.kind)) - Number(preferredKinds.has(a.node.kind))
@@ -1550,8 +1025,7 @@ export async function scopeOrientation(input: {
   }));
 
   const boundary = graph.edges
-    .filter(edge => edge.status === 'resolved' && edge.from && edge.to && scopedSet.has(edge.from) !== scopedSet.has(edge.to))
-    .slice(0, 200);
+    .filter(edge => edge.status === 'resolved' && edge.from && edge.to && scopedSet.has(edge.from) !== scopedSet.has(edge.to));
   const boundarySummaries: OrientationBoundarySummary[] = boundary.map(edge => {
     const outbound = scopedSet.has(edge.from!);
     const externalId = outbound ? edge.to! : edge.from!;
@@ -1565,11 +1039,19 @@ export async function scopeOrientation(input: {
   });
 
   const roleOrder: OrientationRole[] = ['semantic', 'interface', 'implementation', 'effects', 'integration', 'representation', 'structural'];
+  const roleMembers = new Map<OrientationRole, GraphNode[]>();
+  // Group once, in original graph order so stable tied rankings remain exact.
+  for (const node of nodes) {
+    const role = orientationRole(node);
+    const members = roleMembers.get(role);
+    if (members) members.push(node);
+    else roleMembers.set(role, [node]);
+  }
   const roleGroups = roleOrder.flatMap(role => {
-    const members = nodes.filter(node => orientationRole(node) === role);
+    const members = roleMembers.get(role) ?? [];
     if (!members.length) return [];
     const sorted = members
-      .map(node => ({ node, metrics: orientationMetric(node, byId, incidentByNode.get(node.id) ?? [], rankBy) }))
+      .map(node => ({ node, metrics: scopedMetrics(node) }))
       .sort((a, b) =>
         b.metrics.rankValue - a.metrics.rankValue
         || b.metrics.relationshipDiversity - a.metrics.relationshipDiversity
@@ -1577,7 +1059,7 @@ export async function scopeOrientation(input: {
     return [{
       role,
       count: members.length,
-      entities: sorted.slice(0, Math.min(limit, 8)).map(({ node, metrics }) => ({
+      entities: sorted.slice(0, limit).map(({ node, metrics }) => ({
         id: node.id,
         name: displayName(node),
         kind: node.kind,
@@ -1585,12 +1067,12 @@ export async function scopeOrientation(input: {
         locator: node.locator,
         metrics,
       })),
-      evidenceNodeIds: members.map(node => node.id).sort().slice(0, 100),
+      evidenceNodeIds: members.map(node => node.id).sort(),
     }];
   });
   const dependencies = {
-    outbound: orientationDependencies(boundarySummaries, 'outbound', Math.min(limit, 12)),
-    inbound: orientationDependencies(boundarySummaries, 'inbound', Math.min(limit, 12)),
+    outbound: orientationDependencies(boundarySummaries, 'outbound', limit),
+    inbound: orientationDependencies(boundarySummaries, 'inbound', limit),
   };
   const responsibilities = roleGroups
     .filter(group => group.role !== 'structural' || roleGroups.length === 1)
@@ -1629,12 +1111,16 @@ export async function scopeOrientation(input: {
   const uncertainty = ranked
     .filter(item => item.metrics.candidate + item.metrics.unresolved > 0)
     .sort((a,b) => (b.metrics.candidate + b.metrics.unresolved) - (a.metrics.candidate + a.metrics.unresolved))
-    .slice(0, Math.min(limit, 10))
+    .slice(0, limit)
     .map(({node,metrics}) => ({ id: node.id, name: displayName(node), kind: node.kind, locator: node.locator, candidate: metrics.candidate, unresolved: metrics.unresolved }));
 
+  phaseMs.rankingAndRoles = Date.now() - orientationStarted
+    - phaseMs.graphAccess - phaseMs.scopeSelection - phaseMs.adjacencyIndex;
+  const semanticStarted = Date.now();
   const semanticUnderstanding = selected.kind === 'repository'
-    ? await repositorySemanticUnderstanding(input.project, graph, Math.min(limit, 12), input.semanticDepth ?? 'nucleus')
+    ? await repositorySemanticUnderstanding(input.project, graph, limit, input.semanticDepth ?? 'nucleus', reusable)
     : null;
+  phaseMs.semanticUnderstanding = Date.now() - semanticStarted;
 
   return {
     project: input.project,
@@ -1654,11 +1140,20 @@ export async function scopeOrientation(input: {
         ? responsibilities.slice(0, 3).map(item => item.statement).join(' ')
         : String(nodes.length) + ' graph entities are in the selected ' + selected.kind + ' scope; no stronger bounded responsibility synthesis was available.',
     semanticUnderstanding,
+    observability: {
+      owner: 'di-query-orientation',
+      graphId: graph.graphId,
+      revision: graph.repositoryRevision,
+      phaseMs,
+      totalMeasuredMs: Date.now() - orientationStarted,
+      ephemeral: true,
+      note: 'Request-local timings; no source content, credentials or question text are logged or retained.',
+    },
     responsibilities,
     roleGroups,
     dependencies,
-    nodeKinds: Object.entries(nodeKinds).sort((a,b) => b[1]-a[1]).slice(0, 12).map(([kind,count]) => ({kind,count})),
-    relationshipKinds: Object.entries(relationshipKinds).sort((a,b) => b[1]-a[1]).slice(0, 12).map(([kind,count]) => ({kind,count})),
+    nodeKinds: Object.entries(nodeKinds).sort((a,b) => b[1]-a[1]).map(([kind,count]) => ({kind,count})),
+    relationshipKinds: Object.entries(relationshipKinds).sort((a,b) => b[1]-a[1]).map(([kind,count]) => ({kind,count})),
     keyEntities,
     boundaries: boundarySummaries.slice(0, limit * 2),
     uncertainty,
@@ -1678,13 +1173,13 @@ export async function scopeOrientation(input: {
 }
 
 
-const INTERFACE_SURFACE_KINDS = new Set(['surface', 'route', 'ui-element']);
+const INTERFACE_SURFACE_KINDS = new Set(['surface', 'route', 'ui-element', 'dom-interaction']);
 const INTERFACE_STATE_KINDS = new Set(['state-binding', 'state-write']);
-const INTERFACE_INTERACTION_KINDS = new Set(['ui-element', 'component-prop-handler', 'component-prop-binding']);
+const INTERFACE_INTERACTION_KINDS = new Set(['ui-element', 'dom-interaction', 'interaction-handler', 'component-prop-handler', 'component-prop-binding']);
 const INTERFACE_TRANSITION_KINDS = new Set(['navigation-call', 'route-reference', 'route']);
 const INTERFACE_EFFECT_KINDS = new Set(['http-call', 'rpc-call', 'sql-reference', 'mcp-tool']);
 const INTERFACE_REPRESENTATION_KINDS = new Set(['css-class-reference', 'css-selector', 'css-at-rule', 'css-custom-property']);
-const INTERACTION_MECHANISM_NODE_KINDS = new Set(['component-prop-binding', 'component-prop-handler']);
+const INTERACTION_MECHANISM_NODE_KINDS = new Set(['component-prop-binding', 'component-prop-handler', 'interaction-handler', 'dom-interaction']);
 const DIRECT_CONSEQUENCE_KINDS = new Set(['state-write', 'navigation-call', 'http-call', 'rpc-call']);
 const INTERACTION_FAMILY_ORDER = ['pointer', 'drop', 'drag', 'scroll', 'click', 'focus', 'keyboard', 'input', 'submit', 'context-menu', 'touch', 'mouse'] as const;
 type InteractionFamily = typeof INTERACTION_FAMILY_ORDER[number];
@@ -1693,12 +1188,12 @@ function interactionFamily(prop: string): InteractionFamily | null {
   if (/^on(?:Stage)?Pointer[A-Z]/u.test(prop)) return 'pointer';
   if (prop === 'onDrop') return 'drop';
   if (/^onDrag[A-Z]?/u.test(prop)) return 'drag';
-  if (/^onScroll[A-Z]?/u.test(prop)) return 'scroll';
-  if (/^on(?:Double)?Click$/u.test(prop)) return 'click';
+  if (/^on(?:Scroll|Wheel)/u.test(prop)) return 'scroll';
+  if (/^on(?:Double)?Click(?:Capture)?$/u.test(prop)) return 'click';
   if (prop === 'onFocus' || prop === 'onBlur') return 'focus';
   if (/^onKey[A-Z]/u.test(prop)) return 'keyboard';
   if (['onChange', 'onInput', 'onBeforeInput'].includes(prop) || /^on[A-Za-z0-9]*Change$/u.test(prop)) return 'input';
-  if (prop === 'onSubmit') return 'submit';
+  if (prop === 'onSubmit' || prop === 'onSubmitCapture') return 'submit';
   if (prop === 'onContextMenu') return 'context-menu';
   if (/^onTouch[A-Z]/u.test(prop)) return 'touch';
   if (/^onMouse[A-Z]/u.test(prop)) return 'mouse';
@@ -1772,7 +1267,7 @@ export async function interfaceProjection(input: {
   limit?: number | undefined;
 }): Promise<Record<string, unknown>> {
   const graph = await currentGraph(input.project, input.ref, input.graphId);
-  const limit = Math.min(Math.max(input.limit ?? 20, 1), 100);
+  const limit = Math.max(input.limit ?? 20, 1);
   const selected = scopeNodeIds(graph, input.scope);
 
   if (selected.kind === 'ambiguous') {
@@ -1782,7 +1277,7 @@ export async function interfaceProjection(input: {
       revision: graph.repositoryRevision,
       ambiguous: true,
       scope: { kind: selected.kind, value: selected.value },
-      candidates: selected.candidates.slice(0, 10).map(node => ({
+      candidates: selected.candidates.map(node => ({
         id: node.id,
         name: displayName(node),
         kind: node.kind,
@@ -1966,7 +1461,7 @@ export async function interfaceProjection(input: {
       || String(a.component ?? '').localeCompare(String(b.component ?? ''))
       || a.prop.localeCompare(b.prop)
       || a.id.localeCompare(b.id));
-  const mechanismSampleLimit = Math.min(limit, 20);
+  const mechanismSampleLimit = limit;
   const resolvedHandlerCount = mechanismItems.filter(item => item.resolvedHandler).length;
   const directConsequenceMechanismCount = mechanismItems.filter(item => item.directConsequences.length > 0).length;
   const directConsequenceCount = mechanismItems.reduce((sum, item) => sum + item.directConsequences.length, 0);
@@ -2046,6 +1541,7 @@ export async function interfaceProjection(input: {
     transitions,
     effects,
     representation,
+    investigation: investigationSelection(graph, 'interface', { nodeIds: combined.map(item => item.id), edgeIds: combined.flatMap(item => item.links.map(link => link.edgeId)), scope: { kind: selected.kind, value: selected.value }, page: { limit } }),
     runtimeObservationContract: interfaceRuntimeObservationContract(),
     runtimeObservations: {
       available: runtimeSources.length > 0,
@@ -2061,7 +1557,7 @@ export async function interfaceProjection(input: {
     uncertainty: {
       candidateEdges: uncertaintyEdges.filter(edge => edge.status === 'candidate').length,
       unresolvedEdges: uncertaintyEdges.filter(edge => edge.status === 'unresolved').length,
-      examples: uncertaintyEdges.slice(0, Math.min(limit, 12)).map(edge => ({
+      examples: uncertaintyEdges.slice(0, limit).map(edge => ({
         edgeId: edge.id,
         kind: edge.kind,
         status: edge.status,
@@ -2070,7 +1566,7 @@ export async function interfaceProjection(input: {
       })),
       unknowns,
     },
-    nextInspections: combined.slice(0, Math.min(8, limit)).map((item: any) => ({
+    nextInspections: combined.slice(0, limit).map((item: any) => ({
       id: item.id,
       name: item.name,
       kind: item.kind,
@@ -2090,586 +1586,9 @@ export async function interfaceProjection(input: {
   };
 }
 
-function querySubject(text: string, markers: RegExp[]): string {
-  let value = text.trim();
-  for (const marker of markers) value = value.replace(marker, ' ');
-  return value
-    .replace(/\s+/g, ' ')
-    .trim()
-    .replace(/^["']|["']$/g, '')
-    .replace(/^[?!.,;]+|[?!.,;]+$/gu, '')
-    .trim();
-}
-
 function normalizedMention(value: string): string {
   return value.toLowerCase().replace(/[^\p{L}\p{N}_./:@-]+/gu, ' ').replace(/\s+/gu, ' ').trim();
 }
-
-function plainMention(value: string): string {
-  return value.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/\s+/gu, ' ').trim();
-}
-
-const GENERIC_SUBJECT_NAMES = new Set([
-  'api', 'class', 'code', 'config', 'configuration', 'dependency', 'dependencies', 'entity', 'feature',
-  'file', 'function', 'implementation', 'module', 'object', 'project', 'provider', 'relationship',
-  'relationships', 'route', 'signal', 'source', 'subject', 'system', 'tool', 'unsupported',
-]);
-
-function subjectDescriptor(node: GraphNode | null, fallback: string | null, ambiguous = false, candidates: GraphNode[] = []): Record<string, unknown> | null {
-  if (!node && !fallback && !ambiguous) return null;
-  return {
-    query: fallback,
-    ambiguous,
-    ...(node ? { id: node.id, name: displayName(node), kind: node.kind, layer: node.layer ?? 'structural', locator: node.locator } : {}),
-    ...(candidates.length ? { candidates: candidates.slice(0, 10).map(item => ({ id: item.id, name: displayName(item), kind: item.kind, layer: item.layer ?? 'structural', locator: item.locator })) } : {}),
-  };
-}
-
-function explicitPathMention(text: string): string | null {
-  const backtick = [...text.matchAll(/`([^`]+)`/gu)].map(match => match[1]!.trim()).filter(Boolean);
-  const raw = [...text.matchAll(/(?:^|[\s("'`])((?:\.{0,2}\/)?(?:[A-Za-z0-9_.@+-]+\/)+[A-Za-z0-9_.@+-]+|Dockerfile(?:\.[A-Za-z0-9_.-]+)?|\.env(?:\.[A-Za-z0-9_.-]+)?)(?=$|[\s)"'`,?])/gu)]
-    .map(match => match[1]!.trim());
-  return [...backtick, ...raw].find(value => value.includes('/') || value.startsWith('.env') || value.startsWith('Dockerfile')) ?? null;
-}
-
-function sourceFallbackPattern(text: string, file: string): { pattern: string; regex: boolean } {
-  if (/^\.env(?:\.|$)/u.test(file)) return { pattern: '^[A-Z][A-Z0-9_]*=', regex: true };
-  const remaining = text.replace(file, ' ');
-  const stop = new Set(['a','an','are','can','configure','configured','declared','do','does','file','in','is','of','the','this','to','use','uses','what','which','with','workflow']);
-  const tokens = (remaining.match(/[A-Za-z0-9_@./:-]{3,}/gu) ?? [])
-    .map(value => value.trim())
-    .filter(value => value && !stop.has(value.toLowerCase()));
-  if (!tokens.length) return { pattern: '.+', regex: true };
-  return { pattern: [...new Set(tokens)].slice(0, 8).map(value => value.replace(/[.*+?^{}()|[\]\\]/gu, '\\$&')).join('|'), regex: true };
-}
-
-async function unsupportedPathSourceFallback(
-  input: { project: string; ref?: string | undefined; graphId?: string | undefined },
-  text: string,
-): Promise<Record<string, unknown> | null> {
-  const file = explicitPathMention(text);
-  if (!file) return null;
-  const graph = await currentGraph(input.project, input.ref, input.graphId);
-  const normalized = file.replace(/^\.\//u, '');
-  const coverage = graph.coverage?.files.find(item => item.path.replace(/^\.\//u, '') === normalized);
-  const operationalPath = /(?:^|\/)(?:Dockerfile(?:\.[A-Za-z0-9_.-]+)?|action\.ya?ml|[^/]+\.ya?ml|\.env\.(?:example|sample)|\.(?:git|docker)ignore)$/u.test(normalized);
-  const sourceFactQuestion = /\b(?:version|configure|configured|configuration|setting|value|variable|image|trigger|job|step|input|output|ignore|ignored|uses?|declares?)\b/iu.test(text);
-  if (!coverage || (!['unsupported', 'skipped', 'partial'].includes(coverage.status) && !(operationalPath && sourceFactQuestion))) return null;
-  const search = sourceFallbackPattern(text, file);
-  const result = await searchCode({
-    project: input.project,
-    ref: input.ref,
-    graphId: input.graphId,
-    pattern: search.pattern,
-    filePattern: normalized,
-    filePatternMode: 'literal',
-    regex: search.regex,
-    context: 2,
-    limit: 100,
-  }) as any;
-  return {
-    intent: 'source-search',
-    subject: { query: normalized, ambiguous: false },
-    routing: { tool: 'search_code', file: normalized, coverageStatus: coverage.status },
-    answer: `${result.matches?.length ?? 0} exact Git source match(es) found in “${normalized}”; graph-analysis status is ${coverage.status}.`,
-    result,
-  };
-}
-
-type InvestigationTargetMode =
-  | 'external-source'
-  | 'repository'
-  | 'source-keywords'
-  | 'scope'
-  | 'entity'
-  | 'query'
-  | 'scope-required';
-
-interface InvestigationTargetResolution {
-  strategy: InvestigationQuestionSubjectStrategy;
-  mode: InvestigationTargetMode;
-  query: string | null;
-  scope: string | null;
-  node: GraphNode | null;
-  ambiguous: boolean;
-  candidates: GraphNode[];
-}
-
-function subjectMarkersForLane(lane: InvestigationQuestionLane): RegExp[] {
-  switch (lane) {
-    case 'parity':
-      return [/\b(show|find|inspect|query|parity|for|of|what|is|the)\b/gi];
-    case 'code':
-      return [/\b(show|show me|find|search|code|source|implementation|implemented|for|of|where|is|the)\b/gi];
-    case 'implementation-claim':
-      return [/\b(where|what|which|how|does|do|is|are|write|writes|writing|mutate|mutates|mutation|persist|persists|persistence|back|into|the|an|a)\b/gi];
-    case 'interface':
-      return [/\b(what|which|show|find|explain|interface|interaction|interactive|ui|state|owners?|controls?|changes?|when|handlers?|click|drag|drop|scroll|pointer|overlay|navigation|surfaces?|major|in|of|for|the|this|page|feature|workspace)\b/gi];
-    case 'orientation':
-      return [/\b(what|which|show|find|main|major|moving parts|wide view|around|important|most connected|call hubs?|orientation|orient|functions?|dependencies|does|do|uses|use|rely on|under|in|the|this|page|file|module|feature|area)\b/gi];
-    case 'trace':
-      return [/\b(what|which|show|find|how|is|are|does|do|depend(?:s)? on|dependency|dependencies|used by|uses|callers?|called by|calls?|constructs?|consumers?|connect(?:ed|s|ion)?|relationships?|related|exposed|exposes|through|route|of|for|to|on|the|an|a)\b/gi];
-    case 'evidence':
-      return [/\b(what|which|show|find|inspect|evidence|supports?|supporting|audit|assess|finding|findings|problem|problems|risk|risks|realiz\w*|capability|proof|prove|for|of|is|are|does|do|the|exists?|existence|whether|and|also|it|this|that)\b/gi];
-    case 'entity':
-      return [/^\s*(what is|what's|show me|show|find|where is|inspect|tell me about)\s+/i];
-    default:
-      return [];
-  }
-}
-
-function explicitInvestigationScope(text: string): string | null {
-  const pathMatch = text.match(/\b(?:src|tests|docs|scripts|app|lib|packages?)\/[A-Za-z0-9_./@-]+/u);
-  return pathMatch?.[0] ?? null;
-}
-
-async function resolveInvestigationSubject(
-  input: { project: string; ref?: string | undefined; graphId?: string | undefined; scope?: string | undefined },
-  text: string,
-  markers: RegExp[],
-): Promise<{ query: string | null; node: GraphNode | null; ambiguous: boolean; candidates: GraphNode[] }> {
-  const graph = await currentGraph(input.project, input.ref, input.graphId);
-  const scoped = input.scope ? scopeNodeIds(graph, input.scope) : null;
-  const scopeIds = scoped && (scoped.kind === 'file' || scoped.kind === 'path' || scoped.kind === 'entity') ? scoped.ids : null;
-  const inScope = (nodes: GraphNode[]) => scopeIds ? nodes.filter(node => scopeIds.has(node.id)) : nodes;
-
-  if (scoped?.kind === 'file' && /\b(file|module|owner|owns|ownership|persistence owner)\b/iu.test(text)) {
-    const fileNode = graph.nodes.find(node => scopeIds?.has(node.id) && node.kind === 'file');
-    if (fileNode) return { query: scoped.value, node: fileNode, ambiguous: false, candidates: [fileNode] };
-  }
-
-  const cleaned = querySubject(text, markers);
-  if (cleaned) {
-    const direct = inScope(findGraphNodeCandidates(graph, cleaned, 20)).filter(node => {
-      const name = plainMention(node.name ?? '');
-      return !GENERIC_SUBJECT_NAMES.has(name) || plainMention(cleaned) === name;
-    });
-    const exact = direct.find(node => node.id === cleaned || normalizedMention(node.name ?? '') === normalizedMention(cleaned));
-    if (exact) return { query: cleaned, node: exact, ambiguous: false, candidates: [exact] };
-    if (direct.length === 1) return { query: cleaned, node: direct[0]!, ambiguous: false, candidates: direct };
-  }
-
-  const haystack = normalizedMention(text);
-  const mentions = inScope(graph.nodes)
-    .map(node => {
-      const values = [node.id, node.name ?? '']
-        .map(value => ({ raw: value, normalized: normalizedMention(value), plain: plainMention(value) }))
-        .filter(value => value.normalized.length >= 3
-          && haystack.includes(value.normalized)
-          && (!GENERIC_SUBJECT_NAMES.has(value.plain) || plainMention(cleaned) === value.plain));
-      const score = values.reduce((max, value) => Math.max(max, value.normalized.length + (/[_.:/@-]/u.test(value.raw) ? 20 : 0)), 0);
-      return { node, score };
-    })
-    .filter(item => item.score > 0)
-    .sort((a, b) =>
-      b.score - a.score
-      || Number(b.node.layer === 'semantic') - Number(a.node.layer === 'semantic')
-      || a.node.id.localeCompare(b.node.id));
-
-  if (!mentions.length) return { query: cleaned || null, node: null, ambiguous: false, candidates: [] };
-  const best = mentions[0]!;
-  const tied = mentions.filter(item => item.score === best.score);
-  const semanticBest = tied.filter(item => item.node.layer === 'semantic');
-  if (semanticBest.length === 1) return { query: cleaned || displayName(semanticBest[0]!.node), node: semanticBest[0]!.node, ambiguous: false, candidates: tied.map(item => item.node) };
-  if (tied.length === 1) return { query: cleaned || displayName(best.node), node: best.node, ambiguous: false, candidates: [best.node] };
-  return { query: cleaned || null, node: null, ambiguous: true, candidates: tied.map(item => item.node) };
-}
-
-async function resolveInvestigationTarget(
-  input: { project: string; ref?: string | undefined; graphId?: string | undefined; scope?: string | undefined },
-  text: string,
-  plan: InvestigationQuestionPlan,
-): Promise<InvestigationTargetResolution> {
-  const base = {
-    strategy: plan.subjectStrategy,
-    query: null,
-    scope: null,
-    node: null,
-    ambiguous: false,
-    candidates: [] as GraphNode[],
-  };
-
-  if (plan.subjectStrategy === 'external-source') return { ...base, mode: 'external-source' };
-  if (plan.subjectStrategy === 'repository') return { ...base, mode: 'repository' };
-  if (plan.subjectStrategy === 'source-keyword-evidence') return { ...base, mode: 'source-keywords' };
-
-  if (plan.subjectStrategy === 'scope-or-entity') {
-    const explicitScope = input.scope?.trim() || explicitInvestigationScope(text);
-    if (explicitScope) return { ...base, mode: 'scope', scope: explicitScope, query: explicitScope };
-
-    const repositoryDeictic = plan.lane === 'orientation'
-      && /\b(?:this|the)\s+(?:project|repository|repo|codebase)(?:['’]s)?\b/iu.test(text);
-    if (repositoryDeictic) return { ...base, mode: 'repository' };
-
-    const scopeRequired = plan.lane === 'interface'
-      ? /\b(this page|this feature|this workspace|this panel|this screen)\b/iu.test(text)
-      : /\b(this page|this file|this module|this feature|this area)\b/iu.test(text);
-    if (scopeRequired) return { ...base, mode: 'scope-required', query: null };
-
-    const resolved = await resolveInvestigationSubject(input, text, subjectMarkersForLane(plan.lane));
-    if (resolved.node) {
-      return {
-        strategy: plan.subjectStrategy,
-        mode: 'entity',
-        query: resolved.query,
-        scope: resolved.node.id,
-        node: resolved.node,
-        ambiguous: false,
-        candidates: resolved.candidates,
-      };
-    }
-    if (resolved.ambiguous) {
-      return {
-        strategy: plan.subjectStrategy,
-        mode: 'query',
-        query: resolved.query,
-        scope: null,
-        node: null,
-        ambiguous: true,
-        candidates: resolved.candidates,
-      };
-    }
-
-    return { ...base, mode: 'repository', query: resolved.query };
-  }
-
-  const resolved = await resolveInvestigationSubject(input, text, subjectMarkersForLane(plan.lane));
-  return {
-    strategy: plan.subjectStrategy,
-    mode: resolved.node ? 'entity' : 'query',
-    query: resolved.query,
-    scope: resolved.node?.id ?? null,
-    node: resolved.node,
-    ambiguous: resolved.ambiguous,
-    candidates: resolved.candidates,
-  };
-}
-
-function targetResolutionForRouting(target: InvestigationTargetResolution): Record<string, unknown> {
-  return {
-    strategy: target.strategy,
-    mode: target.mode,
-    query: target.query,
-    scope: target.scope,
-    ambiguous: target.ambiguous,
-    node: target.node
-      ? {
-          id: target.node.id,
-          name: displayName(target.node),
-          kind: target.node.kind,
-          layer: target.node.layer ?? 'structural',
-          locator: target.node.locator,
-        }
-      : null,
-    candidates: target.candidates.slice(0, 10).map(item => ({
-      id: item.id,
-      name: displayName(item),
-      kind: item.kind,
-      layer: item.layer ?? 'structural',
-      locator: item.locator,
-    })),
-  };
-}
-
-export async function queryWorkbench(input: {
-  project: string;
-  text: string;
-  ref?: string | undefined;
-  graphId?: string | undefined;
-  sourceId?: string | undefined;
-  capability?: TechnicalSourceCapability | undefined;
-  scope?: string | undefined;
-  rankBy?: ScopeRankBy | undefined;
-  semanticDepth?: SemanticQueryDepth | undefined;
-}): Promise<Record<string, unknown>> {
-  const text = input.text.trim();
-  if (!text) throw new Error('text must be non-empty');
-  const lower = text.toLowerCase();
-  const plan = planInvestigationQuestion({
-    text,
-    ...(input.sourceId ? { sourceId: input.sourceId } : {}),
-    ...(input.semanticDepth ? { semanticDepth: input.semanticDepth } : {}),
-  });
-  const target = await resolveInvestigationTarget(input, text, plan);
-  const result = await (async (): Promise<Record<string, unknown>> => {
-
-  if (input.sourceId) {
-    const external = await queryTechnicalSource({ project: input.project, sourceId: input.sourceId, capability: input.capability, query: text });
-    return { intent: 'source-query', subject: null, routing: { tool: 'query_source', sourceId: input.sourceId }, answer: `Read-only query sent to ${input.sourceId}.`, result: external };
-  }
-
-  const sourceFallback = await unsupportedPathSourceFallback(input, text);
-  if (sourceFallback) return sourceFallback;
-
-  if (plan.lane === 'implementation-explanation') {
-    const result = await implementationMechanismProjection({
-      project: input.project,
-      text,
-      ref: input.ref,
-      graphId: input.graphId,
-      scope: input.scope,
-      limit: 100,
-    }) as any;
-    return {
-      intent: 'implementation-explanation',
-      subject: null,
-      routing: {
-        tool: 'search_code',
-        projection: 'implementation-mechanism',
-      },
-      answer: String(result.summary ?? 'Implementation mechanism evidence loaded.'),
-      result,
-    };
-  }
-
-  if (plan.lane === 'change') {
-    const result = await diffAcceptedToWorking(input.project, input.ref);
-    const counts = semanticDiffCounts(result);
-    return { intent: 'change', subject: null, routing: { tool: 'diff_graph' }, answer: `Accepted → working semantic change: ${counts.added} added, ${counts.removed} removed, ${counts.changed} changed records.`, result };
-  }
-
-  if (plan.lane === 'coverage') {
-    const result = await graphCoverage(input.project, input.ref, input.graphId);
-    const coverage = result as any;
-    return { intent: 'coverage', subject: null, routing: { tool: 'check_graph_coverage' }, answer: `Coverage: ${coverage.completeFiles ?? '?'} complete, ${coverage.partialFiles ?? '?'} partial, ${coverage.failedFiles ?? '?'} failed, ${coverage.skippedFiles ?? '?'} skipped files.`, result };
-  }
-
-  if (plan.lane === 'parity') {
-    const resolved = target;
-    const subject = resolved.node?.id ?? resolved.query ?? undefined;
-    const result = await parityLens({ project: input.project, ref: input.ref, graphId: input.graphId, query: subject, limit: 100 }) as any;
-    return {
-      intent: 'parity',
-      subject: subjectDescriptor(resolved.node, resolved.query, resolved.ambiguous, resolved.candidates),
-      routing: { tool: 'query_parity' },
-      answer: `${result.items?.length ?? result.nodes?.length ?? 0} parity result(s) found${subject ? ` for “${subject}”` : ''}.`,
-      result,
-    };
-  }
-
-  if (plan.lane === 'code') {
-    const resolved = target;
-    if (resolved.ambiguous) {
-      return { intent: 'code', subject: subjectDescriptor(null, resolved.query, true, resolved.candidates), routing: { tool: 'get_code_snippet' }, answer: 'The requested implementation subject is ambiguous; choose an exact entity.', result: { ambiguous: true, candidates: resolved.candidates } };
-    }
-    if (resolved.node) {
-      try {
-        const result = await getCodeSnippet({ project: input.project, ref: input.ref, graphId: input.graphId, node: resolved.node.id, context: 8 }) as any;
-        return { intent: 'code', subject: subjectDescriptor(resolved.node, resolved.query), routing: { tool: 'get_code_snippet' }, answer: `Exact source resolved for “${displayName(resolved.node)}”.`, result };
-      } catch {
-        // Some semantic/runtime entities do not have one exact source snippet; fall back to bounded source search.
-      }
-    }
-    const pattern = resolved.node?.name ?? resolved.query;
-    if (pattern) {
-      const result = await searchCode({ project: input.project, ref: input.ref, graphId: input.graphId, pattern, limit: 100 }) as any;
-      return { intent: 'code', subject: subjectDescriptor(resolved.node, resolved.query), routing: { tool: 'search_code' }, answer: `${result.matches?.length ?? 0} source match(es) found for “${pattern}”.`, result };
-    }
-  }
-
-  if (plan.lane === 'implementation-claim') {
-    const resolved = target;
-    if (!resolved.ambiguous && resolved.node) {
-      const terms = [resolved.node.name ?? '', 'writeCheckpoint', 'sealLocalGraph', 'accepted', 'persist']
-        .filter(Boolean)
-        .map(value => value.replace(/[.*+?^{}()|[\]\\]/gu, '\\$&'))
-        .join('|');
-      const result = await searchCode({ project: input.project, ref: input.ref, graphId: input.graphId, pattern: terms, regex: true, context: 3, limit: 100 }) as any;
-      return {
-        intent: 'implementation-claim',
-        subject: subjectDescriptor(resolved.node, resolved.query),
-        routing: { tool: 'search_code', premiseAssumed: false },
-        answer: `Source evidence loaded for the mutation/persistence claim about “${displayName(resolved.node)}” without assuming the premise is true.`,
-        result,
-      };
-    }
-  }
-
-  if (plan.lane === 'interface') {
-    if (target.ambiguous) {
-      return {
-        intent: 'interface',
-        subject: subjectDescriptor(null, target.query, true, target.candidates),
-        routing: { tool: 'inspect_interface' },
-        answer: 'The interface subject is ambiguous; choose an exact scope or entity.',
-        result: { ambiguous: true, candidates: target.candidates },
-      };
-    }
-    if (target.mode === 'scope-required') {
-      return {
-        intent: 'interface',
-        subject: null,
-        routing: { tool: 'inspect_interface', scopeRequired: true },
-        answer: 'A concrete file, path, route, feature, or entity scope is required for this interface question.',
-        result: { scopeRequired: true, supportedScopes: ['repository','path','file','entity','feature/route'] },
-      };
-    }
-    const requestedScope = target.scope ?? '';
-    const result = await interfaceProjection({
-      project: input.project,
-      scope: requestedScope || undefined,
-      ref: input.ref,
-      graphId: input.graphId,
-    });
-    return {
-      intent: 'interface',
-      subject: requestedScope ? { query: requestedScope } : null,
-      routing: { tool: 'inspect_interface' },
-      answer: String((result as any).summary ?? 'Interface / interaction projection complete.'),
-      result,
-    };
-  }
-
-  if (plan.lane === 'semantic-lifecycle') {
-    const result = await semanticLifecycleOverview(input.project);
-    return {
-      intent: 'semantic-lifecycle',
-      subject: null,
-      routing: { tool: 'investigate', projection: 'semantic-lifecycle' },
-      answer: semanticLifecycleAnswer(text, result),
-      result,
-    };
-  }
-
-  if (plan.lane === 'semantic-audit') {
-    const result = await semanticAudit({
-      project: input.project,
-      ref: input.ref,
-      graphId: input.graphId,
-      limit: 40,
-      candidateLimit: 200,
-    });
-    return {
-      intent: 'semantic-audit',
-      subject: null,
-      routing: { tool: 'audit_semantics' },
-      answer: String((result as any).summary ?? 'Semantic factuality/core audit complete.'),
-      result,
-    };
-  }
-
-  if (plan.lane === 'orientation') {
-    if (target.mode === 'scope-required') {
-      return {
-        intent: 'orientation',
-        subject: null,
-        routing: { tool: 'orient_scope', scopeRequired: true },
-        answer: 'A concrete file, path, entity, or feature scope is required for “this” orientation questions.',
-        result: { scopeRequired: true, supportedScopes: ['repository','path','file','entity','feature/route/api'] },
-      };
-    }
-    const requestedScope = target.ambiguous ? '' : (target.scope ?? '');
-    const semanticDepth = semanticDepthForQuestion(text, input.semanticDepth);
-    const result = await scopeOrientation({
-      project: input.project,
-      scope: requestedScope || undefined,
-      ref: input.ref,
-      graphId: input.graphId,
-      rankBy: input.rankBy,
-      semanticDepth,
-    });
-    return {
-      intent: 'orientation',
-      subject: requestedScope ? { query: requestedScope } : null,
-      routing: { tool: 'orient_scope', rankBy: input.rankBy ?? 'cross-file', semanticDepth },
-      answer: String((result as any).summary ?? 'Scoped orientation complete.'),
-      result,
-    };
-  }
-
-  if (plan.lane === 'trace') {
-    const resolved = target;
-    if (resolved.ambiguous) {
-      return { intent: 'trace', subject: subjectDescriptor(null, resolved.query, true, resolved.candidates), routing: { tool: 'trace_path' }, answer: 'The relationship subject is ambiguous; choose an exact entity.', result: { ambiguous: true, candidates: resolved.candidates } };
-    }
-    const subject = resolved.node?.id ?? resolved.query;
-    if (subject) {
-      const direction = /used by|callers?|called by|consumers?|^\s*what\s+depends?\s+on\b|^\s*which\b[^?]*\bdepends?\s+on\b|\bwhich\b.*\buses?\b|\bwhat\b.*\b(?:calls?|constructs?)\b/.test(lower)
-        ? 'inbound'
-        : /depend(?:s)? on|uses/.test(lower) ? 'outbound' : 'both';
-      const result = await traceGraph({ project: input.project, ref: input.ref, graphId: input.graphId, node: subject, direction, depth: 2, statuses: ['resolved'], limit: 250 }) as any;
-      return {
-        intent: 'trace',
-        subject: subjectDescriptor(resolved.node, resolved.query),
-        routing: { tool: 'trace_path', direction },
-        answer: result.ambiguous ? `“${subject}” is ambiguous; choose an exact entity.` : `${result.nodes?.length ?? 0} entities and ${result.edges?.length ?? 0} resolved relationships are in the traced neighborhood of “${displayName(resolved.node ?? undefined, subject)}”.`,
-        result,
-      };
-    }
-  }
-
-  if (plan.lane === 'evidence') {
-    const resolved = target;
-    const claimNeedsAssessment = plan.proofMode === 'claim';
-    if (!claimNeedsAssessment && !resolved.ambiguous && resolved.node && /\b(evidence|supports?|supporting|proof|prove)\b/.test(lower)) {
-      const result = await inspectEntity({ project: input.project, node: resolved.node.id, ref: input.ref, graphId: input.graphId });
-      return { intent: 'evidence', subject: subjectDescriptor(resolved.node, resolved.query), routing: { tool: 'inspect_entity' }, answer: `Evidence and resolved context loaded for “${displayName(resolved.node)}”.`, result };
-    }
-    const result = await queryIntelligence({ project: input.project, question: text, ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
-    return {
-      intent: 'intelligence',
-      subject: subjectDescriptor(resolved.node, resolved.query, resolved.ambiguous, resolved.candidates),
-      routing: { tool: 'query_intelligence' },
-      answer: `Evidence-backed assessment: ${String((result as any).answerStatus ?? 'indeterminate')}.`,
-      result,
-    };
-  }
-
-  if (plan.lane === 'repository-audit') {
-    const result = await repositoryAudit({
-      project: input.project,
-      ...(input.ref ? { ref: input.ref } : {}),
-      ...(input.graphId ? { graphId: input.graphId } : {}),
-      limit: 40,
-    }) as any;
-    return {
-      intent: 'repository-audit',
-      subject: null,
-      routing: { tool: 'audit_repository' },
-      answer: repositoryAuditAnswer(result),
-      result,
-    };
-  }
-
-  if (plan.lane === 'statistics') {
-    const result = await projectStatistics(input.project, input.ref, input.graphId);
-    return { intent: 'statistics', subject: null, routing: { tool: 'project_statistics' }, answer: String(result.summary ?? `${input.project} statistics`), result };
-  }
-
-  if (plan.lane === 'overview') {
-    const result = await projectOverview(input.project, input.ref, input.graphId);
-    return { intent: 'overview', subject: null, routing: { tool: 'project_overview' }, answer: String(result.summary ?? `${input.project} overview`), result };
-  }
-
-  const resolved = target;
-  if (resolved.ambiguous) {
-    return { intent: 'search', subject: subjectDescriptor(null, resolved.query, true, resolved.candidates), routing: { tool: 'search_graph' }, answer: 'The requested subject is ambiguous; choose an exact entity.', result: { ambiguous: true, candidates: resolved.candidates } };
-  }
-  if (resolved.node) {
-    const inspected = await inspectEntity({ project: input.project, node: resolved.node.id, ref: input.ref, graphId: input.graphId });
-    return { intent: 'inspect', subject: subjectDescriptor(resolved.node, resolved.query), routing: { tool: 'inspect_entity' }, answer: String(inspected.summary ?? `Found ${displayName(resolved.node)}.`), result: inspected };
-  }
-  const query = resolved.query || text;
-  const result = await searchGraph({ project: input.project, ref: input.ref, graphId: input.graphId, query, limit: 100 }) as any;
-  if ((result.nodes?.length ?? 0) === 1) {
-    const inspected = await inspectEntity({ project: input.project, node: result.nodes[0].id, ref: input.ref, graphId: input.graphId });
-    return { intent: 'inspect', subject: subjectDescriptor(result.nodes[0], query), routing: { tool: 'inspect_entity' }, answer: String(inspected.summary ?? `Found ${query}.`), result: inspected };
-  }
-  return { intent: 'search', subject: subjectDescriptor(null, query), routing: { tool: 'search_graph' }, answer: `${result.nodeTotal ?? result.nodes?.length ?? 0} entities match “${query}”.`, result };
-  })();
-  const routing = result.routing && typeof result.routing === 'object'
-    ? result.routing as Record<string, unknown>
-    : {};
-  return {
-    ...result,
-    routing: {
-      ...routing,
-      questionPlan: plan,
-      targetResolution: targetResolutionForRouting(target),
-    },
-  };
-}
-
 
 function decomposeQuestionText(text: string): string[] {
   const trimmed = text.trim();
@@ -2690,25 +1609,6 @@ function decomposeQuestionText(text: string): string[] {
   return [trimmed];
 }
 
-function inheritedQuestion(question: string, subjectId: string | null): { text: string; inherited: boolean } {
-  if (!subjectId) return { text: question, inherited: false };
-  let resolved = question;
-  const patterns = [
-    /\bthose answers\b/giu,
-    /\bthat answer\b/giu,
-    /\bthis (?:entity|feature|function|class|page|route|api|subject)\b/giu,
-    /\bit\b/giu,
-  ];
-  let inherited = false;
-  for (const pattern of patterns) {
-    if (!pattern.test(resolved)) continue;
-    pattern.lastIndex = 0;
-    resolved = resolved.replace(pattern, subjectId);
-    inherited = true;
-  }
-  return { text: resolved, inherited };
-}
-
 export async function queryWorkbenchRequest(input: {
   project: string;
   text?: string | undefined;
@@ -2720,119 +1620,574 @@ export async function queryWorkbenchRequest(input: {
   scope?: string | undefined;
   rankBy?: ScopeRankBy | undefined;
   semanticDepth?: SemanticQueryDepth | undefined;
+  offset?: number | undefined;
+  limit?: number | undefined;
+  nodeKinds?: string[] | undefined;
+  relationshipKinds?: string[] | undefined;
+  statuses?: string[] | undefined;
+  direction?: 'inbound' | 'outbound' | 'both' | undefined;
+  comparisonIds?: string[] | undefined;
+  comparisonScope?: string | undefined;
+  comparisonKinds?: string[] | undefined;
+  conditionContains?: string | undefined;
+  conditionTruth?: boolean | undefined;
+  effectKinds?: string[] | undefined;
+  depth?: number | undefined;
+  maxPasses?: number | undefined;
 }): Promise<Record<string, unknown>> {
-  const explicit = (input.questions ?? []).map(question => question.trim()).filter(Boolean);
-  if (explicit.length > 10) throw new Error('questions supports at most 10 items');
+  const requestStarted = Date.now();
+  // Preserve explicit positions: a blank item is an isolated failure, never a silently removed question.
+  const explicit = (input.questions ?? []).map(question => question.trim());
   const originalText = input.text?.trim() ?? '';
   if (explicit.length && originalText) throw new Error('provide text or questions, not both');
 
   const questions = explicit.length ? explicit : decomposeQuestionText(originalText);
   if (!questions.length) throw new Error('text or questions must contain at least one question');
-  if (questions.length > 10) throw new Error('investigation supports at most 10 questions');
 
-  const graph = await currentGraph(input.project, input.ref, input.graphId);
+  const maxPasses = input.maxPasses ?? 5;
+  if (!Number.isSafeInteger(maxPasses) || maxPasses < 1) throw new Error('Maximum investigation passes must be a positive whole number');
+  // One language interpretation travels with the question through planning,
+  // graph selection and presentation. Resolve only actual POS ambiguity here;
+  // ordinary related-word expansion waits until the direct graph pass is weak.
+  const interpretations = new Map(questions.map(question => [question, interpretGraphLanguage(question)]));
+  const lexicalHints = new Map<string, Record<string, Awaited<ReturnType<typeof lexicalActionHints>>>>();
+  for (const question of questions) {
+    const language = interpretations.get(question)!;
+    const enabled = !input.sourceId && !language.negated && language.termGroups.length > 1;
+    const ambiguous = enabled ? ambiguousActionCandidates(language.tokens) : [];
+    const lookups = await Promise.all(ambiguous.map(async token => [token.lemma, await lexicalActionHints(token.lemma)] as const));
+    const inferred = new Set(lookups.filter(([, hints]) => hints.length > 0).map(([lemma]) => lemma));
+    const tokens = enabled ? requestedActionTokens(language.tokens, inferred).filter(token => language.termGroups.some(group => group.includes(token.lemma))) : [];
+    lexicalHints.set(question, Object.fromEntries(tokens.map(token => [token.lemma, []])));
+  }
+  const filterInput = (question: string, effectiveScope?: string): GraphFilterInput => ({ text: question,
+        ...(Object.keys(lexicalHints.get(question) ?? {}).length ? { lexicalHints: lexicalHints.get(question)! } : {}),
+        ...(effectiveScope ? { scope: effectiveScope } : {}),
+        ...(input.offset !== undefined ? { offset: input.offset } : {}),
+        ...(input.limit !== undefined ? { limit: input.limit } : {}),
+        ...(input.nodeKinds?.length ? { nodeKinds: input.nodeKinds } : {}),
+        ...(input.relationshipKinds?.length ? { relationshipKinds: input.relationshipKinds } : {}),
+        ...(input.statuses?.length ? { statuses: input.statuses } : {}),
+        ...(input.direction ? { direction: input.direction } : {}),
+        ...(input.comparisonIds?.length ? { comparisonIds: input.comparisonIds } : {}),
+        ...(input.comparisonScope ? { comparisonScope: input.comparisonScope } : {}),
+        ...(input.comparisonKinds?.length ? { comparisonKinds: input.comparisonKinds } : {}),
+        ...(input.conditionContains ? { conditionContains: input.conditionContains } : {}),
+        ...(input.conditionTruth !== undefined ? { conditionTruth: input.conditionTruth } : {}),
+        ...(input.effectKinds?.length ? { effectKinds: input.effectKinds } : {}),
+        ...(input.depth !== undefined ? { depth: input.depth } : {}),
+  });
+
+  type PreparedQuestion = { input: GraphFilterInput; plan: ReturnType<typeof planGraphSubjects>; sequence: { maxPasses: number; passes: Array<{ number: number; method: string; matchedSubjects: number; matchingActions: number }>; stopReason: string } };
+  let indexedPrepared: PreparedQuestion | undefined;
+  const prepareQuestion = async (graph: IntelligenceGraph, question: string, scope?: string, aliasesOnly = false): Promise<PreparedQuestion> => {
+    const language = interpretations.get(question)!;
+    let filter = filterInput(question, scope);
+    let plan = planGraphSubjects(graph, filter, language);
+    const pass = (number: number, method: string) => ({ number, method, matchedSubjects: plan.subjects.length,
+      matchingActions: [...plan.actionFacts.values()].reduce((total, facts) => total + facts.length, 0) });
+    const passes = [pass(1, 'literal')];
+    const actions = Object.keys(filter.lexicalHints ?? {});
+    const nounGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [index] : []);
+    const modifierGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => token.partOfSpeech === 'ADJ' && group.includes(token.lemma)) ? [index] : []);
+    const selected = new Set(plan.subjects.map(node => node.id));
+    const grounded = () => [...plan.actionFacts].some(([owner, facts]) => selected.has(owner) && facts.some(fact =>
+      nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
+    const canExpand = !aliasesOnly && plan.selection === 'terms' && actions.length > 0 && !language.negated && !grounded();
+    let stopReason = aliasesOnly ? 'exact-name' : grounded() ? 'matching-action-context' : canExpand ? 'pass-limit' : 'no-further-expansion';
+    if (canExpand && maxPasses > 1) {
+      const hints = Object.fromEntries(await Promise.all(actions.map(async action => [action, await lexicalActionHints(action)] as const)));
+      if (Object.values(hints).some(items => items.length)) {
+        lexicalHints.set(question, hints); filter = filterInput(question, scope);
+        plan = planGraphSubjects(graph, filter, language);
+        passes.push(pass(2, 'related-action'));
+        const secondSelected = new Set(plan.subjects.map(node => node.id));
+        const matched = [...plan.actionFacts].some(([owner, facts]) => secondSelected.has(owner) && facts.some(fact =>
+          nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
+        stopReason = matched ? 'matching-action-context' : 'no-further-expansion';
+      } else stopReason = 'no-further-expansion';
+    }
+    return { input: filter, plan, sequence: { maxPasses, passes, stopReason } };
+  };
+
+  const run = async (graph: IntelligenceGraph): Promise<Record<string, unknown>> => {
   const mode = explicit.length ? 'explicit' : questions.length > 1 ? 'decomposed' : 'single';
 
-  if (questions.length === 1) {
-    const result = await queryWorkbench({
-      project: input.project,
-      text: questions[0]!,
-      graphId: graph.graphId,
-      sourceId: input.sourceId,
-      capability: input.capability,
-      scope: input.scope,
-      rankBy: input.rankBy,
-      semanticDepth: input.semanticDepth,
-    });
-    return {
-      ...result,
-      request: {
-        mode,
-        graphId: graph.graphId,
-        revision: graph.repositoryRevision,
-        questionCount: 1,
-        originalText: originalText || null,
-      },
-    };
+  // All ordinary language questions use one graph selection and navigation
+  // contract. Explicit technical-source queries retain their source adapter.
+  if (!input.sourceId) {
+    let previousSubject: string | undefined;
+    const items: Array<Record<string, any>> = [];
+    for (const [index, question] of questions.entries()) {
+      if (!question) { previousSubject = undefined; items.push({ index, question, status: 'error', error: 'Question is empty' }); continue; }
+      const inheritedScope = !input.scope && previousSubject && /\b(?:it|its|itself)\b/iu.test(question)
+        ? previousSubject : undefined;
+      const effectiveScope = input.scope ?? inheritedScope;
+      const prepared = indexedPrepared ?? await prepareQuestion(graph, question, effectiveScope);
+      indexedPrepared = undefined;
+      rememberGraphSubjects(graph, prepared.input, prepared.plan);
+      const result = filterGraph(graph, prepared.input, interpretations.get(question)) as any;
+      if (result.interpretation.selection === 'repository' && !result.navigation.operation) {
+        const orientation = await scopeOrientation({ project: input.project, graphId: graph.graphId, semanticSummaryOnly: true, orientationReuse: { graph }, rankBy: input.rankBy, semanticDepth: input.semanticDepth, limit: input.limit });
+        previousSubject = undefined;
+        items.push({ index, question, status: 'ok', intent: 'graph-filter', subject: null,
+          answer: orientation.summary, sequence: prepared.sequence, investigation: questionSelection(graph, result), routing: { tool: 'graph-filter', selection: 'repository' },
+          result: { ...orientation, interpretation: result.interpretation } });
+        continue;
+      }
+      const subject = ['exact-name', 'scope'].includes(result.interpretation.selection) && result.subjectTotal === 1
+        ? result.subjects[0] : null;
+      previousSubject = subject?.id;
+      const focus = subject && !result.interpretation.negated && (result.interpretation.requestedEffects.length || result.interpretation.requestedFactKinds.length)
+        && (!result.navigation.relationshipKinds.length || result.navigation.direction === 'outbound')
+        ? (result.sourceFamilies.find((family: any) => family.subjectId === subject.id)?.focusedFacts ?? [])
+          .filter((fact: any) => fact.matchedKind || (fact.effectKind && result.interpretation.requestedEffects.some((effect: string) => fact.effectKind.split('-').includes(effect))))
+        : [];
+      const related = result.navigation.relationships.filter((item: any) => item.edge.status === 'resolved' || item.edge.status === 'candidate');
+      const effectsByCall = new Map<string, Set<string>>();
+      for (const edge of graph.edges) if (edge.kind === 'contains-source-call' && edge.status === 'resolved' && edge.to && edge.from) {
+        const effects = effectsByCall.get(edge.to) ?? new Set<string>(); effects.add(edge.from); effectsByCall.set(edge.to, effects);
+      }
+      // A call occurrence and a source effect are distinct graph facts. Join
+      // only the same callable, file and exact syntax offset; a declaration
+      // edge may represent several sites with different guards.
+      const callConditions = (item: any): string => {
+        if (item.edge.kind !== 'calls-site') return '';
+        const offset = /:call-offset-(\d+)-\d+$/u.exec(item.to?.locator ?? '')?.[1];
+        if (!offset) return '';
+        const family = result.sourceFamilies.find((entry: any) => entry.subjectId === item.edge.from);
+        const effects = effectsByCall.get(item.to?.id) ?? new Set<string>();
+        const matches = (family?.facts ?? []).filter((fact: any) => fact.kind === 'source-effect'
+          && fact.effectKind === 'call' && fact.sourceId === item.to?.sourceId
+          && (effects.has(fact.id) || fact.locator.endsWith(`:effect-offset-${offset}`)));
+        if (matches.length !== 1) return '';
+        const fact = matches[0];
+        const conditions = (fact.requirements ?? []).map((requirement: any) =>
+          `${requirement.expectedTruth ? '' : 'not '}(${requirement.predicate ?? requirement.conditionId})`);
+        const contexts = (fact.controlContext ?? []).map((context: any) =>
+          `${context.kind}${context.expression ? ` (${context.expression})` : ''}`);
+        return `${conditions.length ? ` when ${conditions.join(' and ')}` : ''}${contexts.length ? ` within ${contexts.join(' > ')}` : ''}${fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}`;
+      };
+      const describeRelationship = (item: any) => item.edge.kind === 'calls-site'
+          ? `${item.from?.name ?? item.edge.from} has ${item.edge.status === 'candidate' ? 'possible source call' : 'source call'} ${item.to?.name ?? item.edge.to} at ${item.to?.locator ?? item.edge.evidence?.[0] ?? 'source'}${item.to?.value?.interpretation === 'call-or-conversion' ? ' (may be a type conversion)' : ''}${callConditions(item)}`
+          : `${item.from?.name ?? item.edge.from}${item.from?.locator ? ` (${item.from.locator})` : ''} ${item.edge.kind}${item.edge.status === 'candidate' ? ' (candidate)' : ''} ${item.to?.name ?? item.edge.to}${item.to?.locator ? ` (${item.to.locator})` : ''}`;
+      const relationshipPath = result.navigation.path;
+      const relatedById = new Map<string, any>(related.map((item: any) => [item.edge.id, item]));
+      const children = new Map<string, any[]>();
+      for (const step of relationshipPath?.steps ?? []) {
+        const list = children.get(step.parentId) ?? []; list.push(step); children.set(step.parentId, list);
+      }
+      const stack = [...(children.get(relationshipPath?.rootId) ?? [])].reverse(), orderedPath: string[] = [];
+      while (stack.length) {
+        const step = stack.pop()!, item = relatedById.get(step.edgeId);
+        if (!item) continue;
+        orderedPath.push(`${'  '.repeat(Math.max(0, step.depth - 1))}• ${describeRelationship(item)}${step.reference ? ' (shared or revisited node)' : ''}`);
+        if (!step.reference) {
+          const next = children.get(step.nodeId) ?? [];
+          for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
+        }
+      }
+      const remainingPath = (relationshipPath?.remainingEdgeIds ?? []).flatMap((id: string) => {
+        const item = relatedById.get(id); return item ? [`• ${describeRelationship(item)}`] : [];
+      });
+      const relationshipAnswer = !result.interpretation.negated && result.interpretation.selection !== 'terms' && result.navigation.relationshipKinds.length && related.length
+        ? (orderedPath.length ? `Paths ${result.navigation.direction} from ${subject?.name ?? 'the selected subject'}:\n${orderedPath.join('\n')}${remainingPath.length ? `\nOther relationships on this page:\n${remainingPath.join('\n')}` : ''}` : related.map(describeRelationship).join('; '))
+          + (related.some((item: any) => item.edge.kind === 'calls-site') ? '. Source call occurrences do not by themselves bind target declarations.' : '')
+          + ((result.page.offset + result.navigation.relationships.length < result.navigation.total)
+            ? `; showing ${result.page.offset + 1}–${result.page.offset + result.navigation.relationships.length} of ${result.navigation.total} matching relationships (continue at offset ${result.page.offset + result.page.limit})` : '')
+        : '';
+      const comparisonAnswer = result.comparison?.state === 'evaluated'
+          ? `Compared ${result.comparison.total} subjects: ${result.comparison.counts.related} related, ${result.comparison.counts.candidate} candidate, ${result.comparison.counts.notRelated} established not related, and ${result.comparison.counts.unknown} unknown.`
+          : result.comparison?.reason ?? '';
+      // A source fact can be reached through several connected subjects.
+      // Present a given qualified source line once while keeping every graph
+      // record and path available in the result details.
+      const presentedLines = new Set<string>();
+      const presentedBindings = new Set<string>();
+      const bindingNodes = new Map<string, any>((result.bindingGraph?.nodes ?? []).map((node: any) => [node.id, node]));
+      const bindingEdges = new Map<string, any[]>();
+      for (const edge of result.bindingGraph?.edges ?? []) {
+        const list = bindingEdges.get(edge.from) ?? []; list.push(edge); bindingEdges.set(edge.from, list);
+      }
+      const directBindings = (start: string): any[] => (bindingEdges.get(start) ?? [])
+        .map((edge: any) => bindingNodes.get(edge.to)).filter((node: any) => node?.kind === 'source-binding');
+      const describeReferencedValues = (start: string): string => {
+        const linked = directBindings(start);
+        return linked.length ? `; referenced values: ${linked.map((node: any) => `${node.name ?? node.id} (${node.locator})`).join(', ')}` : '';
+      };
+      const describeFamily = (item: any, groupIds?: Set<string>, includeSource = true): string => {
+        const family = result.families.find((value: any) => value.id === item.id);
+        const linked = (family?.members ?? []).filter((member: any) =>
+          member.roles.some((role: string) => ['dependency', 'caller', 'callback', 'related', 'candidate'].includes(role)));
+        const additional = groupIds ? linked.filter((member: any) => !groupIds.has(member.id)
+          && !member.roles.includes('caller')) : [];
+        const groupedConnections = new Map<string, number>();
+        for (const member of additional.filter((value: any) => value.matchedGroups > 0)) {
+          const roles = member.roles.filter((role: string) => ['dependency', 'caller', 'callback', 'related', 'candidate'].includes(role)).join('/');
+          const label = `${roles} ${member.name ?? member.kind}`;
+          groupedConnections.set(label, (groupedConnections.get(label) ?? 0) + 1);
+        }
+        const connectionLabels = [...groupedConnections].map(([label, count]) => `${label}${count > 1 ? ` (${count} locations)` : ''}`);
+        const matchedAdditional = additional.filter((member: any) => member.matchedGroups > 0).length;
+        const connections = groupIds
+          ? [connectionLabels.join(', '), additional.length > matchedAdditional ? `${additional.length - matchedAdditional} other connected subjects in details` : ''].filter(Boolean).join(', ')
+          : linked.map((member: any) => `${member.roles.filter((role: string) => ['dependency', 'caller', 'callback', 'related', 'candidate'].includes(role)).join('/')} ${member.name ?? member.kind} (${member.locator})`).join(', ');
+        const familyIds = new Set([item.id, ...linked.filter((member: any) => member.roles.includes('callback')).map((member: any) => member.id)]);
+        const families = result.sourceFamilies.filter((value: any) => familyIds.has(value.subjectId));
+        const available = families.flatMap((value: any) => value.facts ?? [])
+          .filter((fact: any) => typeof fact.expression === 'string');
+        const subjectGroups = new Set<number>(result.sourceFamilies.find((value: any) => value.subjectId === item.id)?.subjectMatchedGroups ?? []);
+        // A connected source path can bind the subject in one callable and the
+        // action in a linked callback. Preserve each fact's actual owner while
+        // matching its context against its lexical owner and callbacks, not
+        // unrelated terms from every dependency on the same broader path.
+        const contextGroups = new Set(subjectGroups);
+        if (groupIds) for (const family of result.sourceFamilies) if (familyIds.has(family.subjectId)) {
+          for (const group of family.subjectMatchedGroups ?? []) contextGroups.add(group);
+        }
+        const minimumGroups = Math.min(2, result.interpretation.termGroups.length);
+        const matchingFacts = (includeSource ? available : []).flatMap((fact: any) => {
+          // Calls, conditions and direct effects have distinct graph identities.
+          // Do not summarize nested callable bodies as effects of their creator.
+          if (fact.nestedCallable || !(fact.kind === 'call-reference' || fact.kind === 'source-condition'
+            || (fact.kind === 'source-effect' && ['call', 'write', 'return', 'throw'].includes(fact.effectKind)))) return [];
+          const contextualCall = fact.kind === 'source-effect' && fact.effectKind === 'call';
+          if (contextualCall && !(fact.controlContext ?? []).length) return [];
+          let matches = (fact.matchedLines ?? []).filter((line: any) => {
+            const groups: number[] = line.groupIndexes ?? [];
+            const combined = new Set([...(contextualCall ? contextGroups : subjectGroups), ...groups]);
+            return combined.size >= minimumGroups
+              && (groups.some(group => !subjectGroups.has(group)) || subjectGroups.size >= result.interpretation.termGroups.length);
+          });
+          const declarationGroups = [...new Set<number>((fact.externalDeclarations ?? []).flatMap((declaration: any) => declaration.matchedGroups ?? []))];
+          if (!matches.length && declarationGroups.length && new Set([...(contextualCall ? contextGroups : subjectGroups), ...declarationGroups]).size >= minimumGroups) {
+            matches = [{ text: fact.expression, line: Number(/:(\d+)(?::|$)/u.exec(fact.locator)?.[1] ?? 0) || null,
+              groupIndexes: declarationGroups, groups: declarationGroups.length }];
+          }
+          return matches.length ? [{ ...fact, matchedLines: matches }] : [];
+        });
+        // Prefer expressions that directly mention more distinct concepts in
+        // the question. Keep every tied fact and all graph records in details;
+        // the owner's name alone must not promote every incidental expression.
+        const contextualCalls = matchingFacts.filter((fact: any) => fact.kind === 'source-effect' && fact.effectKind === 'call');
+        const distinctFacts = matchingFacts.filter((fact: any) => fact.kind !== 'call-reference' || !contextualCalls.some((effect: any) =>
+          effect.sourceId === fact.sourceId && typeof fact.expression === 'string' && typeof effect.expression === 'string'
+          && effect.expression.includes(fact.expression) && effect.matchedLines.some((line: any) => fact.matchedLines.some((other: any) => other.line === line.line))));
+        const directGroups = (fact: any): number => fact.matchedLines.reduce((best: number, line: any) => Math.max(best, (line.groupIndexes ?? []).length), 0);
+        const strongestDirectMatch = distinctFacts.reduce((best: number, fact: any) => Math.max(best, directGroups(fact)), 0);
+        const facts = groupIds ? distinctFacts.filter((fact: any) => fact.kind !== 'call-reference'
+          || directGroups(fact) === strongestDirectMatch) : distinctFacts;
+        // Name each distinct condition once so a sequence of guarded effects
+        // remains readable without discarding which condition governs which fact.
+        const conditions = new Map<string, number>();
+        const shownLines = new Set<string>();
+        let shownFacts = 0;
+        const bindingDetails: string[] = [];
+        const details = facts.flatMap((fact: any) => {
+          const matches = Array.isArray(fact.matchedLines) ? fact.matchedLines : [];
+          const qualification = JSON.stringify([(fact.requirements ?? []).map((requirement: any) => [requirement.predicate ?? requirement.conditionId, requirement.expectedTruth]),
+            fact.requirementsComplete, fact.kind === 'call-reference' && fact.relationship?.status === 'candidate']);
+          const unique = matches.filter((line: any) => {
+            const key = JSON.stringify([fact.sourceId, line.line, line.text, qualification]);
+            if (shownLines.has(key) || presentedLines.has(key)) return false;
+            shownLines.add(key); presentedLines.add(key); return true;
+          });
+          if (matches.length && !unique.length) return [];
+          const expression = matches.length ? unique.map((line: any) => `${line.text}${line.line ? ` (line ${line.line})` : ''}`).join(' / ') : fact.expression;
+          const requires = (fact.requirements ?? []).map((requirement: any) => {
+            const text = String(requirement.predicate ?? requirement.conditionId);
+            if (!conditions.has(text)) conditions.set(text, conditions.size + 1);
+            return `${requirement.expectedTruth ? '' : 'not '}C${conditions.get(text)}`;
+          });
+          const prefix = fact.kind === 'call-reference' && fact.relationship?.status === 'candidate'
+            ? fact.interpretation === 'call-or-conversion' ? 'possible invocation or conversion: ' : 'possible source call: '
+            : '';
+          shownFacts += 1;
+          for (const binding of directBindings(fact.id)) if (!presentedBindings.has(binding.id)) {
+            presentedBindings.add(binding.id);
+            const controls = (binding.value?.controlContext ?? []).map((item: any) => `${item.kind}${item.expression ? ` (${item.expression})` : ''}`);
+            const conditional = (binding.value?.requiredConditions ?? []).length ? ' (source conditions apply)' : '';
+            bindingDetails.push(`${binding.name ?? binding.id} at ${binding.locator}${conditional}${controls.length ? ` within ${controls.join(' > ')}` : ''}: ${binding.raw ?? ''}`);
+          }
+          const context = (fact.controlContext ?? []).map((item: any) => `${item.kind}${item.expression ? ` (${item.expression})` : ''}`);
+          const declarations = (fact.externalDeclarations ?? []).filter((declaration: any) => declaration.matchedGroups?.length)
+            .map((declaration: any) => `declared API at ${declaration.locator}: ${declaration.description.split(/\n\s*\n/u)[0]}`).join('; ');
+          return [`${prefix}expression at ${fact.locator}${requires.length ? ` when ${requires.join(' and ')}` : ''}${context.length ? ` within ${context.join(' > ')}` : ''}${fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}: ${expression}${declarations ? `; ${declarations}` : ''}`];
+        }).join('; ');
+        const remainingFacts = available.length - shownFacts;
+        const otherMatchingFacts = matchingFacts.length - facts.length;
+        const conditionDetails = [...conditions].map(([condition, number]) => `C${number}: ${condition}`).join('; ');
+        const description = typeof item.value?.description === 'string' ? item.value.description : '';
+        const interaction = item.kind === 'interaction-handler' && typeof item.value?.expression === 'string' ? item.value.expression : '';
+        const sourceCalls = result.sourceFamilies.find((value: any) => value.subjectId === item.id)?.sourceCalls ?? [];
+        const callSequence = sourceCalls.map((call: any) => {
+          const line = /:(\d+)(?::|$)/u.exec(call.locator)?.[1];
+          const target = call.name === call.targetName ? '' : ` → ${call.targetName}`;
+          const status = call.occurrenceStatus === 'candidate' || call.bindingStatus === 'candidate' ? ' [candidate]' : '';
+          return `${call.name}${line ? ` (line ${line})` : ''}${target}${status}`;
+        }).join('; ');
+        return `${item.name ?? item.id} (${item.locator})${description ? `: ${description}` : ''}${interaction ? `; handler expression: ${interaction}` : ''}${connections ? `; connected: ${connections}${groupIds ? ' (locations in connection details)' : ''}` : ''}${callSequence ? `; bound call sites in source order (branches and loops may apply): ${callSequence}` : ''}${details ? `; matching lines from source expressions: ${details}` : ''}${conditionDetails ? `; conditions: ${conditionDetails}` : ''}${bindingDetails.length ? `; referenced source bindings: ${bindingDetails.join('; ')}` : ''}${remainingFacts ? `; ${remainingFacts} other source facts in details${otherMatchingFacts ? ` (${otherMatchingFacts} additional matching expressions)` : ''}` : ''}${family?.nextOffset !== null && family?.nextOffset !== undefined ? `; more related subjects at offset ${family.nextOffset}` : ''}`;
+      };
+      // Broad term matches are a ranked source scope, not one bound subject.
+      // Compose visible source facts for that scope instead of asserting that
+      // every incident relationship answers the question.
+      const describedSubjects = new Map<string, boolean>();
+      // Sibling paths with the same actual target, relationship and status
+      // can share one presentation. Keep every original node and edge; this
+      // neither merges entities nor treats candidate edges as resolved.
+      const displayGroups: any[] = [];
+      const siblingGroups = new Map<string, any>();
+      for (const group of result.connectedGroups ?? []) {
+        const edge = group.links?.length === 1 ? group.links[0] : null;
+        const ids = new Set((group.subjects ?? []).map((node: any) => node.id));
+        const sibling = edge && edge.from !== edge.to && ids.size === 2 && ids.has(edge.from) && ids.has(edge.to)
+          && !(group.linkNodes?.length) ? JSON.stringify([group.sourceCategory, edge.kind, edge.status, edge.to]) : null;
+        const existing = sibling ? siblingGroups.get(sibling) : null;
+        if (!existing) {
+          const copy = { ...group, subjects: [...group.subjects], links: [...group.links], linkNodes: [...(group.linkNodes ?? [])] };
+          displayGroups.push(copy);
+          if (sibling) siblingGroups.set(sibling, copy);
+        } else {
+          const members = new Set(existing.subjects.map((node: any) => node.id));
+          for (const node of group.subjects) if (!members.has(node.id)) { members.add(node.id); existing.subjects.push(node); }
+          const links = new Set(existing.links.map((item: any) => item.id));
+          for (const item of group.links) if (!links.has(item.id)) { links.add(item.id); existing.links.push(item); }
+          const matches = [...(existing.ranking?.actionFacts ?? []), ...(group.ranking?.actionFacts ?? [])];
+          const paths = [existing.ranking?.actionPathEdgeIds, group.ranking?.actionPathEdgeIds].filter(Array.isArray).flat();
+          if (matches.length) existing.ranking = { ...existing.ranking, actionFacts: matches, actionPathEdgeIds: [...new Set(paths)] };
+        }
+      }
+      // Connect selected callable subjects through their bound source call sites.
+      // Preserve source order within each callable; control flow may choose a
+      // subset, so these are not presented as an observed execution trace.
+      const selectedSubjects = new Map<string, any>();
+      for (const group of result.connectedGroups ?? []) for (const member of group.subjects ?? []) selectedSubjects.set(member.id, member);
+      const connectedCalls = result.sourceFamilies.flatMap((family: any) => {
+        const owner = selectedSubjects.get(family.subjectId);
+        if (!owner) return [];
+        const calls = (family.sourceCalls ?? []).filter((call: any) => selectedSubjects.has(call.targetId));
+        if (!calls.length) return [];
+        return [`• ${owner.name ?? owner.id} (${owner.locator}): ${calls.map((call: any) => `${call.name}${call.targetName !== call.name ? ` → ${call.targetName}` : ''} (${call.locator})${call.occurrenceStatus === 'candidate' || call.bindingStatus === 'candidate' ? ' [candidate]' : ''}`).join(' → ')}`];
+      });
+      const connectedCallSummary = connectedCalls.length
+        ? `Connected call sites in source order (branches and loops can change which calls apply):\n${connectedCalls.join('\n')}\n\n` : '';
+      const language = interpretations.get(question)!;
+      const nounGroups = language.termGroups.flatMap((group, i) => language.tokens.some(token => ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [i] : []);
+      const modifierGroups = language.termGroups.flatMap((group, i) => language.tokens.some(token => token.partOfSpeech === 'ADJ' && group.includes(token.lemma)) ? [i] : []);
+      const groundedAction = (fact: any) => nounGroups.some(i => fact.objectGroups.includes(i)) && modifierGroups.every(i => fact.objectGroups.includes(i));
+      const groundedGroups = displayGroups.filter(group => (group.ranking?.actionFacts ?? []).some(groundedAction));
+      // Keep the complete selection in the investigation, while leading the
+      // written answer with paths matching the requested action and target.
+      const answerGroups = groundedGroups.length ? groundedGroups : displayGroups;
+      const hasMatchedActions = groundedGroups.length > 0;
+      const searchingForAction = Object.keys(prepared.input.lexicalHints ?? {}).length > 0;
+
+      const presentedPathEdges = new Set<string>();
+      const presentedActionFacts = new Set<string>();
+      const selectedNodesById = new Map(graph.nodes.map(node => [node.id, node]));
+      const matchedSourceFacts = new Map<string, { owner: any; fact: any }>();
+      for (const family of result.sourceFamilies ?? []) for (const fact of family.facts ?? [])
+        matchedSourceFacts.set(fact.id, { owner: family, fact });
+      const scopedAnswer = !result.interpretation.negated && result.interpretation.selection === 'terms' && result.subjects.length
+        ? (Array.isArray(result.connectedGroups)
+          ? `${!hasMatchedActions && searchingForAction ? 'No source call has yet matched the requested action and target terms together. The following are connected candidates.\n\n' : ''}${hasMatchedActions ? '' : connectedCallSummary}Connected source paths (${answerGroups.length} shown of ${result.connectedGroupTotal}; ${result.subjectTotal} matching subjects):\n\n`
+            + answerGroups.map((group: any) => {
+              const focusedIds = Array.isArray(group.ranking?.actionPathEdgeIds) ? new Set<string>(group.ranking.actionPathEdgeIds) : null;
+              const visibleLinks = focusedIds ? group.links.filter((edge: any) => focusedIds.has(edge.id)) : group.links;
+              const pathNodes = focusedIds ? new Set<string>([group.anchorId, ...(group.ranking?.actionFacts ?? []).map((match: any) => match.subjectId), ...visibleLinks.flatMap((edge: any) => [edge.from, edge.to])]) : null;
+              const members: any[] = [...group.subjects, ...(group.linkNodes ?? [])].filter((node: any) => !pathNodes || pathNodes.has(node.id));
+              const byMember = new Map<string, any>(members.map((item: any) => [item.id, item]));
+              const groupIds = new Set<string>([...group.subjects, ...(group.linkNodes ?? [])].map((item: any) => item.id));
+              const outgoing = new Map<string, any[]>();
+              const incoming = new Set<string>();
+              const incomingEdges = new Map<string, any[]>();
+              for (const edge of visibleLinks) {
+                const rows = outgoing.get(edge.from) ?? [];
+                rows.push(edge); outgoing.set(edge.from, rows); incoming.add(edge.to);
+                const reverse = incomingEdges.get(edge.to) ?? []; reverse.push(edge); incomingEdges.set(edge.to, reverse);
+              }
+              // Preserve a shared prefix when a later path adds a branch, but
+              // do not print an already displayed subtree again in full.
+              const leadsToNew = new Set<string>();
+              const reverseQueue: string[] = [];
+              for (const edge of visibleLinks) if (!presentedPathEdges.has(edge.id) && !leadsToNew.has(edge.from)) {
+                leadsToNew.add(edge.from); reverseQueue.push(edge.from);
+              }
+              for (let at = 0; at < reverseQueue.length; at++) for (const edge of incomingEdges.get(reverseQueue[at]!) ?? []) {
+                if (!leadsToNew.has(edge.from)) { leadsToNew.add(edge.from); reverseQueue.push(edge.from); }
+              }
+              // Display the captured directed graph as branches. A shared or
+              // cyclic node is named again without recursively duplicating its
+              // subtree; every original edge remains in the investigation.
+              const visitedNodes = new Set<string>(), visitedEdges = new Set<string>(), lines: string[] = [];
+              const describeNode = (id: string) => {
+                const node = byMember.get(id);
+                return `${node?.name ?? id}${node?.locator ? ` (${node.locator})` : ''}`;
+              };
+              const walk = (root: string): void => {
+                if (visitedNodes.has(root)) return;
+                visitedNodes.add(root);
+                lines.push(describeNode(root));
+                const stack: Array<{ edge: any; depth: number }> = [];
+                const initial = outgoing.get(root) ?? [];
+                for (let i = initial.length - 1; i >= 0; i--) stack.push({ edge: initial[i], depth: 1 });
+                while (stack.length) {
+                  const { edge, depth } = stack.pop()!;
+                  if (visitedEdges.has(edge.id)) continue;
+                  visitedEdges.add(edge.id);
+                  const sharedEdge = presentedPathEdges.has(edge.id);
+                  presentedPathEdges.add(edge.id);
+                  const seen = visitedNodes.has(edge.to);
+                  lines.push(`${'  '.repeat(depth)}↳ ${edge.kind}${edge.status === 'candidate' ? ' (candidate)' : ''} ${sharedEdge ? (byMember.get(edge.to)?.name ?? edge.to) : describeNode(edge.to)}${seen || sharedEdge ? ' (shared or revisited)' : ''}`);
+                  if (seen || (sharedEdge && !leadsToNew.has(edge.to))) continue;
+                  visitedNodes.add(edge.to);
+                  const next = outgoing.get(edge.to) ?? [];
+                  for (let i = next.length - 1; i >= 0; i--) stack.push({ edge: next[i], depth: depth + 1 });
+                }
+              };
+              walk(group.anchorId);
+              for (const item of members.filter(item => !incoming.has(item.id))) walk(item.id);
+              for (const item of members) if ((outgoing.get(item.id) ?? []).some((edge: any) => !visitedEdges.has(edge.id) && !presentedPathEdges.has(edge.id))) walk(item.id);
+              const anchor = group.subjects.find((item: any) => item.id === group.anchorId) ?? group.subjects[0];
+              const actionLines = (group.ranking?.actionFacts ?? []).filter((match: any) => hasMatchedActions && groundedAction(match)).flatMap((match: any) => {
+                const detail = matchedSourceFacts.get(match.factId);
+                if (!detail || presentedActionFacts.has(match.factId)) return [];
+                const line = (detail.fact.matchedLines ?? []).find((item: any) => item.line === match.line);
+                if (!line) return [];
+                presentedActionFacts.add(match.factId);
+                const conditions = (detail.fact.requirements ?? []).map((item: any) => `${item.expectedTruth ? '' : 'not '}(${item.predicate ?? item.conditionId})`);
+                const contexts = (detail.fact.controlContext ?? []).map((item: any) => `${item.kind}${item.expression ? ` (${item.expression})` : ''}`);
+                const declaration = match.language ? selectedNodesById.get(match.language.declarationId) : undefined;
+                const description = declaration?.value && typeof declaration.value === 'object' && !Array.isArray(declaration.value)
+                  ? (declaration.value as { description?: unknown }).description : undefined;
+                const declaredMeaning = typeof description === 'string' ? (description.trim().split(/(?<=[.!?])\s+|[,;:]/u)[0] ?? '') : '';
+                return [`• ${detail.owner.subjectName ?? match.subjectId} (${detail.fact.locator}): ${line.text}${conditions.length ? ` when ${conditions.join(' and ')}` : ''}${contexts.length ? ` within ${contexts.join(' > ')}` : ''}${detail.fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}${match.language ? ` [${match.language.relation === 'literal' ? `declared action: ${match.language.requested}` : `language candidate: ${match.language.requested} → ${match.language.word}`}; declared API ${declaration?.locator ?? match.language.declarationId}${declaredMeaning ? `: ${declaredMeaning}` : ''}]` : ''}`];
+              });
+              const pathLabel = group.sourceCategory === 'test-source' ? 'Test source' : 'Source';
+              const relevance = hasMatchedActions ? ((group.ranking?.actionFacts ?? []).length ? ' (matching source call)' : ' (other connected candidate)') : '';
+              return `${pathLabel} path${relevance}:\n${lines.join('\n')}${actionLines.length ? `\nMatching source calls:\n${actionLines.join('\n')}` : ''}\n${anchor ? [anchor].map((item: any) => {
+                const includeSource = !actionLines.length;
+                const previous = describedSubjects.get(item.id);
+                if (previous === true || (previous === false && !includeSource)) return `• ${item.name ?? item.id} (${item.locator}; described above)`;
+                describedSubjects.set(item.id, includeSource);
+                return `• ${describeFamily(item, groupIds, includeSource)}`;
+              }).join('\n') : ''}`;
+            }).join('\n\n')
+          : `Relevant source subjects (${result.subjects.length} shown of ${result.subjectTotal}): ${result.subjects.map((item: any) => describeFamily(item)).join(' | ')}`)
+          + `${hasMatchedActions && answerGroups.length < displayGroups.length ? '\n\nOther connected candidates remain in the investigation details' : ''}. Paths follow source relationships; a subject can appear in multiple paths, and candidate links identify possible handoffs. Inspect source and connection details for full records.`
+        : '';
+      const familyAnswer = !result.interpretation.negated && subject && !result.navigation.operation
+        && result.families.some((family: any) => family.id === subject.id && family.total)
+        ? `${describeFamily(subject)}. Inspect the related subjects and source details for the complete records.` : '';
+      const ambiguousAnswer = result.interpretation.selection === 'exact-name' && result.subjectTotal > 1 && !relationshipAnswer
+        ? `The name matches ${result.subjectTotal} distinct source subjects:\n${result.subjects.map((item: any) => `• ${item.kind}: ${item.name ?? item.id} (${item.locator})`).join('\n')}\nChoose a subject or scope to investigate its connected evidence${result.subjectTotal > result.subjects.length ? '; additional subjects are available in the result details' : ''}.`
+        : '';
+      const answer = comparisonAnswer || (result.interpretation.negated
+        ? 'The graph matches subjects for this question, but the requested negative conclusion is not established. Narrow the subject and relationship or supply a comparison scope.'
+        : '') || relationshipAnswer || scopedAnswer || (focus.length
+        ? `${subject.name ?? subject.id}: ${focus.map((fact: any) => `${fact.expression}${fact.locator ? ` at ${fact.locator}` : ''}${fact.requirements.length ? ` when ${fact.requirements.map((requirement: any) => `${requirement.expectedTruth ? '' : 'not '}(${requirement.predicate ?? requirement.conditionId})`).join(' and ')}` : ''}${fact.controlContext.length ? ` within ${fact.controlContext.map((context: any) => `${context.kind}${context.expression ? ` (${context.expression}${context.caseValue ? `; case ${context.caseValue}` : ''})` : ''}`).join(' > ')}` : ''}${fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}${describeReferencedValues(fact.id)}`).join('; ')}`
+        : '') || familyAnswer || ambiguousAnswer || `Found ${result.subjectTotal} matching subjects and ${result.navigation.total} matching relationships in the ${result.navigation.direction} direction.${result.interpretation.negated ? ' The question’s negative wording is retained in the result.' : ''}`;
+      const sourceAnalysis = (result.sourceAnalysis ?? []).map((item: any) => `${item.technology}: ${item.precision}`).join('; ');
+      const lexicalCoverage = result.interpretation.lexicalCoverage;
+      const selectionNote = lexicalCoverage && lexicalCoverage.bestDisplayedSubject < lexicalCoverage.termGroups
+        ? `\n\nSelection is incomplete: the strongest displayed subject matches ${lexicalCoverage.bestDisplayedSubject} of ${lexicalCoverage.termGroups} question-term groups. These sources may not answer the full question; refine the subject or inspect more results.` : '';
+      const excludedNote = lexicalCoverage?.excludedWeakerMatches
+        ? `\n\n${lexicalCoverage.excludedWeakerMatches} subjects matched fewer question concepts and were excluded from this selection; refine the question or scope to inspect them.` : '';
+      const passNote = prepared.sequence.stopReason === 'pass-limit' ? `\n\nInvestigation stopped at the configured limit of ${maxPasses} pass${maxPasses === 1 ? '' : 'es'}; additional related-word search was available.` : '';
+      items.push({ index, question, status: 'ok', intent: 'graph-filter', subject, sequence: prepared.sequence,
+        ...(inheritedScope ? { inheritedSubject: inheritedScope } : {}),
+        answer: `${answer}${selectionNote}${excludedNote}${passNote}${sourceAnalysis ? `\n\nCurrent DI source-analysis capabilities (selected graph analyzer: ${graph.analyzerVersion}; see graph coverage for this build): ${sourceAnalysis}.` : ''}` ,
+        routing: { tool: 'graph-filter', selection: result.interpretation.selection }, investigation: questionSelection(graph, result), result });
+    }
+    const request = { mode, graphId: graph.graphId, revision: graph.repositoryRevision, ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
+      questionCount: questions.length, originalText: originalText || null,
+      ...((input.rankBy || input.semanticDepth) && items.some(item => item.intent === 'graph-filter') ? { unappliedOptions: [
+        ...(input.rankBy ? ['rankBy'] : []), ...(input.semanticDepth ? ['semanticDepth'] : []),
+      ] } : {}) };
+    if (items.length === 1 && items[0]!.status === 'ok') return { ...items[0], request };
+    return { project: input.project, graphId: graph.graphId, revision: graph.repositoryRevision, request, items };
   }
 
   const items: Array<Record<string, unknown>> = [];
-  let inheritedSubjectId: string | null = null;
-  for (const [index, originalQuestion] of questions.entries()) {
-    const inherited = inheritedQuestion(originalQuestion, inheritedSubjectId);
-    const inheritedFromSubjectId = inherited.inherited ? inheritedSubjectId : null;
+  for (const [index, question] of questions.entries()) {
     try {
-      const result = await queryWorkbench({
-        project: input.project,
-        text: inherited.text,
-        graphId: graph.graphId,
-        sourceId: input.sourceId,
-        capability: input.capability,
-        scope: input.scope,
-        rankBy: input.rankBy,
-        semanticDepth: input.semanticDepth,
-      }) as any;
-      const subjectId = result?.subject && result.subject.ambiguous !== true && typeof result.subject.id === 'string'
-        ? result.subject.id
-        : null;
-      inheritedSubjectId = subjectId;
-      items.push({
-        index,
-        question: originalQuestion,
-        resolvedQuestion: inherited.text,
-        inheritedSubject: inheritedFromSubjectId,
-        status: 'ok',
-        intent: result.intent ?? null,
-        subject: result.subject ?? null,
-        routing: result.routing ?? null,
-        answer: result.answer ?? null,
-        result: result.result ?? null,
-      });
+      if (!question) throw new Error('Question is empty');
+      const result = await queryTechnicalSource({ project: input.project, sourceId: input.sourceId,
+        capability: input.capability, query: question });
+      items.push({ index, question, status: 'ok', intent: 'source-query', subject: null,
+        routing: { tool: 'query_source', sourceId: input.sourceId },
+        answer: `Read-only query sent to ${input.sourceId}.`, result });
     } catch (error) {
-      inheritedSubjectId = null;
-      items.push({
-        index,
-        question: originalQuestion,
-        resolvedQuestion: inherited.text,
-        inheritedSubject: inheritedFromSubjectId,
-        status: 'error',
-        error: error instanceof Error ? error.message : String(error),
-      });
+      items.push({ index, question, status: 'error', error: error instanceof Error ? error.message : String(error) });
     }
   }
-
-  return {
-    project: input.project,
-    graphId: graph.graphId,
-    revision: graph.repositoryRevision,
-    intent: 'batch',
-    request: {
-      mode,
-      graphId: graph.graphId,
-      revision: graph.repositoryRevision,
-      questionCount: questions.length,
-      originalText: originalText || null,
-      explicitQuestions: explicit.length > 0,
-    },
-    items,
-    counts: {
-      ok: items.filter(item => item.status === 'ok').length,
-      error: items.filter(item => item.status === 'error').length,
-    },
-    policy: {
-      deterministicDecomposition: true,
-      inheritedSubjectOnlyFromImmediateExactPriorResult: true,
-      failedOrSubjectlessQuestionClearsInheritance: true,
-      failureIsolation: true,
-      persisted: false,
-      note: 'Each question is routed independently over one pinned graph context. Only the immediately prior successful exact subject may resolve simple pronouns; failed, ambiguous, repository-level, and other subjectless questions clear inheritance.',
-    },
+  const request = { mode, graphId: graph.graphId, revision: graph.repositoryRevision, ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
+    questionCount: questions.length, originalText: originalText || null };
+  if (items.length === 1 && items[0]!.status === 'ok') return { ...items[0], request };
+  return { project: input.project, graphId: graph.graphId, revision: graph.repositoryRevision, request, items };
   };
+
+  if (!input.sourceId && !input.rankBy && !input.semanticDepth && questions.length === 1 && questions.every(Boolean)) {
+    const analyzed = questions.map(text => ({ text, terms: interpretations.get(text)!.terms }));
+    const repositoryWords = new Set(['project', 'repository', 'repo', 'codebase']);
+    const needsRepository = analyzed.some(item => item.terms.length && item.terms.every(term => repositoryWords.has(term)));
+    if (!needsRepository) {
+      let candidateSource: IntelligenceGraph | undefined;
+      const result = await withIndexedLocalGraph(input.project, { ref: input.ref, graphId: input.graphId }, async envelope => {
+        candidateSource = envelope;
+        const plannedInput = filterInput(questions[0]!, input.scope);
+        let prepared: PreparedQuestion | undefined;
+        const graph = await materializeIndexedQuestionGraph(envelope, analyzed, {
+          includeDeclaredActions: Boolean(Object.keys(plannedInput.lexicalHints ?? {}).length),
+          async selectSubjects(candidate, phase) {
+            prepared = await prepareQuestion(candidate, questions[0]!, input.scope, phase === 'aliases');
+            return { ids: prepared.plan.subjects.map(node => node.id), selection: prepared.plan.selection };
+          },
+          rememberSelection(selected) {
+            if (!prepared) return;
+            const fullSubjects = new Map(selected.nodes.map(node => [node.id, node]));
+            prepared.plan.subjects = prepared.plan.subjects.map(node => {
+              const full = fullSubjects.get(node.id);
+              if (!full) throw new Error(`Selected graph subject is unavailable: ${node.id}`);
+              return full;
+            });
+            indexedPrepared = prepared;
+            rememberGraphSubjects(selected, prepared.input, prepared.plan);
+          },
+          ...(input.depth !== undefined ? { depth: input.depth } : {}),
+          ...(input.scope ? { scope: input.scope } : {}),
+          ...(input.comparisonIds?.length ? { comparisonIds: input.comparisonIds } : {}),
+          ...(input.comparisonScope ? { comparisonScope: input.comparisonScope } : {}),
+          ...(input.comparisonKinds?.length ? { comparisonKinds: input.comparisonKinds } : {}),
+        });
+        return graph ? await run(graph) : null;
+      }, run);
+      if (result) return { ...result, observability: { instanceId: runtimeInstanceId, graphAccess: null, generationColdBuild: null,
+        queryArtifacts: null, analysisMs: null, elapsedBeforeSerializationMs: Date.now() - requestStarted,
+        mode: 'local-selection', serializationMs: null } };
+      if (candidateSource) {
+        const { graph, access } = await graphContext(input.project, { ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
+        const analysisStarted = Date.now();
+        const answer = await run(graph);
+        return { ...answer, observability: { instanceId: runtimeInstanceId, graphAccess: access?.accessTiming ?? null,
+          generationColdBuild: access?.buildTiming ?? null, queryArtifacts: access?.queryArtifacts ?? null,
+          analysisMs: Date.now() - analysisStarted, elapsedBeforeSerializationMs: Date.now() - requestStarted,
+          mode: 'full-graph-fallback', serializationMs: null } };
+      }
+    }
+  }
+  const { graph, access } = await graphContext(input.project, { ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
+  const analysisStarted = Date.now();
+  const answer = await run(graph);
+  return { ...answer, observability: { instanceId: runtimeInstanceId, graphAccess: access?.accessTiming ?? null,
+    generationColdBuild: access?.buildTiming ?? null, queryArtifacts: access?.queryArtifacts ?? null,
+    analysisMs: Date.now() - analysisStarted, elapsedBeforeSerializationMs: Date.now() - requestStarted,
+    mode: 'full-graph', serializationMs: null } };
 }
 
 export async function workbenchSources(project: string, ref?: string | undefined, graphId?: string | undefined): Promise<Record<string, unknown>> {
-  const [configured, graph] = await Promise.all([listTechnicalSources(project), currentGraph(project, ref, graphId)]);
-  return {
+  const configured = await listTechnicalSources(project);
+  const describe = (graph: Awaited<ReturnType<typeof graphSourceMetadata>>) => ({
     project,
     graphId: graph.graphId,
     revision: graph.repositoryRevision,
@@ -2840,6 +2195,9 @@ export async function workbenchSources(project: string, ref?: string | undefined
     observedGraphSources: graph.sources,
     unavailableSourceIds: graph.unavailableSourceIds,
     coverage: graph.coverage ?? null,
-    note: 'Technical sources are operational read-only inputs. Query results are evidence/observations and are not automatically promoted into accepted semantic topology.',
-  };
+    note: 'Technical sources are operational read-only inputs. Query results retain their own evidence and observation provenance.',
+  });
+  // The generation envelope already retains source and coverage metadata.
+  // Reading it does not need to materialize every node and relationship.
+  return describe(await graphSourceMetadata(project, ref, graphId));
 }

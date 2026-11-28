@@ -9,6 +9,7 @@ import { analyzeUnityMeta, analyzeUnitySerialized } from './unity.js';
 import { analyzeCss } from './css.js';
 import { analyzeSql } from './sql.js';
 import { analyzeGo } from './go.js';
+import { analyzeShell } from './shell.js';
 import { analyzeRust } from './rust.js';
 import { analyzeOperationalConfig, isOperationalConfigPath } from './operationalConfig.js';
 
@@ -18,12 +19,12 @@ export const SOURCE_ANALYSIS_SUPPORT = [
   {
     technology: 'TypeScript/JavaScript',
     extensions: ['.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs'],
-    precision: 'declarations, containment, modules, imports, re-exports, provable calls, component callback bindings, dynamic HTTP targets, state, navigation, RPC, and selected representation evidence',
+    precision: 'declarations, local and destructured bindings with iteration sources, containment, modules, imports, re-exports, provable calls, component callback bindings, dynamic HTTP targets, state, navigation, RPC and selected representation evidence; bounded TypeScript compiler signatures add exact-callsite, source-expression-to-local-binding and file-to-declaration reference evidence, with exact SCIP occurrence handoffs for unique tracked symbols (static binding, not runtime dispatch)',
   },
   {
     technology: 'C#',
     extensions: ['.cs'],
-    precision: 'tree-sitter declarations, overload-aware identities, lexical containment, namespaces, and import bindings',
+    precision: 'tree-sitter declarations, overload-aware identities, lexical containment, namespaces, imports and conservatively bound calls and constructors; control-flow conditions and effects are not captured',
   },
   {
     technology: 'Java',
@@ -38,12 +39,17 @@ export const SOURCE_ANALYSIS_SUPPORT = [
   {
     technology: 'Go',
     extensions: ['.go'],
-    precision: 'package, type/struct/interface, function/method identities, lexical source containment, imports, and conservative module relationships',
+    precision: 'tree-sitter package, type/struct/interface and callable identities, lexical containment, imports, written conditions, candidate call expressions and same-package lexical target candidates; calls may be conversions and target binding and control-flow effects are not established',
   },
   {
     technology: 'Python',
     extensions: ['.py'],
     precision: 'tree-sitter class/function/method identities, lexical containment, modules, and import bindings',
+  },
+  {
+    technology: 'PowerShell and shell',
+    extensions: ['.ps1', '.psm1', '.psd1', '.sh', '.bash'],
+    precision: 'tree-sitter function declarations, lexical containment and source-located written command and variable occurrences; variable values and bindings, dynamic command targets, invocation binding, arguments, conditions and execution are not established',
   },
   {
     technology: 'structured text',
@@ -77,7 +83,7 @@ export const SOURCE_ANALYSIS_SUPPORT = [
   },
 ] as const;
 
-const BASE_SUPPORTED_EXTENSIONS = new Set(
+const BASE_SUPPORTED_EXTENSIONS = new Set<string>(
   SOURCE_ANALYSIS_SUPPORT.flatMap(entry => entry.extensions.filter(value => value.startsWith('.') && !value.includes('*'))),
 );
 
@@ -96,6 +102,8 @@ export function analyzeByTechnology(context: AnalyzeContext): AnalyzeResult {
     if (['.html', '.htm'].includes(ext)) return analyzeHtml(context);
     if (ext === '.css') return analyzeCss(context);
     if (ext === '.sql') return analyzeSql(context);
+    if (['.ps1', '.psm1', '.psd1'].includes(ext)) return analyzeShell(context, 'powershell');
+    if (['.sh', '.bash'].includes(ext)) return analyzeShell(context, 'bash');
     if (ext === '.go') return analyzeGo(context);
     if (ext === '.rs') return analyzeRust(context);
     if (['.cs', '.java', '.py'].includes(ext)) return analyzePolyglot(context, ext);

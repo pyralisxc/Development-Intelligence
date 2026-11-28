@@ -1,10 +1,12 @@
 import { promises as fs } from 'node:fs';
+import { assertProjectAccessCurrent, hasProjectAccess, projectAccessConfig } from './projectAccess.js';
 import { projectsFile, safeSegment } from './paths.js';
 import type { ProjectConfig, ProjectRegistry, RuntimeHeaderConfig } from '../types.js';
 
 const GITHUB_PROJECT_PATTERN = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]+)$/;
 
 export function listAuthorizedGithubOwners(): string[] {
+  if (hasProjectAccess()) return [];
   const raw = process.env.DEVINT_GITHUB_ALLOWED_OWNERS?.trim();
   if (!raw) return [];
   const owners = raw.split(',').map(value => value.trim()).filter(Boolean);
@@ -49,6 +51,9 @@ function validateProject(name: string, config: ProjectConfig): ProjectConfig {
     for (const [label, value] of [['appIdEnv', config.credential.appIdEnv], ['privateKeyEnv', config.credential.privateKeyEnv]] as const) {
       if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) throw new Error(`${name}: github-app-env ${label} must name an environment variable`);
     }
+  }
+  if (config.credential?.type === 'github-app-bound' && !/^[A-Za-z0-9._-]{1,64}$/u.test(config.credential.binding)) {
+    throw new Error(`${name}: invalid in-memory GitHub App binding reference`);
   }
   if (!config.defaultRef?.trim()) throw new Error(`${name}: defaultRef is required`);
   const revisionPolicy = config.revisionPolicy ?? 'allowlisted';
@@ -117,6 +122,44 @@ function githubProjectConfig(project: string): ProjectConfig | null {
   });
 }
 
+/**
+ * The explicitly requested Preview workspace identity uses the same authorized
+ * GitHub repository, but owns a distinct canonical/derived storage namespace.
+ * Do not reinterpret the ordinary owner/repository identity or Main's HEAD.
+ * No additional GitHub owner, credentials, or approval authority is granted.
+ */
+export function previewCanonicalRuntimeRole(): {
+  state: 'verified-preview' | 'missing' | 'conflicting' | 'not-preview';
+  vercelEnvPresent: boolean;
+  targetEnvPresent: boolean;
+} {
+  const environment = process.env.VERCEL_ENV?.trim() ?? '';
+  const targetEnvironment = process.env.VERCEL_TARGET_ENV?.trim() ?? '';
+  const vercelEnvPresent = Boolean(environment);
+  const targetEnvPresent = Boolean(targetEnvironment);
+  const signals = [environment, targetEnvironment].filter(Boolean);
+  const state = signals.length === 0 ? 'missing'
+    : signals.includes('preview') && signals.some(value => value !== 'preview') ? 'conflicting'
+      : signals.every(value => value === 'preview') ? 'verified-preview' : 'not-preview';
+  return { state, vercelEnvPresent, targetEnvPresent };
+}
+
+function githubPreviewProjectConfig(project: string): ProjectConfig | null {
+  const match = /^([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]+)@preview$/u.exec(project);
+  if (!match) return null;
+  // Reuse the same non-secret, fail-closed runtime-role decision surfaced by
+  // list_projects so hosted deployment identity failures are inspectable.
+  if (previewCanonicalRuntimeRole().state !== 'verified-preview') return null;
+  const original = githubProjectConfig(`${match[1]}/${match[2]}`);
+  if (!original) return null;
+  return validateProject(project, {
+    ...original,
+    defaultRef: 'refs/heads/preview',
+    allowedRefs: ['refs/heads/preview'],
+    revisionPolicy: 'allowlisted',
+  });
+}
+
 function parseRegistry(raw: string, source: string): ProjectRegistry {
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -137,6 +180,9 @@ async function registrySource(): Promise<{ parsed: ProjectRegistry; source: stri
 }
 
 export async function loadRegistry(): Promise<ProjectRegistry> {
+  await assertProjectAccessCurrent();
+  const access = projectAccessConfig();
+  if (access) return { [access.project]: validateProject(access.project, access.config) };
   const { parsed } = await registrySource();
   const validated: ProjectRegistry = {};
   const storageKeys = new Map<string, string>();
@@ -151,10 +197,11 @@ export async function loadRegistry(): Promise<ProjectRegistry> {
 }
 
 export async function getProjectConfig(project: string): Promise<ProjectConfig> {
+  await assertProjectAccessCurrent(project);
   const registry = await loadRegistry();
   const config = registry[project];
   if (config) return config;
-  const github = githubProjectConfig(project);
+  const github = githubProjectConfig(project) ?? githubPreviewProjectConfig(project);
   if (github) return github;
   const owners = listAuthorizedGithubOwners();
   const hint = owners.length ? ` Use owner/repository under an authorized GitHub owner: ${owners.join(', ')}.` : '';

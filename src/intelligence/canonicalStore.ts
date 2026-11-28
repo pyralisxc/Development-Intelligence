@@ -1,10 +1,15 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import type { IntelligenceGraph } from '../types.js';
 import { stableHash } from '../util/hash.js';
 import { assertGraphIntegrity } from './integrity.js';
 import { ANALYZER_VERSION } from './repository.js';
 import { currentVercelOidcToken } from '../vercelRequestContext.js';
+import { assertAuthorityWritesAllowed, previewRuntime } from '../config/runtimeRole.js';
+import { assertProjectAccessCurrent, projectAccessCanonical, projectAccessConfig, projectAccessScopeKey } from '../config/projectAccess.js';
+import { positiveIntegerSetting } from './capacity.js';
 
 export interface CanonicalGraphCurrentness {
   acceptedSemanticCurrent: boolean;
@@ -39,6 +44,8 @@ export interface CanonicalGraphRecord {
   evidenceFingerprint: string | null;
   working: IntelligenceGraph;
   accepted: IntelligenceGraph | null;
+  /** Opaque legacy accepted-graph shards retained for recovery, not source truth. */
+  legacyAcceptedParts?: CanonicalGraphPart[];
   currentness: CanonicalGraphCurrentness;
   queryArtifacts?: CanonicalQueryArtifactGenerationRef | null;
 }
@@ -48,18 +55,21 @@ export type CanonicalSaveState = 'not-configured' | 'stored' | 'error' | 'skippe
 
 export interface CanonicalPersistenceDiagnostics {
   mode: 'process-only' | 'canonical-file' | 'vercel-private-blob';
+  scope?: 'canonical' | 'preview-replay';
   durable: boolean;
   loadState: CanonicalLoadState;
   saveState: CanonicalSaveState;
   loadMs: number;
   saveMs: number;
   error?: string;
+  conflict?: boolean;
 }
 
 export interface CanonicalLoadResult {
   diagnostics: CanonicalPersistenceDiagnostics;
   record?: CanonicalGraphRecord;
   staleRecord?: CanonicalGraphRecord;
+  previewManifestEtag?: string;
 }
 
 interface FileBackend { kind: 'file'; root: string; }
@@ -72,11 +82,121 @@ interface BlobBackend {
 }
 type CanonicalBackend = FileBackend | BlobBackend | null;
 
-const MAX_CANONICAL_BYTES = 200 * 1024 * 1024;
-const MAX_DERIVED_OBJECT_BYTES = 64 * 1024 * 1024;
+const MAX_DERIVED_OBJECT_BYTES = positiveIntegerSetting(process.env.DEVINT_DERIVED_OBJECT_MAX_BYTES, Number.MAX_SAFE_INTEGER, 'DEVINT_DERIVED_OBJECT_MAX_BYTES');
+const require = createRequire(import.meta.url);
+
+/** SQLite provides process-lifetime file locks for the local CAS operation.
+ * A busy lock yields to other work; a terminated writer releases it through
+ * the operating system without a second lease or stale-lock file. */
+async function withLocalConditionalWrite<T>(directory: string, write: () => Promise<T>): Promise<T> {
+  await fs.mkdir(directory, { recursive: true });
+  const Database = require('node:sqlite').DatabaseSync;
+  const database = new Database(path.join(directory, '.conditional-writes.sqlite'));
+  let acquired = false;
+  try {
+    database.exec('PRAGMA busy_timeout=0');
+    for (;;) {
+      try { database.exec('BEGIN IMMEDIATE'); acquired = true; break; }
+      catch (error) {
+        const e = error as { errcode?: number; message?: string };
+        if (e.errcode !== 5 && !/database is locked/iu.test(e.message ?? '')) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    }
+    const result = await write();
+    database.exec('COMMIT'); acquired = false;
+    return result;
+  } finally {
+    if (acquired) { try { database.exec('ROLLBACK'); } catch {} }
+    database.close();
+  }
+}
+
+interface CanonicalGraphPart {
+  graph: 'working' | 'accepted';
+  field: 'nodes' | 'edges' | 'evidence';
+  path: string;
+  sha256: string;
+}
+interface ShardedCanonicalRecord {
+  format: 'canonical-graph-shards-v1';
+  record: CanonicalGraphRecord;
+  parts: CanonicalGraphPart[];
+}
+
+/** Store large populations in independent objects, then publish the small
+ * manifest last. No graph-wide JSON string or total-size ceiling is needed. */
+async function shardCanonicalRecord(record: CanonicalGraphRecord, write = writeCanonicalDerivedObject): Promise<string> {
+  const generation = stableHash([record.revision, record.working.graphId, record.storedAt, Math.random()]);
+  const parts: CanonicalGraphPart[] = [...(record.legacyAcceptedParts ?? [])];
+  const skeleton = { ...record,
+    working: { ...record.working, nodes: [], edges: [], evidence: [] },
+    accepted: record.accepted ? { ...record.accepted, nodes: [], edges: [], evidence: [] } : null,
+  } as CanonicalGraphRecord;
+  const targetBytes = 16 * 1024 * 1024;
+  for (const graphName of ['working', 'accepted'] as const) {
+    if (graphName === 'accepted' && record.legacyAcceptedParts) continue;
+    const graph = record[graphName];
+    if (!graph) continue;
+    for (const field of ['nodes', 'edges', 'evidence'] as const) {
+      let batch: string[] = [];
+      let size = 2;
+      let index = 0;
+      const flush = async (): Promise<void> => {
+        if (!batch.length) return;
+        const body = '[' + batch.join(',') + ']';
+        const partPath = `graph-shards/${generation}/${graphName}-${field}-${index++}.json`;
+        if (!await write(record.project, partPath, body, 'application/json')) {
+          throw new Error('Canonical graph shard could not be stored');
+        }
+        parts.push({ graph: graphName, field, path: partPath,
+          sha256: createHash('sha256').update(body).digest('hex') });
+        batch = [];
+        size = 2;
+      };
+      for (const item of graph[field]) {
+        const json = JSON.stringify(item);
+        const bytes = Buffer.byteLength(json, 'utf8') + 1;
+        if (batch.length && size + bytes > targetBytes) await flush();
+        batch.push(json);
+        size += bytes;
+      }
+      await flush();
+    }
+  }
+  return JSON.stringify({ format: 'canonical-graph-shards-v1', record: skeleton, parts } satisfies ShardedCanonicalRecord);
+}
+
+async function unshardCanonicalRecord(value: unknown, project: string, read = readCanonicalDerivedObject): Promise<unknown> {
+  if (!value || typeof value !== 'object' || (value as { format?: unknown }).format !== 'canonical-graph-shards-v1') return value;
+  const manifest = value as ShardedCanonicalRecord;
+  if (!manifest.record || manifest.record.project !== project || !Array.isArray(manifest.parts)) {
+    throw new Error('Canonical graph shard manifest is malformed');
+  }
+  // Preserve legacy references without loading them into current source
+  // understanding. An unavailable historical shard must not block W.
+  const legacy = manifest.parts.filter(part => part?.graph === 'accepted');
+  if (legacy.length) manifest.record.legacyAcceptedParts = legacy;
+  for (const part of manifest.parts) {
+    if (part?.graph === 'accepted') continue;
+    if (!['working', 'accepted'].includes(part.graph) || !['nodes', 'edges', 'evidence'].includes(part.field)
+      || typeof part.path !== 'string' || !/^graph-shards\/[0-9a-f]{24}\/(?:working|accepted)-(?:nodes|edges|evidence)-\d+\.json$/u.test(part.path)
+      || !/^[0-9a-f]{64}$/u.test(part.sha256)) throw new Error('Canonical graph shard reference is malformed');
+    const graph = manifest.record[part.graph];
+    if (!graph || !Array.isArray(graph[part.field])) throw new Error('Canonical graph shard target is malformed');
+    const body = await read(project, part.path);
+    if (!body || createHash('sha256').update(body).digest('hex') !== part.sha256) throw new Error('Canonical graph shard is missing or mismatched');
+    const items: unknown = JSON.parse(new TextDecoder().decode(body));
+    if (!Array.isArray(items)) throw new Error('Canonical graph shard is not a list');
+    for (const item of items) (graph[part.field] as unknown[]).push(item);
+  }
+  return manifest.record;
+}
 const BLOB_API_VERSION = '12';
 
 function configuredRoot(): string | null {
+  const access = projectAccessCanonical();
+  if (access !== undefined) return access?.kind === 'file' ? path.resolve(access.root) : null;
   const value = process.env.DEVINT_CANONICAL_GRAPH_DIR?.trim();
   return value ? path.resolve(value) : null;
 }
@@ -91,6 +211,8 @@ function readWriteTokenStoreId(token: string): string | null {
 }
 
 function configuredBlobBackend(): BlobBackend | null {
+  const access = projectAccessCanonical();
+  if (access !== undefined) return access?.kind === 'vercel-private-blob' ? access : null;
   const explicitStoreId = process.env.DEVINT_CANONICAL_BLOB_STORE_ID?.trim();
   const oidcStoreId = process.env.BLOB_STORE_ID?.trim();
   const explicitToken = process.env.DEVINT_CANONICAL_BLOB_TOKEN?.trim();
@@ -118,6 +240,7 @@ function backend(): CanonicalBackend {
 }
 
 export function canonicalProjectStorageKey(project: string): string {
+  projectAccessConfig(project);
   const readable = project.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 72) || 'project';
   return `${readable}-${stableHash([project]).slice(0, 12)}`;
 }
@@ -238,13 +361,8 @@ function validateRecord(record: unknown, expected: { project: string; repository
     throw new Error('Canonical graph manifest fingerprints do not match the working graph');
   }
   assertGraphIntegrity(working);
-  if (value.accepted) {
-    if (value.accepted.schemaVersion !== 2 || value.accepted.project !== expected.project) {
-      throw new Error('Canonical accepted graph identity is malformed');
-    }
-    if (value.accepted.repositoryRevision !== null) assertExactRevision(value.accepted.repositoryRevision);
-    assertGraphIntegrity(value.accepted);
-  }
+  // accepted is retained solely as legacy data; current graph validity is
+  // established by the selected source graph above.
   return value;
 }
 
@@ -294,11 +412,31 @@ function localDerivedEtag(body: Uint8Array): string {
   return `"${stableHash([Buffer.from(body).toString('base64')])}"`;
 }
 
+/** Read the authoritative strong object version, not the weak CDN content ETag.
+ * A weak entity tag cannot satisfy a conditional If-Match write. */
+async function readCanonicalDerivedStrongEtag(config: BlobBackend, pathname: string): Promise<string> {
+  const requestUrl = new URL(config.apiUrl);
+  requestUrl.searchParams.set('url', pathname);
+  const response = await fetch(requestUrl, {
+    method: 'GET',
+    headers: { ...blobHeaders(config), 'x-api-version': BLOB_API_VERSION },
+    cache: 'no-store',
+    redirect: 'error',
+  });
+  if (!response.ok) throw new Error(`Vercel canonical derived metadata read failed with HTTP ${response.status}`);
+  const metadata = await response.json() as { pathname?: unknown; etag?: unknown };
+  if (metadata.pathname !== pathname || typeof metadata.etag !== 'string' || !/^"[^"]+"$/u.test(metadata.etag)) {
+    throw new Error('Vercel canonical derived metadata has no exact path-bound strong ETag');
+  }
+  return metadata.etag;
+}
+
 export async function readCanonicalDerivedObjectVersioned(
   project: string,
   relativePath: string,
   maxBytes = MAX_DERIVED_OBJECT_BYTES,
 ): Promise<CanonicalDerivedObjectVersion | null> {
+  await assertProjectAccessCurrent(project);
   assertDerivedRelativePath(relativePath);
   const selected = backend();
   if (!selected || (selected.kind === 'vercel-private-blob' && !selected.token)) return null;
@@ -325,7 +463,15 @@ export async function readCanonicalDerivedObjectVersioned(
   if (Number.isFinite(contentLength) && contentLength > bounded) throw new Error('Canonical derived object exceeds the bounded storage size');
   const body = new Uint8Array(await response.arrayBuffer());
   if (body.byteLength > bounded) throw new Error('Canonical derived object exceeds the bounded storage size');
-  return { body, etag: response.headers.get('etag') };
+  const pathname = canonicalDerivedObjectBlobPath(project, relativePath);
+  const contentEtag = response.headers.get('etag');
+  const strongEtag = await readCanonicalDerivedStrongEtag(selected, pathname);
+  // Compare the opaque tag only to detect stale CDN content; never forward a
+  // weak content validator as an If-Match token for authority writes.
+  if (!contentEtag || contentEtag.replace(/^W\//u, '') !== strongEtag) {
+    throw new Error('Vercel canonical derived content and authoritative version disagree');
+  }
+  return { body, etag: strongEtag };
 }
 
 export async function readCanonicalDerivedObject(
@@ -333,6 +479,7 @@ export async function readCanonicalDerivedObject(
   relativePath: string,
   maxBytes = MAX_DERIVED_OBJECT_BYTES,
 ): Promise<Uint8Array | null> {
+  await assertProjectAccessCurrent(project);
   assertDerivedRelativePath(relativePath);
   const selected = backend();
   if (!selected || (selected.kind === 'vercel-private-blob' && !selected.token)) return null;
@@ -373,6 +520,18 @@ export async function writeCanonicalDerivedObjectConditional(
   contentType: string,
   expectedEtag: string | null,
 ): Promise<CanonicalDerivedConditionalWriteResult> {
+  assertAuthorityWritesAllowed();
+  return await writeDerivedObjectConditional(project, relativePath, body, contentType, expectedEtag);
+}
+
+async function writeDerivedObjectConditional(
+  project: string,
+  relativePath: string,
+  body: string | Uint8Array,
+  contentType: string,
+  expectedEtag: string | null,
+): Promise<CanonicalDerivedConditionalWriteResult> {
+  await assertProjectAccessCurrent(project);
   assertDerivedRelativePath(relativePath);
   const selected = backend();
   if (!selected || (selected.kind === 'vercel-private-blob' && !selected.token)) {
@@ -383,18 +542,21 @@ export async function writeCanonicalDerivedObjectConditional(
 
   if (selected.kind === 'file') {
     const target = canonicalDerivedObjectFilePath(project, relativePath)!;
-    await fs.mkdir(path.dirname(target), { recursive: true });
-    const current = await fs.readFile(target).catch((error: any) => {
-      if (error?.code === 'ENOENT') return null;
-      throw error;
+    const lockDir = path.dirname(canonicalDerivedObjectFilePath(project, '.conditional-writes.sqlite')!);
+    return await withLocalConditionalWrite(lockDir, async () => {
+      await fs.mkdir(path.dirname(target), { recursive: true });
+      const current = await fs.readFile(target).catch((error: any) => {
+        if (error?.code === 'ENOENT') return null;
+        throw error;
+      });
+      const currentEtag = current ? localDerivedEtag(new Uint8Array(current)) : null;
+      if (currentEtag !== expectedEtag) return { state: 'conflict', etag: currentEtag };
+      const temporary = `${target}.${process.pid ?? 'process'}.${Date.now()}.tmp`;
+      await fs.writeFile(temporary, body, { mode: 0o600 });
+      await fs.rename(temporary, target);
+      const nextBody = typeof body === 'string' ? new Uint8Array(Buffer.from(body, 'utf8')) : body;
+      return { state: 'stored', etag: localDerivedEtag(nextBody) };
     });
-    const currentEtag = current ? localDerivedEtag(new Uint8Array(current)) : null;
-    if (currentEtag !== expectedEtag) return { state: 'conflict', etag: currentEtag };
-    const temporary = `${target}.${process.pid ?? 'process'}.${Date.now()}.tmp`;
-    await fs.writeFile(temporary, body, { mode: 0o600 });
-    await fs.rename(temporary, target);
-    const nextBody = typeof body === 'string' ? new Uint8Array(Buffer.from(body, 'utf8')) : body;
-    return { state: 'stored', etag: localDerivedEtag(nextBody) };
   }
 
   const requestUrl = new URL(selected.apiUrl);
@@ -431,6 +593,17 @@ export async function writeCanonicalDerivedObject(
   body: string | Uint8Array,
   contentType = 'application/octet-stream',
 ): Promise<boolean> {
+  assertAuthorityWritesAllowed();
+  return await writeDerivedObject(project, relativePath, body, contentType);
+}
+
+async function writeDerivedObject(
+  project: string,
+  relativePath: string,
+  body: string | Uint8Array,
+  contentType = 'application/octet-stream',
+): Promise<boolean> {
+  await assertProjectAccessCurrent(project);
   assertDerivedRelativePath(relativePath);
   const selected = backend();
   if (!selected || (selected.kind === 'vercel-private-blob' && !selected.token)) return false;
@@ -472,6 +645,129 @@ export async function writeCanonicalDerivedObject(
   return true;
 }
 
+/** A disposable Preview cache, never a canonical graph or current pointer.
+ * The namespace binds every object to its grant, repository, exact revision,
+ * analyzer and deployed engine. A deployment cannot consume another engine's
+ * output merely because the source revision happens to match. */
+function previewReplayPrefix(expected: { project: string; repository: string; revision: string }): string {
+  if (!previewRuntime()) throw new Error('Preview replay storage is only available in Preview');
+  assertExactRevision(expected.revision);
+  const engine = process.env.VERCEL_GIT_COMMIT_SHA || process.env.DEVINT_PREVIEW_ENGINE_REVISION || process.env.DEVINT_BUILD_SHA
+    || process.env.VERCEL_DEPLOYMENT_ID || process.env.VERCEL_URL || ANALYZER_VERSION;
+  const limits = [process.env.DEVINT_GRAPH_MAX_FILE_BYTES ?? process.env.DEVINT_PARITY_MAX_FILE_BYTES,
+    process.env.DEVINT_GRAPH_MAX_FILES ?? process.env.DEVINT_PARITY_MAX_FILES];
+  const scope = stableHash([projectAccessScopeKey(), expected.project, expected.repository, expected.revision, ANALYZER_VERSION, engine,
+    ...(limits.some(value => value !== undefined) ? limits : [])]);
+  return `preview-replay/${scope}`;
+}
+
+/** Reuse the normal derived-object protocol inside the isolated Preview
+ * revision namespace. These functions cannot address canonical objects. */
+export function previewReplayDerivedStorage(expected: { project: string; repository: string; revision: string }) {
+  const accessScope = projectAccessScopeKey();
+  const prefix = previewReplayPrefix(expected);
+  const scoped = (project: string, relativePath: string): string => {
+    if (project !== expected.project || projectAccessScopeKey() !== accessScope) throw new Error('Preview replay project identity mismatch');
+    assertDerivedRelativePath(relativePath);
+    return `${prefix}/${relativePath}`;
+  };
+  return {
+    read: (project: string, relativePath: string, maxBytes?: number) =>
+      readCanonicalDerivedObject(project, scoped(project, relativePath), maxBytes),
+    readVersioned: (project: string, relativePath: string, maxBytes?: number) =>
+      readCanonicalDerivedObjectVersioned(project, scoped(project, relativePath), maxBytes),
+    write: (project: string, relativePath: string, body: string | Uint8Array, contentType?: string) =>
+      writeDerivedObject(project, scoped(project, relativePath), body, contentType),
+    writeConditional: (project: string, relativePath: string, body: string | Uint8Array, contentType: string, etag: string | null) =>
+      writeDerivedObjectConditional(project, scoped(project, relativePath), body, contentType, etag),
+  };
+}
+
+export async function loadPreviewReplayGraph(expected: { project: string; repository: string; revision: string }): Promise<CanonicalLoadResult> {
+  await assertProjectAccessCurrent(expected.project);
+  const prefix = previewReplayPrefix(expected);
+  const diagnostics = { ...baseDiagnostics(), scope: 'preview-replay' as const };
+  if (!diagnostics.durable) return { diagnostics };
+  const started = Date.now();
+  try {
+    const read = (project: string, relativePath: string, maxBytes?: number) =>
+      readCanonicalDerivedObject(project, `${prefix}/${relativePath}`, maxBytes);
+    const manifest = await readCanonicalDerivedObjectVersioned(expected.project, `${prefix}/manifest.json`);
+    if (!manifest) return { diagnostics: { ...diagnostics, loadMs: Date.now() - started } };
+    if (!manifest.etag) throw new Error('Preview graph manifest has no version');
+    const parsed = await unshardCanonicalRecord(JSON.parse(new TextDecoder().decode(manifest.body)), expected.project, read);
+    const record = validateRecord(parsed, expected);
+    await assertProjectAccessCurrent(expected.project);
+    return { record, previewManifestEtag: manifest.etag, diagnostics: { ...diagnostics, loadState: 'hit', loadMs: Date.now() - started } };
+  } catch (error) {
+    await assertProjectAccessCurrent(expected.project);
+    return { diagnostics: { ...diagnostics, loadState: 'error', loadMs: Date.now() - started,
+      error: error instanceof Error ? error.message : String(error) } };
+  }
+}
+
+/** Replace only the retained Preview graph's index reference. Graph shards
+ * stay untouched; a concurrent publication cannot overwrite a newer record. */
+export async function replacePreviewReplayQueryArtifacts(
+  expected: { project: string; repository: string; revision: string; graphId: string },
+  ref: CanonicalQueryArtifactGenerationRef,
+  expectedEtag: string,
+): Promise<{ state: 'stored' | 'conflict' | 'error'; saveMs: number; error?: string }> {
+  const started = Date.now();
+  try {
+    await assertProjectAccessCurrent(expected.project);
+    const relativePath = `${previewReplayPrefix(expected)}/manifest.json`;
+    const manifest = await readCanonicalDerivedObjectVersioned(expected.project, relativePath);
+    if (!manifest || manifest.etag !== expectedEtag) return { state: 'conflict', saveMs: Date.now() - started };
+    const payload = JSON.parse(new TextDecoder().decode(manifest.body)) as ShardedCanonicalRecord | CanonicalGraphRecord;
+    const record = 'format' in payload && payload.format === 'canonical-graph-shards-v1'
+      ? (Array.isArray(payload.parts) ? payload.record : null) : payload as CanonicalGraphRecord;
+    if (!record || record.project !== expected.project || record.repository !== expected.repository
+      || record.revision !== expected.revision || record.working?.graphId !== expected.graphId) {
+      throw new Error('Preview graph manifest identity does not match the selected generation');
+    }
+    record.queryArtifacts = ref;
+    const written = await writeDerivedObjectConditional(expected.project, relativePath, JSON.stringify(payload), 'application/json', expectedEtag);
+    await assertProjectAccessCurrent(expected.project);
+    return written.state === 'stored' ? { state: 'stored', saveMs: Date.now() - started }
+      : written.state === 'conflict' ? { state: 'conflict', saveMs: Date.now() - started }
+      : { state: 'error', saveMs: Date.now() - started, error: 'Preview graph storage is unavailable' };
+  } catch (error) {
+    await assertProjectAccessCurrent(expected.project);
+    return { state: 'error', saveMs: Date.now() - started, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function savePreviewReplayGraph(record: CanonicalGraphRecord, options?: { expectedEtag: string | null }): Promise<CanonicalPersistenceDiagnostics> {
+  await assertProjectAccessCurrent(record.project);
+  const prefix = previewReplayPrefix(record);
+  const diagnostics = { ...baseDiagnostics(), scope: 'preview-replay' as const };
+  if (!diagnostics.durable) return diagnostics;
+  const failed = record.working.producerCoverage?.find(item => item.state === 'failed');
+  if (failed) return { ...diagnostics, saveState: 'skipped', error: `${failed.producer} did not finish: ${failed.reason ?? 'unknown failure'}` };
+  const started = Date.now();
+  try {
+    const validated = validateRecord(record, record);
+    const write = (project: string, relativePath: string, body: string | Uint8Array, contentType?: string) =>
+      writeDerivedObject(project, `${prefix}/${relativePath}`, body, contentType);
+    const payload = await shardCanonicalRecord(validated, write);
+    await assertProjectAccessCurrent(record.project);
+    if (options) {
+      const publication = await writeDerivedObjectConditional(record.project, `${prefix}/manifest.json`, payload, 'application/json', options.expectedEtag);
+      await assertProjectAccessCurrent(record.project);
+      if (publication.state === 'conflict') return { ...diagnostics, saveState: 'error', saveMs: Date.now() - started,
+        conflict: true, error: 'Preview replay manifest changed during publication' };
+      if (publication.state !== 'stored') throw new Error('Preview replay manifest could not be stored');
+    } else if (!await write(record.project, 'manifest.json', payload, 'application/json')) throw new Error('Preview replay manifest could not be stored');
+    await assertProjectAccessCurrent(record.project);
+    return { ...diagnostics, saveState: 'stored', saveMs: Date.now() - started };
+  } catch (error) {
+    await assertProjectAccessCurrent(record.project);
+    return { ...diagnostics, saveState: 'error', saveMs: Date.now() - started,
+      error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 async function loadFromFile(
   selected: FileBackend,
   expected: { project: string; repository: string; revision: string },
@@ -481,25 +777,25 @@ async function loadFromFile(
   const exact = path.join(directory, `${expected.revision}.json`);
   const current = path.join(directory, 'current.json');
 
-  const readBounded = async (target: string): Promise<unknown | null> => {
+  const readRecord = async (target: string): Promise<unknown | null> => {
     const stat = await fs.stat(target).catch((error: any) => {
       if (error?.code === 'ENOENT') return null;
       throw error;
     });
     if (!stat) return null;
-    if (!stat.isFile() || stat.size > MAX_CANONICAL_BYTES) throw new Error('Canonical graph record is not a bounded regular file');
-    return JSON.parse(await fs.readFile(target, 'utf8'));
+    if (!stat.isFile()) throw new Error('Canonical graph record is not a regular file');
+    return await unshardCanonicalRecord(JSON.parse(await fs.readFile(target, 'utf8')), expected.project);
   };
 
-  const exactParsed = await readBounded(exact);
+  const exactParsed = await readRecord(exact);
   if (exactParsed) {
     return { diagnostics: { ...diagnostics, loadState: 'hit' }, record: validateRecord(exactParsed, expected) };
   }
 
   // Mirror the Blob backend's current-record semantics so local/file
-  // persistence can carry accepted A forward while W advances to a new
-  // exact Git revision. Revision snapshots remain available beside it.
-  const currentParsed = await readBounded(current);
+  // persistence can carry historical records forward while source advances
+  // to a new exact Git revision. Revision snapshots remain available beside it.
+  const currentParsed = await readRecord(current);
   if (!currentParsed) return { diagnostics };
   const classified = classifyCanonicalRecord(currentParsed, expected);
   return classified.state === 'stale'
@@ -519,11 +815,8 @@ async function loadFromBlob(
   });
   if (response.status === 404) return { diagnostics };
   if (!response.ok) throw new Error(`Vercel canonical Blob read failed with HTTP ${response.status}`);
-  const contentLength = Number(response.headers.get('content-length') ?? '0');
-  if (Number.isFinite(contentLength) && contentLength > MAX_CANONICAL_BYTES) throw new Error('Canonical graph record exceeds the bounded storage size');
   const body = await response.arrayBuffer();
-  if (body.byteLength > MAX_CANONICAL_BYTES) throw new Error('Canonical graph record exceeds the bounded storage size');
-  const parsed = JSON.parse(new TextDecoder().decode(body));
+  const parsed = await unshardCanonicalRecord(JSON.parse(new TextDecoder().decode(body)), expected.project);
   const classified = classifyCanonicalRecord(parsed, expected);
   if (classified.state === 'stale') {
     return { diagnostics: { ...diagnostics, loadState: 'stale' }, staleRecord: classified.record };
@@ -532,6 +825,7 @@ async function loadFromBlob(
 }
 
 export async function loadCanonicalGraph(expected: { project: string; repository: string; revision: string }): Promise<CanonicalLoadResult> {
+  await assertProjectAccessCurrent(expected.project);
   assertExactRevision(expected.revision);
   const selected = backend();
   const diagnostics = baseDiagnostics(selected);
@@ -599,15 +893,21 @@ async function saveToBlob(selected: BlobBackend, record: CanonicalGraphRecord, p
 }
 
 export async function saveCanonicalGraph(record: CanonicalGraphRecord): Promise<CanonicalPersistenceDiagnostics> {
+  assertAuthorityWritesAllowed();
   assertExactRevision(record.revision);
   const selected = backend();
   const diagnostics = baseDiagnostics(selected);
   if (!selected || (selected.kind === 'vercel-private-blob' && !selected.token)) return diagnostics;
+  const failedProducer = record.working.producerCoverage?.find(item => item.state === 'failed');
+  if (failedProducer) {
+    diagnostics.saveState = 'skipped';
+    diagnostics.error = `${failedProducer.producer} did not finish: ${failedProducer.reason ?? 'unknown failure'}`;
+    return diagnostics;
+  }
   const startedAt = Date.now();
   try {
     const validated = validateRecord(record, { project: record.project, repository: record.repository, revision: record.revision });
-    const payload = JSON.stringify(validated);
-    if (Buffer.byteLength(payload, 'utf8') > MAX_CANONICAL_BYTES) throw new Error('Canonical graph record exceeds the bounded storage size');
+    const payload = await shardCanonicalRecord(validated);
     if (selected.kind === 'file') await saveToFile(selected, validated, payload);
     else await saveToBlob(selected, validated, payload);
     diagnostics.saveState = 'stored';
@@ -625,6 +925,7 @@ export function makeCanonicalGraphRecord(input: {
   revision: string;
   working: IntelligenceGraph;
   accepted: IntelligenceGraph | null;
+  legacyAcceptedParts?: CanonicalGraphPart[];
   currentness: CanonicalGraphCurrentness;
   queryArtifacts?: CanonicalQueryArtifactGenerationRef | null;
 }): CanonicalGraphRecord {
@@ -641,6 +942,7 @@ export function makeCanonicalGraphRecord(input: {
     evidenceFingerprint: input.working.evidenceFingerprint,
     working: input.working,
     accepted: input.accepted,
+    ...(input.legacyAcceptedParts ? { legacyAcceptedParts: input.legacyAcceptedParts } : {}),
     currentness: input.currentness,
     ...(input.queryArtifacts !== undefined ? { queryArtifacts: input.queryArtifacts } : {}),
   };

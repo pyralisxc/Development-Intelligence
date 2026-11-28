@@ -1,6 +1,7 @@
 import { clearGraphCache, graphStatus } from './service.js';
 import { authorizedInstallationPortfolio } from './installationPortfolio.js';
 import type { GithubInstallationRepository } from '../source/repositoryCredential.js';
+import { assertAuthorityWritesAllowed } from '../config/runtimeRole.js';
 
 export interface CanonicalPortfolioReconcileOptions {
   owners?: string[];
@@ -45,6 +46,8 @@ export interface CanonicalPortfolioReconcileItem {
   outcome: 'hit' | 'stored' | 'not-configured' | 'error' | 'skipped';
   durationMs: number;
   persistence?: Record<string, unknown>;
+  queryArtifacts?: Record<string, unknown>;
+  workerHeapLimitMb?: number;
   coldBuildMs?: number | null;
   reason?: string;
 }
@@ -57,11 +60,14 @@ export async function reconcileCanonicalProject(repository: GithubInstallationRe
   try {
     const status = await graphStatus(project) as any;
     const persistence = status?.observability?.persistence ?? {};
+    const queryArtifacts = status?.observability?.queryArtifacts ?? {};
     const coldBuildMs = typeof status?.observability?.coldBuild?.totalMs === 'number'
       ? status.observability.coldBuild.totalMs
       : null;
     const outcome: CanonicalPortfolioReconcileItem['outcome'] =
-      persistence.loadState === 'hit'
+      queryArtifacts.state === 'error'
+        ? 'error'
+        : persistence.loadState === 'hit'
         ? 'hit'
         : persistence.saveState === 'stored'
           ? 'stored'
@@ -77,8 +83,10 @@ export async function reconcileCanonicalProject(repository: GithubInstallationRe
       outcome,
       durationMs: Math.max(0, Date.now() - startedAt),
       persistence,
+      queryArtifacts,
       coldBuildMs,
-      ...(outcome === 'error' && typeof persistence.error === 'string' ? { reason: persistence.error } : {}),
+      ...(outcome === 'error' && typeof (queryArtifacts.error ?? persistence.error) === 'string'
+        ? { reason: queryArtifacts.error ?? persistence.error } : {}),
     };
   } catch (error) {
     item = {
@@ -107,6 +115,7 @@ export async function reconcileCanonicalPortfolio(
   options: CanonicalPortfolioReconcileOptions = {},
   reconcileProject: CanonicalProjectReconciler = reconcileCanonicalProject,
 ): Promise<Record<string, unknown>> {
+  assertAuthorityWritesAllowed();
   const limit = Math.min(Math.max(Math.trunc(options.limit ?? 100), 1), 250);
   const portfolio = await authorizedInstallationPortfolio({
     ...(options.owners?.length ? { owners: options.owners } : {}),
