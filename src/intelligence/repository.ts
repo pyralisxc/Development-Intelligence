@@ -19,7 +19,7 @@ import { resolveEvidenceSpine } from './spine.js';
 import { resolveFrameworkSpine } from './frameworkSpine.js';
 import { compilerTypeScriptReferences, compilerPrecisionWarning, TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
 import { isCanonicalSourceFact, reconcileCanonicalSourceFact } from './graphKnowledge.js';
-import { prepareGraphSubjects } from './graphFamilies.js';
+import { graphFamilyMemberships, prepareGraphSubjects } from './graphFamilies.js';
 import { withPreparedProducerInputs, type GraphBuildProgress } from './producerInputs.js';
 import { positiveIntegerSetting } from './capacity.js';
 import { SourceStageCache } from './sourceStageCache.js';
@@ -2685,9 +2685,8 @@ export async function buildRepositoryGraph(input: {
     if (before && before !== await sourceFingerprint(prepared.root, true)) throw new Error('Working files changed while preparing producer inputs');
     const graph = await buildPreparedRepositoryGraph({ ...input, root: prepared.root });
     if (before && before !== await sourceFingerprint(input.root, true)) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
-    return prepared.dependencyProducer
-      ? { ...graph, producerCoverage: [...(graph.producerCoverage ?? []), prepared.dependencyProducer] }
-      : graph;
+    if (prepared.dependencyProducer) graph.producerCoverage = [...(graph.producerCoverage ?? []), prepared.dependencyProducer];
+    return graph;
   });
 }
 
@@ -2920,6 +2919,9 @@ async function buildPreparedRepositoryGraph(input: {
   produced.unmatchedNodeIds = deriveUnmatched(produced.nodes, produced.edges);
   input.progress?.({ stage: 'preparing-families' });
   const prepared = prepareGraphSubjects(produced);
+  // Families are graph understanding derived from reconciled relationships;
+  // storage indexes the already-prepared memberships of this graph.
+  graphFamilyMemberships(prepared);
   await sourceStageCache?.prune(trackedPaths);
   return prepared;
 }
