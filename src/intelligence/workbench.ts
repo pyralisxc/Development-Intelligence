@@ -1,7 +1,7 @@
 import { graphFamilyMemberships } from './graphFamilies.js';
 import { lexicalActionHints } from './lexicalKnowledge.js';
 import { indexedIncidentEdges, materializeIndexedQuestionGraph } from './localGraphIndex.js';
-import { investigationSelection, questionSelection } from './investigation.js';
+import { investigationSelection, questionSelection, sourceEffectForCall } from './investigation.js';
 import { listAuthorizedGithubOwners, loadRegistry } from '../config/registry.js';
 import { projectStatus } from '../projectStatus.js';
 import { listPublicProjects } from '../source/git.js';
@@ -1756,16 +1756,8 @@ export async function queryWorkbenchRequest(input: {
       // only the same callable, file and exact syntax offset; a declaration
       // edge may represent several sites with different guards.
       const callConditions = (item: any): string => {
-        if (item.edge.kind !== 'calls-site') return '';
-        const offset = /:call-offset-(\d+)-\d+$/u.exec(item.to?.locator ?? '')?.[1];
-        if (!offset) return '';
-        const family = result.sourceFamilies.find((entry: any) => entry.subjectId === item.edge.from);
-        const effects = effectsByCall.get(item.to?.id) ?? new Set<string>();
-        const matches = (family?.facts ?? []).filter((fact: any) => fact.kind === 'source-effect'
-          && fact.effectKind === 'call' && fact.sourceId === item.to?.sourceId
-          && (effects.has(fact.id) || fact.locator.endsWith(`:effect-offset-${offset}`)));
-        if (matches.length !== 1) return '';
-        const fact = matches[0];
+        const fact = sourceEffectForCall(item, result.sourceFamilies, effectsByCall.get(item.to?.id) ?? new Set<string>());
+        if (!fact) return '';
         const conditions = (fact.requirements ?? []).map((requirement: any) =>
           `${requirement.expectedTruth ? '' : 'not '}(${requirement.predicate ?? requirement.conditionId})`);
         const contexts = (fact.controlContext ?? []).map((context: any) =>
