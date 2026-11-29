@@ -41,6 +41,7 @@ export async function authenticateAccount(req: IncomingMessage, res: ServerRespo
     res.writeHead(307); res.end(); return null;
   }
   if (!state.isAuthenticated) {
+    console.warn('account-auth-rejected', { reason: state.reason });
     res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ error: 'Sign in to continue' })); return null;
   }
