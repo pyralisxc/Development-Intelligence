@@ -104,6 +104,9 @@ export function compilerTypeScriptReferences(input: {
   nodes: GraphNode[];
   fileNodes: Map<string, GraphNode>;
   options: ts.CompilerOptions;
+  /** Other analyzed files can supply declarations even when a different project owns their analysis. */
+  trackedSourcePaths?: ReadonlySet<string>;
+  projectReferences?: readonly ts.ProjectReference[];
   /** Explicit local/benchmark-only budget; canonical callers use revision-stable defaults. */
   budget?: Partial<TypeScriptCompilerBudget>;
 }): CompilerBindingResult {
@@ -128,6 +131,7 @@ export function compilerTypeScriptReferences(input: {
   }
 
   const native = new Map<string, GraphNode[]>();
+  const declarationsByLocation = new Map<string, GraphNode[]>();
   const callSites = new Map<string, GraphNode>();
   const propBindings = new Map<string, GraphNode>();
   const initialBindings = new Map<string, GraphNode>();
@@ -167,6 +171,13 @@ export function compilerTypeScriptReferences(input: {
     }
   };
   for (const node of input.nodes) {
+    if (node.sourceId.startsWith('repo:') && node.name && ['function', 'method', 'constructor', 'declaration', 'class', 'interface', 'type'].includes(node.kind)) {
+      const file = node.sourceId.slice(5), line = graphNodeLine(node, file);
+      if (line !== null) {
+        const key = [file, node.name, line].join('\0'), items = declarationsByLocation.get(key) ?? [];
+        items.push(node); declarationsByLocation.set(key, items);
+      }
+    }
     if (node.sourceId.startsWith('repo:') && node.value && typeof node.value === 'object' && !Array.isArray(node.value)) {
       const file = node.sourceId.slice(5);
       const value = node.value as { identifierOffset?: unknown; sourceOffset?: unknown; sourceEnd?: unknown; iterationStart?: unknown; iterationEnd?: unknown; iterationStructure?: unknown; expressionStructure?: unknown; predicateStructure?: unknown; controlContext?: unknown };
@@ -213,14 +224,15 @@ export function compilerTypeScriptReferences(input: {
   }
 
   try {
-    const tracked = new Set(relatives);
+    const tracked = input.trackedSourcePaths ?? new Set(relatives);
     const options = { ...input.options, noEmit: true };
     // TypeScript resolves implicit @types directories from the compiler host's
     // current directory. DI may be launched from a different checkout or by a
     // worker, so use the repository being analyzed rather than the process cwd.
     const host = ts.createCompilerHost(options);
     host.getCurrentDirectory = () => path.resolve(input.root);
-    const program = ts.createProgram(relatives.map(relative => path.join(input.root, relative)), options, host);
+    const program = ts.createProgram({ rootNames: relatives.map(relative => path.join(input.root, relative)), options, host,
+      ...(input.projectReferences ? { projectReferences: input.projectReferences } : {}) });
     const checker = program.getTypeChecker();
     const resultNodes = new Map<string, GraphNode>();
     const resultEdges: GraphEdge[] = [];
@@ -278,10 +290,40 @@ export function compilerTypeScriptReferences(input: {
     let resolvedBindings = 0;
     for (const file of relatives) {
       if (resolvedBindings >= budget.maxBindings) break;
-      visitedFiles += 1;
       const source = program.getSourceFile(path.join(input.root, file));
       const owner = input.fileNodes.get(file);
       if (!source || !owner || program.getSyntacticDiagnostics(source).length > 0) continue;
+      visitedFiles += 1;
+      // TypeScript resolves import aliases, including reexports, in the
+      // project's actual compilation context. The syntax stage owns the
+      // import node; this producer contributes its target binding.
+      for (const statement of source.statements) {
+        if (!ts.isImportDeclaration(statement) || !ts.isStringLiteralLike(statement.moduleSpecifier)) continue;
+        const clause = statement.importClause;
+        const names: ts.Identifier[] = [];
+        if (clause?.name) names.push(clause.name);
+        if (clause?.namedBindings && ts.isNamedImports(clause.namedBindings)) names.push(...clause.namedBindings.elements.map(item => item.name));
+        for (const name of names) {
+          const alias = checker.getSymbolAtLocation(name);
+          const symbol = alias && (alias.flags & ts.SymbolFlags.Alias) ? checker.getAliasedSymbol(alias) : alias;
+          const targets = new Map<string, GraphNode>();
+          for (const declaration of symbol?.declarations ?? []) {
+            const declarationSource = declaration.getSourceFile();
+            const declarationFile = relativeFile(input.root, declarationSource.fileName);
+            const declarationName = (declaration as ts.NamedDeclaration).name;
+            if (!declarationFile || !tracked.has(declarationFile) || !declarationName || !ts.isIdentifier(declarationName)) continue;
+            const line = declarationSource.getLineAndCharacterOfPosition(declaration.getStart(declarationSource)).line + 1;
+            for (const target of declarationsByLocation.get([declarationFile, declarationName.text, line].join('\0')) ?? []) targets.set(target.id, target);
+          }
+          if (targets.size !== 1) continue;
+          const target = [...targets.values()][0]!;
+          const sourceLine = source.getLineAndCharacterOfPosition(statement.getStart(source)).line + 1;
+          resultEdges.push(resolution({ from: `import:${file}#${name.text}@${statement.moduleSpecifier.text}`, to: target.id,
+            kind: 'resolves_to', strategy: TYPESCRIPT_COMPILER_LENS, confidence: 1, status: 'resolved',
+            evidence: [`${file}:${sourceLine}`, target.locator, 'TypeScript resolved this import alias in its project'],
+            layer: 'structural', checkpoint: false }));
+        }
+      }
       const identifiers: ts.Identifier[] = [];
       const visit = (node: ts.Node): void => {
         if (resolvedBindings >= budget.maxBindings) return;
@@ -586,7 +628,8 @@ export function compilerTypeScriptReferences(input: {
       state: saturated ? 'bounded-out' : 'completed',
       reason: saturated ? 'Binding budget ' + budget.maxBindings + ' reached after '
         + visitedFiles + '/' + relatives.length
-        + ' files; retained positive source facts are not exhaustive' : null,
+        + ' files; retained positive source facts are not exhaustive'
+        : visitedFiles < relatives.length ? `${relatives.length - visitedFiles} source files were unavailable or had syntax diagnostics` : null,
       coverage: coverage(!saturated && visitedFiles === relatives.length) };
   } catch (error) {
     return empty('unavailable', error instanceof Error ? 'TypeScript compiler lens unavailable' : 'Unknown compiler lens failure');

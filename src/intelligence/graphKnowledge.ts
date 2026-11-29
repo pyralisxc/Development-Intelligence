@@ -130,6 +130,8 @@ define(['has-component', 'attached-to', 'child-of'],
 // realization before this registry; preserve their factual reach.
 define(['references-symbol', 'depends-on', 'links_to'],
   'reference', 'dependency', true, 'bound-source');
+define(['implementation-of', 'type-definition-of', 'definition-equivalent-to', 'reference-equivalent-to'],
+  'reference', 'dependency', false, 'bound-source');
 define(['candidate-sql-definition', 'potentially-provided-by', 'potential-value-from'], 'reference', 'dependency', false, 'syntax');
 define(['same-routine-name'], 'reference', 'dependency', false, 'syntax');
 define(['binds_to', 'bound_by', 'has-interaction', 'registers-interaction', 'spreads-properties'], 'surface', 'surface', true, 'bound-source');

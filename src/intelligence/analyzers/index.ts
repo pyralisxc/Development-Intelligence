@@ -39,12 +39,12 @@ export const SOURCE_ANALYSIS_SUPPORT = [
   {
     technology: 'Go',
     extensions: ['.go'],
-    precision: 'tree-sitter package, type/struct/interface and callable identities, lexical containment, imports, written conditions, candidate call expressions and same-package lexical target candidates; calls may be conversions and target binding and control-flow effects are not established',
+    precision: 'tree-sitter package, type/struct/interface and callable identities, lexical containment, imports, written conditions and candidate call expressions; calls may be conversions and target binding and control-flow effects are not established',
   },
   {
     technology: 'Python',
     extensions: ['.py'],
-    precision: 'tree-sitter class/function/method identities, lexical containment, modules, import bindings, written call occurrences and same-file lexical target candidates; Python dynamic binding remains unresolved',
+    precision: 'tree-sitter class/function/method identities, lexical containment, modules, import bindings, written call occurrences; SCIP Python supplies supported static symbol bindings when its producer is available',
   },
   {
     technology: 'PowerShell and shell',

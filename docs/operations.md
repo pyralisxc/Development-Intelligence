@@ -274,6 +274,12 @@ DI derives current technical understanding from the selected source graph and it
 
 `project_status` reports the selected revision, graph identity, coverage, cache and persistence diagnostics. It does not report an old approval checkpoint as source currentness. Product release and Main promotion remain separate owner-controlled decisions.
 
+### C# semantic producer
+
+When a source snapshot includes C# files and an actual `.sln`, `.slnx`, or project file, DI runs the installed Roslyn-based `scip-dotnet` tool in a separate producer copy, so its restore and generated files do not change the source snapshot. Install the .NET runtime and the official tool on the computer performing the build, or set `DEVINT_SCIP_DOTNET` to that tool's executable path. DI records missing tools, indexer diagnostics, and unindexed source paths in producer coverage. Unity projects may need their editor-generated project files and matching Unity dependencies available to the build; an `.slnx` alone does not create them. Source syntax remains available if the semantic producer cannot run.
+
+
+
 ## Authentication
 
 DI keeps authentication provider-neutral while supporting a small private deployment directly. Authentication is an access boundary only and never enters graph semantics, source authority, or analyzer behavior.
@@ -403,4 +409,3 @@ When no repository reports activity inside the current slot, selection falls bac
 The scheduled route executes the selected repository inside an isolated Node worker thread rather than building the graph in the long-lived HTTP isolate. DI adds no worker heap override or deadline by default; operators may set `DEVINT_CANONICAL_RECONCILE_WORKER_HEAP_MB` and `DEVINT_CANONICAL_RECONCILE_WORKER_TIMEOUT_MS`. Node and the host still impose their own resource limits, and the timeout cannot exceed Node's timer maximum. A process-wide `--max-old-space-size`, including one set in `NODE_OPTIONS`, overrides the thread's heap setting. A successful worker result reports its effective total V8 heap limit. Request-scoped Vercel OIDC is forwarded only into worker memory for Blob access. A worker OOM, timeout, or crash becomes a structured repository error. Query-artifact publication failures are reported separately with graph persistence status.
 
 This central fallback intentionally catches default-branch changes made outside Conductor as well as missed provider events. Preview, work, and release branch pushes do not become canonical merely because they were pushed. A future Conductor post-promotion reconcile hint may reduce latency, but it is only an acceleration hint: DI remains responsible for validating the repository default branch before publishing canonical current state.
-

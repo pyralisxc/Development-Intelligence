@@ -144,6 +144,8 @@ export interface GraphProducerContribution {
   version: string;
   symbol: string;
   locator: string;
+  symbolKind?: number;
+  displayName?: string;
 }
 
 export interface GraphNode {

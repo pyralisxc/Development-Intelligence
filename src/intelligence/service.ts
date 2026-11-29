@@ -52,10 +52,7 @@ export interface GraphColdBuildTiming {
   graphBuildMs: number;
   checkout: ProjectCheckoutTiming;
   totalMs: number;
-  strategy?: 'full' | 'incremental';
-  changedFiles?: number;
-  affectedFiles?: number;
-  fallbackReason?: string;
+  strategy?: 'full';
 }
 
 export interface GraphAccessTiming {
@@ -225,7 +222,7 @@ async function buildCachedRepositoryGraph(project: string, ref?: string, resolve
 
           // Canonical W may predate the derived query-plane format. Backfill the
           // disposable generation from the already-valid stored graph without
-          // rebuilding/advancing source truth or touching Git checkout state.
+          // rebuilding source truth or touching Git checkout state.
           if ((!loaded.record.queryArtifacts || loaded.record.queryArtifacts.artifactFormatVersion !== QUERY_ARTIFACT_FORMAT_VERSION)
             && loaded.diagnostics.durable) {
             const queryArtifactPublication = await publishCanonicalQueryArtifacts(

@@ -173,13 +173,11 @@ function argumentCount(node: SgNode): number | null {
 
 function csharpInvocationTarget(node: SgNode): { name: string; qualifier: string | null; arity: number | null } | null {
   if (String(node.kind()) !== 'invocation_expression') return null;
-  const match = /^([A-Za-z_][A-Za-z0-9_.]*)\s*(?:<[^()]+>)?\s*\(/u.exec(node.text().trim());
-  if (!match) return null;
-  const parts = match[1]!.split('.');
-  const name = parts.at(-1)!;
-  const qualifier = parts.length > 1 ? parts.slice(0, -1).join('.') : null;
-  if (qualifier && qualifier !== 'this' && qualifier !== 'base' && !/^[A-Z]/u.test(qualifier.split('.').at(-1) ?? '')) return null;
-  return { name, qualifier, arity: argumentCount(node) };
+  const callee = node.field('function');
+  if (!callee) return null;
+  const target = callee.kind() === 'member_access_expression' ? callee.field('name') : callee;
+  if (!target) return null;
+  return { name: target.text(), qualifier: null, arity: argumentCount(node) };
 }
 
 function csharpConstructorTarget(node: SgNode): { typeName: string; arity: number | null } | null {
@@ -249,7 +247,6 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
   const identities = new Map<string, number>();
   const importIdentities = new Map<string, number>();
   const referenceIdentities = new Map<string, number>();
-  const pythonCalls: Array<{ owner: Observation; site: Observation; targetName: string }> = [];
   let parseErrors = 0;
 
   const lineOf = (node: SgNode) => node.range().start.line + 1;
@@ -309,14 +306,17 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
       const callee = node.field('function');
       if (callee) {
         const name = callee.text().trim(), offset = node.range().start.index;
+        const referencedName = callee.kind() === 'identifier' ? callee : callee.kind() === 'attribute' ? callee.field('attribute') : null;
+        const referenceRange = referencedName?.kind() === 'identifier' ? referencedName.range() : null;
         const site = observation({ id: `reference:${context.locatorBase}#python:call:${offset}`, sourceId: context.source.id,
           kind: 'call-reference', locator: `${context.locatorBase}:${lineOf(node)}:call-offset-${offset}`,
-          name, field: 'call', value: { language, referenceKind: 'call', functionId: owner.id },
+          name, field: 'call', value: { language, referenceKind: 'call', functionId: owner.id,
+            ...(referenceRange ? { calleeReference: { line: referenceRange.start.line, column: referenceRange.start.column,
+              length: referenceRange.end.index - referenceRange.start.index } } : {}) },
           raw: node.text(), tags: [language, 'tree-sitter', 'reference'], layer: 'structural', checkpoint: false });
         observations.push(site);
         resolutions.push(resolution({ from: owner.id, to: site.id, kind: 'calls-site', strategy: 'python-call-syntax',
           confidence: 1, status: 'resolved', evidence: [site.locator], layer: 'structural', checkpoint: false }));
-        if (callee.kind() === 'identifier') pythonCalls.push({ owner, site, targetName: name });
       }
     }
     if (language === 'csharp' && owner) {
@@ -330,6 +330,10 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
           ? { kind: 'constructor-reference', name: constructor.typeName, field: 'constructor', value: { language, referenceKind: 'constructor', targetName: constructor.typeName, arity: constructor.arity, ownerQualifiedName } }
           : null;
       if (reference) {
+        const callee = call ? node.field('function') : node.field('type');
+        const namedCallee = callee?.kind() === 'member_access_expression' || callee?.kind() === 'qualified_name' ? callee.field('name') : callee;
+        const identifier = namedCallee?.kind() === 'generic_name' ? namedCallee.namedChildren().find(child => child.kind() === 'identifier') : namedCallee;
+        const referenceRange = identifier?.kind() === 'identifier' ? identifier.range() : null;
         const baseId = `reference:${context.locatorBase}#csharp:${reference.kind}:${safeIdentityPart(owner.id)}:${safeIdentityPart(reference.name)}`;
         const ordinal = (referenceIdentities.get(baseId) ?? 0) + 1;
         referenceIdentities.set(baseId, ordinal);
@@ -340,7 +344,9 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
           locator: `${context.locatorBase}:${lineOf(node)}`,
           name: reference.name,
           field: reference.field,
-          value: reference.value,
+          value: { ...reference.value, functionId: owner.id,
+            ...(referenceRange ? { calleeReference: { line: referenceRange.start.line, column: referenceRange.start.column,
+              length: referenceRange.end.index - referenceRange.start.index } } : {}) },
           tags: [language, 'tree-sitter', 'reference'],
           layer: 'structural',
           checkpoint: false,
@@ -401,21 +407,6 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
   for (const child of topLevel) {
     if (child.id() === sourceDeclarationNode?.id()) continue;
     visit(child, rootScope, sourceDeclaration);
-  }
-
-  // A same-file name is a useful candidate, not proof of Python's dynamic binding.
-  const pythonTargets = new Map<string, Observation[]>();
-  if (language === 'python') for (const item of observations) if (item.kind === 'function' && item.name) {
-    const entries = pythonTargets.get(item.name) ?? []; entries.push(item); pythonTargets.set(item.name, entries);
-  }
-  for (const call of pythonCalls) {
-    const candidates = pythonTargets.get(call.targetName) ?? [];
-    if (candidates.length !== 1) continue;
-    const target = candidates[0]!;
-    for (const [from, to, kind] of [[call.site.id, target.id, 'resolves_to'], [call.owner.id, target.id, 'calls']] as const) {
-      resolutions.push(resolution({ from, to, kind, strategy: 'python-lexical-candidate', confidence: null,
-        status: 'candidate', evidence: [call.site.locator, target.locator], layer: 'structural', checkpoint: false }));
-    }
   }
 
   return {

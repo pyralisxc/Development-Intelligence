@@ -6,13 +6,13 @@ import { observation, resolution } from './model.js';
 import { stableHash } from '../util/hash.js';
 import { decodeScipIndex, type ScipDocument, type ScipOccurrence } from './scipWire.js';
 import { runChecked } from '../util/process.js';
-import { compilerTypeScriptReferences, TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
-import { loadCompilerOptions } from './repository.js';
+import { TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
 
 /**
  * SCIP contributes source-located symbols and references. DI-run producer
  * output belongs to the build's selected checkout; separately supplied index
- * relationships remain candidates unless the compiler corroborates them.
+ * relationships retain candidate status because their source state is not bound
+ * by the build. DI does not rerun the compiler to second-guess the indexer.
  * A reference is not itself a call or a claim about runtime execution.
  */
 export const SCIP_EVIDENCE_STRATEGY = 'scip-source-correlated.v2';
@@ -21,6 +21,11 @@ const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 interface ScipDefinition { target: GraphNode; file: string | null; line: number | null }
 interface SourceDocument { file: string; text: string; lines: string[]; index: ScipDocument }
+
+/** SCIP local symbols are unique within their document, not across an index. */
+function scopedSymbol(file: string, symbol: string): string {
+  return symbol.startsWith('local ') ? `${file}\0${symbol}` : symbol;
+}
 
 export interface ScipEvidenceProjection {
   graph: IntelligenceGraph;
@@ -42,26 +47,14 @@ export interface ScipEvidenceProjection {
     referencedSymbolsMatched: number;
     candidateEdges: number;
     resolvedEdges: number;
-    compilerCorroboratedOccurrences: number;
     consolidatedReferences: number;
-    compilerVerification: 'completed' | 'not-applicable' | 'bounded-out' | 'unavailable';
     ambiguousDefinitions: number;
     unresolvedOrUnsafeOccurrences: number;
     externalReferences: number;
     referencesWithoutIndexedDefinition: number;
   };
   unindexedSourcePaths: string[];
-  compilerOverlap: {
-    baseline: 'canonical-typescript-checker';
-    comparisonUnit: 'exact-caller-file-line-column-and-declaration';
-    canonicalCompilerVerifiedSites: number;
-    scipCompilerVerifiedSites: number;
-    alreadyInCanonicalCompilerLensSites: number;
-    notInCanonicalCompilerLensSites: number;
-    notObservedIsNotProofOfNovelMeaning: true;
-  };
   policy: {
-    independentlyCompilerProvenTechnicalEdgesAreResolved: true;
     remainingUnverifiedPositiveReferencesStayCandidates: boolean;
     externallySuppliedIndexNotAttested: boolean;
     assumedLegacyPositionEncodingIsNotIndependentProof: true;
@@ -198,6 +191,7 @@ export async function projectLocalScipEvidence(input: {
   projectPrefix?: string;
   /** Explicit, non-authoritative fallback ONLY for SCIP documents with unspecified offset encoding. */
   legacyPositionEncoding?: 'utf8' | 'utf16' | 'utf32';
+  language?: 'typescript' | 'python' | 'csharp';
 }): Promise<ScipEvidenceProjection> {
   const root = await fs.realpath(path.resolve(input.root));
   const changed = (await runChecked('git', ['-C', root, 'status', '--porcelain', '--untracked-files=no'])).stdout.trim();
@@ -255,14 +249,26 @@ export async function projectLocalScipEvidence(input: {
     if (file) actual.set(mappedPath, file);
     else skipped += 1;
   }
+  const sourceExtension = input.language === 'python' || parsed.producer.name === 'scip-python' ? /\.py$/iu
+    : input.language === 'csharp' || parsed.producer.name === 'scip-dotnet' ? /\.(?:cs|vb)$/iu : /\.[cm]?[jt]sx?$/iu;
   const unindexedSourcePaths = [...eligiblePaths].filter(file =>
-    /\.[cm]?[jt]sx?$/iu.test(file) && (!prefix || file.startsWith(prefix + '/')) && !actual.has(file)).sort();
+    sourceExtension.test(file) && (!prefix || file.startsWith(prefix + '/')) && !actual.has(file)).sort();
 
   // Source bindings can contain a reference that SCIP resolves to a symbol
   // DI's local-binding pass did not create (for example a module constant).
   // Join the exact identifier occurrence, never a name-only match, and keep
   // nested callable bodies under their own lexical owners.
   const bindingOccurrences = new Map<string, Map<string, GraphNode[]>>();
+  const callOccurrences = new Map<string, Map<string, GraphNode[]>>();
+  for (const node of input.graph.nodes) {
+    if (!['call-reference', 'constructor-reference'].includes(node.kind) || !node.sourceId.startsWith('repo:') || !node.value || typeof node.value !== 'object') continue;
+    const value = node.value as { language?: unknown; calleeReference?: { line?: unknown; column?: unknown; length?: unknown } };
+    const range = value.calleeReference;
+    if (!['python', 'csharp'].includes(String(value.language)) || typeof range?.line !== 'number' || typeof range.column !== 'number' || typeof range.length !== 'number') continue;
+    const file = node.sourceId.slice(5), key = [range.line, range.column, range.length].join('\0');
+    const byLocation = callOccurrences.get(file) ?? new Map<string, GraphNode[]>();
+    const entries = byLocation.get(key) ?? []; entries.push(node); byLocation.set(key, entries); callOccurrences.set(file, byLocation);
+  }
   const startsByFile = new Map<string, number[]>();
   for (const binding of input.graph.nodes) {
     if (binding.kind !== 'source-binding' || !binding.sourceId.startsWith('repo:') || !binding.value || typeof binding.value !== 'object' || Array.isArray(binding.value)) continue;
@@ -313,17 +319,18 @@ export async function projectLocalScipEvidence(input: {
   let definitionsMatched = 0;
   let rejectedOccurrences = 0;
   for (const file of actual.values()) {
+    const symbolInfo = new Map(file.index.symbols.map(item => [item.symbol, item]));
     for (const occurrence of file.index.occurrences) {
-      if (!(occurrence.roles & 1) || !occurrence.symbol || occurrence.symbol.startsWith('local ')) continue;
-      // SCIP's TypeScript producer represents a document/module definition by
-      // a zero-width document occurrence. The file already has an identity in
-      // the shared graph; use it rather than discarding the producer's symbol.
-      if (occurrence.documentOccurrence && occurrence.symbol.endsWith('/')) {
+      if (!(occurrence.roles & 1) || !occurrence.symbol) continue;
+      const symbolKey = scopedSymbol(file.file, occurrence.symbol);
+      // SCIP producers can represent a document/module definition with a
+      // zero-width document occurrence; reconcile it with the file identity.
+      if (occurrence.documentOccurrence) {
         const fileNode = graphFiles.get('file:' + file.file);
         if (fileNode) {
-          const group = definitions.get(occurrence.symbol) ?? [];
+          const group = definitions.get(symbolKey) ?? [];
           group.push({ target: fileNode, file: file.file, line: 1 });
-          definitions.set(occurrence.symbol, group);
+          definitions.set(symbolKey, group);
           definitionsMatched += 1;
           continue;
         }
@@ -355,62 +362,25 @@ export async function projectLocalScipEvidence(input: {
         const column = utf16Start(file, occurrence);
         if (column !== null) {
           const items = contributions.get(target.id) ?? [];
+          const information = symbolInfo.get(occurrence.symbol);
           items.push({ producer: parsed.producer.name, version: parsed.producer.version,
-            symbol: occurrence.symbol, locator: `${file.file}:${line}:${column + 1}` });
+            symbol: occurrence.symbol, locator: `${file.file}:${line}:${column + 1}`,
+            ...(information?.kind ? { symbolKind: information.kind } : {}),
+            ...(information?.displayName ? { displayName: information.displayName } : {}) });
           contributions.set(target.id, items);
         }
       }
       const item = { target, file: file.file, line };
-      const group = definitions.get(occurrence.symbol) ?? [];
+      const group = definitions.get(symbolKey) ?? [];
       group.push(item);
-      definitions.set(occurrence.symbol, group);
+      definitions.set(symbolKey, group);
       definitionsMatched += 1;
     }
   }
 
-  // For separately supplied indexes, cross-check source references and
-  // destinations with the TypeScript checker when possible.
-  const compiler = input.producerRanOnCheckout ? { edges: [], state: 'not-applicable' as const }
-    : compilerTypeScriptReferences({
-      root, sourceTexts: new Map([...actual.values()]
-        .filter(value => /\.(?:[cm]?[jt]s|tsx|jsx)$/iu.test(value.file))
-        .map(value => [value.file, value.text])), nodes: input.graph.nodes,
-      fileNodes: new Map(input.graph.nodes.filter(node => node.kind === 'file' && node.sourceId.startsWith('repo:'))
-        .map(node => [node.sourceId.slice(5), node])),
-      options: loadCompilerOptions(root),
-    });
-  const compilerSiteProof = new Set<string>();
-  for (const edge of compiler.edges) {
-    if (edge.strategy !== TYPESCRIPT_COMPILER_LENS || edge.kind !== 'references-symbol'
-      || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
-    for (const locator of edge.evidence) {
-      if (locator.startsWith('repo:')) continue;
-      if (/^[^\n]+:\d+:\d+$/u.test(locator)) {
-        compilerSiteProof.add([edge.from, edge.to, locator].join('\0'));
-      }
-    }
-  }
-
-  // Compare exact static reference/target proof against the already present
-  // canonical TypeChecker lens. An overlapping SCIP edge is *corroboration*,
-  // not a newly discovered technical relationship or application meaning.
-  const canonicalCompilerSites = new Set<string>();
-  for (const edge of input.producerRanOnCheckout ? [] : input.graph.edges) {
-    if (edge.strategy !== TYPESCRIPT_COMPILER_LENS || edge.kind !== 'references-symbol'
-      || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
-    for (const locator of edge.evidence) {
-      if (!locator.startsWith('repo:') && /^[^\n]+:\d+:\d+$/u.test(locator)) {
-        canonicalCompilerSites.add([edge.from, edge.to, locator].join('\0'));
-      }
-    }
-  }
-  const scipVerifiedSites = new Set<string>();
-  const canonicalOverlappingSites = new Set<string>();
-
   const byId = new Map<string, GraphEdge>();
   const aggregateEvidence = new Map<string, Set<string>>();
   const externalSymbols = new Set(parsed.externalSymbols);
-  let corroborated = 0;
   let referencedSymbolsMatched = 0;
   let ambiguous = 0;
   let externalReferences = 0;
@@ -419,10 +389,11 @@ export async function projectLocalScipEvidence(input: {
     + (input.producerRanOnCheckout ? 'produced by DI on this checkout' : 'caller-supplied, not independently attested');
   for (const file of actual.values()) {
     for (const occurrence of file.index.occurrences) {
-      if ((occurrence.roles & 1) || !occurrence.symbol || occurrence.symbol.startsWith('local ')) continue;
+      if ((occurrence.roles & 1) || !occurrence.symbol) continue;
       const text = sourceSlice(file, occurrence);
       if (!text || !occurrence.range) { rejectedOccurrences += 1; continue; }
-      const matches = definitions.get(occurrence.symbol) ?? [];
+      const symbolKey = scopedSymbol(file.file, occurrence.symbol);
+      const matches = definitions.get(symbolKey) ?? [];
       const identities = new Set(matches.map(item => item.target.id));
       if (identities.size > 1) { ambiguous += 1; continue; }
       let target: ScipDefinition;
@@ -430,7 +401,7 @@ export async function projectLocalScipEvidence(input: {
         const external = externalSymbols.has(occurrence.symbol);
         if (external) externalReferences += 1;
         else referencesWithoutIndexedDefinition += 1;
-        const id = 'scip-symbol:' + stableHash([occurrence.symbol]);
+        const id = 'scip-symbol:' + stableHash([symbolKey]);
         const symbol = producerNodes.get(id) ?? observation({
           id, sourceId: 'repository', kind: external ? 'external-symbol' : 'unlocated-symbol',
           locator: 'scip:' + occurrence.symbol, name: text, field: 'scip-symbol', raw: text,
@@ -446,23 +417,10 @@ export async function projectLocalScipEvidence(input: {
       const unicodePosition = utf16Start(file, occurrence);
       if (unicodePosition === null) { rejectedOccurrences += 1; continue; }
       const locator = file.file + ':' + (occurrence.range.line + 1) + ':' + (unicodePosition + 1);
-      const compilerLocator = unicodePosition === null ? null
-        : file.file + ':' + (occurrence.range.line + 1) + ':' + (unicodePosition + 1);
-      const provenSiteKey = compilerLocator === null ? null
-        : [from, target.target.id, compilerLocator].join('\0');
-      const independentProof = provenSiteKey !== null && compilerSiteProof.has(provenSiteKey);
-      if (independentProof && provenSiteKey !== null) {
-        corroborated += 1;
-        scipVerifiedSites.add(provenSiteKey);
-        if (canonicalCompilerSites.has(provenSiteKey)) canonicalOverlappingSites.add(provenSiteKey);
-      }
       const sourceEvidence = [
         locator,
         ...(target.file && target.line ? [target.file + ':' + target.line] : ['Definition location was not present in the indexed checkout']),
         producerEvidence,
-        ...(independentProof ? [
-          'Independent TypeScript TypeChecker (' + TYPESCRIPT_COMPILER_LENS + ') resolved this exact source reference and target; compile-time binding only',
-        ] : []),
       ];
       const occurrenceId = 'scip-reference:' + stableHash([file.file, occurrence.range.line,
         occurrence.range.start, occurrence.range.end, occurrence.symbol]);
@@ -479,22 +437,43 @@ export async function projectLocalScipEvidence(input: {
       producerContainment.set(contains.id, contains);
       for (const binding of bindingOccurrences.get(file.file)?.get([occurrence.range.line, unicodePosition, text.length].join('\0')) ?? []) {
         const bindingReference = resolution({ from: binding.id, to: occurrenceId, kind: 'has-source-occurrence',
-          strategy: 'scip-source-binding-occurrence.v1', confidence: independentProof || input.producerRanOnCheckout ? 1 : null,
-          status: independentProof || input.producerRanOnCheckout ? 'resolved' : 'candidate',
+          strategy: 'scip-source-binding-occurrence.v1', confidence: input.producerRanOnCheckout ? 1 : null,
+          status: input.producerRanOnCheckout ? 'resolved' : 'candidate',
           evidence: [binding.locator, ...sourceEvidence], ...(binding.evidenceIds ? { evidenceIds: binding.evidenceIds } : {}), layer: 'structural', checkpoint: false });
         producerContainment.set(bindingReference.id, bindingReference);
       }
       const occurrenceEdge = resolution({ from: occurrenceId, to: target.target.id,
         kind: 'references-symbol', strategy: SCIP_EVIDENCE_STRATEGY,
-        confidence: independentProof || input.producerRanOnCheckout ? 1 : null,
-        status: independentProof || input.producerRanOnCheckout ? 'resolved' : 'candidate',
+        confidence: input.producerRanOnCheckout ? 1 : null,
+        status: input.producerRanOnCheckout ? 'resolved' : 'candidate',
         evidence: sourceEvidence, layer: 'structural', checkpoint: false });
       byId.set(occurrenceEdge.id, occurrenceEdge);
+      const matchedCalls = callOccurrences.get(file.file)?.get([occurrence.range.line, unicodePosition, text.length].join('\0')) ?? [];
+      if (matchedCalls.length === 1) {
+        const call = matchedCalls[0]!;
+        const occurrenceLink = resolution({ from: call.id, to: occurrenceId, kind: 'has-source-occurrence',
+          strategy: 'exact-source-call-occurrence.v1', confidence: 1, status: 'resolved',
+          evidence: [call.locator, locator], layer: 'structural', checkpoint: false });
+        byId.set(occurrenceLink.id, occurrenceLink);
+      }
+      if (input.producerRanOnCheckout && matchedCalls.length === 1) {
+        const call = matchedCalls[0]!, owner = (call.value as { functionId?: unknown }).functionId;
+        const evidence = [call.locator, ...sourceEvidence, 'Static source call and SCIP symbol binding share the exact callee occurrence; runtime dispatch is not established'];
+        const resolved = resolution({ from: call.id, to: target.target.id, kind: 'resolves_to', strategy: SCIP_EVIDENCE_STRATEGY,
+          confidence: 1, status: 'resolved', evidence, layer: 'structural', checkpoint: false });
+        byId.set(resolved.id, resolved);
+        if (typeof owner === 'string' && (['function', 'method', 'constructor'].includes(target.target.kind)
+          || (call.kind === 'constructor-reference' && ['class', 'struct', 'record'].includes(target.target.kind)))) {
+          const invokes = resolution({ from: owner, to: target.target.id, kind: call.kind === 'constructor-reference' ? 'constructs' : 'calls', strategy: SCIP_EVIDENCE_STRATEGY,
+            confidence: 1, status: 'resolved', evidence, layer: 'structural', checkpoint: false });
+          byId.set(invokes.id, invokes);
+        }
+      }
       const edge = resolution({
         from, to: target.target.id, kind: 'references-symbol',
         strategy: SCIP_EVIDENCE_STRATEGY,
-        confidence: independentProof || input.producerRanOnCheckout ? 1 : null,
-        status: independentProof || input.producerRanOnCheckout ? 'resolved' : 'candidate',
+        confidence: input.producerRanOnCheckout ? 1 : null,
+        status: input.producerRanOnCheckout ? 'resolved' : 'candidate',
         evidence: sourceEvidence, layer: 'structural', checkpoint: false,
       });
       const prior = byId.get(edge.id);
@@ -509,6 +488,33 @@ export async function projectLocalScipEvidence(input: {
     }
   }
 
+  // SCIP symbol relationships are producer facts in their own right; they are
+  // not call sites or claims that an implementation ran.
+  for (const file of actual.values()) for (const symbol of file.index.symbols) {
+    const owners = definitions.get(scopedSymbol(file.file, symbol.symbol)) ?? [];
+    const ownerIds = new Set(owners.map(item => item.target.id));
+    if (ownerIds.size !== 1) continue;
+    const owner = owners[0]!.target;
+    for (const relation of symbol.relationships) {
+      const targets = definitions.get(scopedSymbol(file.file, relation.symbol)) ?? [];
+      const targetIds = new Set(targets.map(item => item.target.id));
+      if (targetIds.size !== 1) continue;
+      const target = targets[0]!.target;
+      const kinds = [
+        ...(relation.isImplementation ? ['implementation-of'] : []),
+        ...(relation.isTypeDefinition ? ['type-definition-of'] : []),
+        ...(relation.isDefinition ? ['definition-equivalent-to'] : []),
+        ...(relation.isReference ? ['reference-equivalent-to'] : []),
+      ];
+      for (const kind of kinds) {
+        const edge = resolution({ from: owner.id, to: target.id, kind,
+          strategy: SCIP_EVIDENCE_STRATEGY, status: input.producerRanOnCheckout ? 'resolved' : 'candidate',
+          confidence: input.producerRanOnCheckout ? 1 : null,
+          evidence: [owner.locator, target.locator, producerEvidence], layer: 'structural', checkpoint: false });
+        byId.set(edge.id, edge);
+      }
+    }
+  }
   for (const [id, evidence] of aggregateEvidence) byId.get(id)!.evidence = [...evidence].sort();
   const added = [...byId.values()].sort((a, b) => a.id.localeCompare(b.id));
   // A DI-produced index is merged into the fresh graph owned by this build.
@@ -571,26 +577,14 @@ export async function projectLocalScipEvidence(input: {
       referencedSymbolsMatched,
       candidateEdges: added.filter(edge => edge.status === 'candidate').length,
       resolvedEdges: added.filter(edge => edge.status === 'resolved').length,
-      compilerCorroboratedOccurrences: corroborated,
       consolidatedReferences,
-      compilerVerification: compiler.state,
       ambiguousDefinitions: ambiguous,
       unresolvedOrUnsafeOccurrences: rejectedOccurrences,
       externalReferences,
       referencesWithoutIndexedDefinition,
     },
     unindexedSourcePaths,
-    compilerOverlap: {
-      baseline: 'canonical-typescript-checker',
-      comparisonUnit: 'exact-caller-file-line-column-and-declaration',
-      canonicalCompilerVerifiedSites: canonicalCompilerSites.size,
-      scipCompilerVerifiedSites: scipVerifiedSites.size,
-      alreadyInCanonicalCompilerLensSites: canonicalOverlappingSites.size,
-      notInCanonicalCompilerLensSites: scipVerifiedSites.size - canonicalOverlappingSites.size,
-      notObservedIsNotProofOfNovelMeaning: true,
-    },
     policy: {
-      independentlyCompilerProvenTechnicalEdgesAreResolved: true,
       remainingUnverifiedPositiveReferencesStayCandidates: !input.producerRanOnCheckout,
       externallySuppliedIndexNotAttested: !input.producerRanOnCheckout,
       assumedLegacyPositionEncodingIsNotIndependentProof: true,
