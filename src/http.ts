@@ -262,7 +262,7 @@ export function createDevelopmentIntelligenceServer() {
         const configured = graph.query ?? job.storage;
         const eligible = [configured.computer, job.storage.computer].filter((computer, index, all) => all.indexOf(computer) === index).filter(computer => computer === 'hosted' ? job.storage.computer === 'hosted' : computers.some(item => item.id === computer && item.state === 'linked'));
         const runOptions = eligible.map(computer => ({ id: computer, label: computer === 'hosted' ? 'Hosted' : computers.find(item => item.id === computer)?.name ?? 'Linked computer' }));
-        const page = renderGraphViewer({ project: project.id, repositoryRevision: result.revision ?? null, ...(result.sourceState ? { sourceState: result.sourceState } : {}) }, undefined, result.graphId, [], false, graph.id, project.name, embedded, job.storage.computer === 'hosted' ? 'Stored in DI hosted storage' : `Stored on linked computer (${job.storage.computer})`, runOptions);
+        const page = renderGraphViewer({ project: project.id, repositoryRevision: result.revision ?? null, ...(result.sourceState ? { sourceState: result.sourceState } : {}) }, undefined, result.graphId, [], false, graph.id, project.name, embedded, job.storage.computer === 'hosted' ? 'Stored in DI hosted storage' : `Stored on linked computer (${job.storage.computer})`, runOptions, false, graph.name, requestUrl.searchParams.get('document') === '1');
         res.writeHead(200, embedded ? { ...htmlHeaders(), 'x-frame-options': 'SAMEORIGIN' } : htmlHeaders()); res.end(page); return;
       } catch (error) { json(res, (error as any)?.status ?? 500, { error: error instanceof Error ? error.message : String(error) }); return; }
     }
