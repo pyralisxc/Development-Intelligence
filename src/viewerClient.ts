@@ -13,9 +13,21 @@ import dockviewCss from 'dockview/dist/styles/dockview.css';
 
 declare global {
   interface Window {
+    __DI_SHARED_PANES__?: Record<string, HTMLElement>;
     __DEVINT_VIEWER__?: { project: string; ref?: string; graphId?: string; accountGraphId?: string; graphName?: string; runOptions?: Array<{ id: string; label: string }>; section?: string; local?: boolean; machineBuild?: boolean; buildRevision?: string; revision?: string | null; shellOnly?: boolean; graphDocument?: boolean };
     __DI_GRAPH_LAYOUT__?: { list: () => Array<{ id: string; title: string }>; show: (id: string) => void; close: (id: string) => boolean; move: (id: string, target: string, position: 'left' | 'right' | 'top' | 'bottom' | 'center') => boolean; reset: () => void };
   }
+}
+
+function viewerElement(id: string): HTMLElement | null {
+  const local = document.getElementById(id);
+  if (local) return local;
+  for (const pane of Object.values(window.__DI_SHARED_PANES__ ?? {})) {
+    if (pane.id === id) return pane;
+    const found = pane.querySelector<HTMLElement>('[id="' + CSS.escape(id) + '"]');
+    if (found) return found;
+  }
+  return null;
 }
 
 type Section = 'overview' | 'explore' | 'semantics' | 'parity' | 'query' | 'sources' | 'changes' | 'local';
@@ -39,21 +51,21 @@ function savePositiveSetting(name: string, value: number): void {
   try { window.localStorage.setItem(`di:${viewerConfig.project}:${name}`, String(value)); } catch { /* session control remains usable */ }
 }
 
-const sectionHead = document.getElementById('section-head') as HTMLElement;
-const content = document.getElementById('content') as HTMLElement;
-const inspectorContext = document.getElementById('inspector-context') as HTMLElement;
-const inspectorTabs = document.getElementById('inspector-tabs') as HTMLElement;
-const inspectorBody = document.getElementById('inspector-body') as HTMLElement;
+const sectionHead = viewerElement('section-head') as HTMLElement;
+const content = viewerElement('content') as HTMLElement;
+const inspectorContext = viewerElement('inspector-context') as HTMLElement;
+const inspectorTabs = viewerElement('inspector-tabs') as HTMLElement;
+const inspectorBody = viewerElement('inspector-body') as HTMLElement;
 const inspectorProgress = document.createElement('div');
 inspectorProgress.id = 'inspector-progress';
 inspectorProgress.setAttribute('role', 'status');
 inspectorProgress.setAttribute('aria-live', 'polite');
 inspectorBody.before(inspectorProgress);
-const projectSelect = document.getElementById('project-select') as HTMLSelectElement;
-const revisionForm = document.getElementById('revision-form') as HTMLFormElement;
-const revisionInput = document.getElementById('revision-input') as HTMLInputElement;
-const globalForm = document.getElementById('global-query') as HTMLFormElement;
-const globalInput = document.getElementById('global-query-input') as HTMLInputElement;
+const projectSelect = viewerElement('project-select') as HTMLSelectElement;
+const revisionForm = viewerElement('revision-form') as HTMLFormElement;
+const revisionInput = viewerElement('revision-input') as HTMLInputElement;
+const globalForm = viewerElement('global-query') as HTMLFormElement;
+const globalInput = viewerElement('global-query-input') as HTMLInputElement;
 const navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-section]'));
 
 let section: Section = (['overview', 'explore', 'semantics', 'parity', 'query', 'sources', 'changes', 'local'].includes(viewerConfig.section ?? '') ? viewerConfig.section : 'overview') as Section;
@@ -186,11 +198,11 @@ function accountComparisonTargets(targets: Array<{ name: string; graphId: string
   const rows = Array.from(graphListDocument.querySelectorAll<HTMLElement>('#graphs [data-graph-id]'));
   const primaryName = rows.find(item => item.dataset.graphId === viewerConfig.accountGraphId)?.dataset.graphName || viewerConfig.graphName || 'Graph';
   const primary = targets.find(item => item.graphId === viewerConfig.graphId);
-  const baseInput = document.getElementById(baseId)!;
+  const baseInput = viewerElement(baseId)!;
   const base = document.createElement('select'); base.id = baseId; base.setAttribute('aria-label', 'Primary graph');
   const baseOption = new Option(`${primaryName} (primary) · ${String(viewerConfig.revision || viewerConfig.graphId).slice(0, 12)}`, primary?.name ?? '');
   baseOption.dataset.graphId = viewerConfig.graphId ?? ''; base.add(baseOption); base.disabled = true; baseInput.replaceWith(base);
-  const headInput = document.getElementById(headId)!;
+  const headInput = viewerElement(headId)!;
   const head = document.createElement('select'); head.id = headId; head.setAttribute('aria-label', 'Compare with saved graph');
   head.add(new Option('Choose a saved graph', ''));
   for (const row of rows) {
@@ -206,8 +218,8 @@ function accountComparisonTargets(targets: Array<{ name: string; graphId: string
 }
 
 function expectedComparisonIds(baseId: string, headId: string): { baseGraphId: string; headGraphId: string } {
-  const base = document.getElementById(baseId) as HTMLSelectElement;
-  const head = document.getElementById(headId) as HTMLSelectElement;
+  const base = viewerElement(baseId) as HTMLSelectElement;
+  const head = viewerElement(headId) as HTMLSelectElement;
   const baseGraphId = base.selectedOptions[0]?.dataset.graphId ?? '';
   const headGraphId = head.selectedOptions[0]?.dataset.graphId ?? '';
   if (!base.value || !head.value || !baseGraphId || !headGraphId) throw new Error('Choose an available saved graph to compare with the primary.');
@@ -259,10 +271,10 @@ async function discardInvestigation(jobId: string): Promise<void> {
   pendingInvestigations.delete(jobId);
 }
 
-async function accountInvestigation(request: Record<string, unknown>, progress?: ProgressReporter, runOn?: string): Promise<any> {
+async function accountInvestigation(request: Record<string, unknown>, progress?: ProgressReporter, runOn?: string, sourceContext?: { accountGraphId: string; snapshotGraphId: string }): Promise<any> {
   progress?.('Starting request for the saved snapshot…');
   let created: Response;
-  try { created = await fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'investigate-graph', graphId: viewerConfig.accountGraphId, snapshotGraphId: viewerConfig.graphId, request, ...(runOn ? { runOn } : {}) }) }); }
+  try { created = await fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'investigate-graph', graphId: sourceContext?.accountGraphId ?? viewerConfig.accountGraphId, snapshotGraphId: sourceContext?.snapshotGraphId ?? viewerConfig.graphId, request, ...(runOn ? { runOn } : {}) }) }); }
   catch { throw new Error('Could not confirm whether the request started. It may still be running; try again only if needed.'); }
   if (created.status === 401) { window.location.assign('/account'); throw new Error('Sign in to continue'); }
   const job = await created.json();
@@ -327,7 +339,7 @@ function nodeRow(node: any): string {
 }
 
 function preserveGraphSelection(): void {
-  const progress = document.getElementById('graph-progress');
+  const progress = viewerElement('graph-progress');
   if (progress?.textContent) {
     ++graphRenderSequence;
     progress.textContent = 'Selection changed. The previous graph request will not replace it.';
@@ -345,13 +357,13 @@ function wireNodeButtons(root: ParentNode = content, graphId?: string): void {
         if (graph.hasNode(id)) {
           graphSelected = id; selectedGraphNodes.clear(); selectedGraphNodes.add(id);
           renderer.refresh();
-          const scope = document.getElementById('graph-scope') as HTMLButtonElement | null;
+          const scope = viewerElement('graph-scope') as HTMLButtonElement | null;
           if (scope) { scope.disabled = false; scope.hidden = false; }
-          const compare = document.getElementById('graph-compare-selection'); if (compare) compare.hidden = false;
-          const label = document.getElementById('graph-selected-label');
+          const compare = viewerElement('graph-compare-selection'); if (compare) compare.hidden = false;
+          const label = viewerElement('graph-selected-label');
           if (label) { label.textContent = `Selected: ${graph.getNodeAttribute(id, 'label')}`; label.hidden = false; }
-          for (const id of ['graph-expand', 'graph-neighborhood', 'graph-clear-selection']) { const control = document.getElementById(id); if (control) control.hidden = false; }
-          const neighborhood = document.getElementById('graph-neighborhood') as HTMLButtonElement | null; if (neighborhood) neighborhood.disabled = false;
+          for (const id of ['graph-expand', 'graph-neighborhood', 'graph-clear-selection']) { const control = viewerElement(id); if (control) control.hidden = false; }
+          const neighborhood = viewerElement('graph-neighborhood') as HTMLButtonElement | null; if (neighborhood) neighborhood.disabled = false;
         }
       }
       void openInspector(id, explicitGraph, button.querySelector('strong')?.textContent ?? undefined);
@@ -534,22 +546,22 @@ async function loadExplore(epoch: number, query = exploreQuery): Promise<void> {
   setHead(exploreActions());
   for (const button of Array.from(sectionHead.querySelectorAll<HTMLButtonElement>('[data-mode]'))) button.addEventListener('click', () => { exploreMode = button.dataset.mode as ExploreMode; if (exploreMode !== 'graph' && !lastExplore?.nodes) void fetchExplore(epoch); else void renderExploreResult(epoch); });
   content.innerHTML = `<form id="explore-search" class="query-box" style="grid-template-columns:minmax(0,1fr) auto auto"><input id="explore-input" aria-label="Search the graph" placeholder="Search the graph" value="${esc(exploreQuery)}"><button class="primary" type="submit">Search</button><button type="button" id="explore-audit">Audit</button></form><div id="explore-progress" role="status" aria-live="polite"></div><div id="graph-progress" role="status" aria-live="polite"></div><div class="investigation-layout"><div id="explore-result">${empty('Loading intelligence', 'Searching the selected graph context…')}</div><aside id="investigation-query" aria-label="Questions and answers"></aside></div>`;
-  const form = document.getElementById('explore-search') as HTMLFormElement;
-  form.addEventListener('submit', event => { event.preventDefault(); exploreQuery = (document.getElementById('explore-input') as HTMLInputElement).value.trim(); ++graphIntentSequence; graphHistory.length = 0; selectedGraphNodes.clear(); selectedGraphEdges.clear(); graphSelected = ''; graphDirectionFilter = ''; investigationVisible = false; if (exploreMode === 'graph') { ++exploreSequence; explorePending = null; lastExplore = {}; void renderExploreResult(epoch); } else void fetchExplore(epoch); });
+  const form = viewerElement('explore-search') as HTMLFormElement;
+  form.addEventListener('submit', event => { event.preventDefault(); exploreQuery = (viewerElement('explore-input') as HTMLInputElement).value.trim(); ++graphIntentSequence; graphHistory.length = 0; selectedGraphNodes.clear(); selectedGraphEdges.clear(); graphSelected = ''; graphDirectionFilter = ''; investigationVisible = false; if (exploreMode === 'graph') { ++exploreSequence; explorePending = null; lastExplore = {}; void renderExploreResult(epoch); } else void fetchExplore(epoch); });
   const showAudit = async () => {
     try {
       const result = await getJson('/workbench/data', new URLSearchParams({ action: 'audit', offset: String(auditOffset), ...(investigationGraphId() ? { graphId: investigationGraphId()! } : {}) }));
-      const panel = document.getElementById('query-result');
+      const panel = viewerElement('query-result');
       if (panel) {
         panel.innerHTML = `<div class="card"><h3>Repository audit</h3><p>${esc(result.findingSummary?.total ?? 0)} findings · ${(result.investigationTargets ?? []).length} investigation targets shown</p><div class="list">${(result.investigationTargets ?? []).map((item: any, index: number) => `<div class="row"><span class="row-main">${esc(item.summary ?? item.title ?? item.kind ?? '')}</span>${item.investigation?.nodes?.length ? `<button type="button" data-audit-target="${index}">Show on graph</button>` : ''}</div>`).join('')}</div>${result.interactionReachability?.page?.nextOffset != null ? '<button type="button" id="audit-next">More unconnected callables</button>' : ''}</div>`;
         panel.querySelectorAll<HTMLButtonElement>('[data-audit-target]').forEach(button => button.addEventListener('click', () => followInvestigation(result.investigationTargets[Number(button.dataset.auditTarget)].investigation)));
         panel.querySelector<HTMLButtonElement>('#audit-next')?.addEventListener('click', () => { auditOffset = result.interactionReachability.page.nextOffset; void showAudit(); });
       }
       if (result.investigation) followInvestigation(result.investigation);
-    } catch (error) { const panel = document.getElementById('query-result'); if (panel) panel.textContent = String(error); }
+    } catch (error) { const panel = viewerElement('query-result'); if (panel) panel.textContent = String(error); }
   };
-  document.getElementById('explore-audit')?.addEventListener('click', () => { auditOffset = 0; void showAudit(); });
-  const queryHost = (document.getElementById('question-dock') ?? document.getElementById('investigation-query')) as HTMLElement;
+  viewerElement('explore-audit')?.addEventListener('click', () => { auditOffset = 0; void showAudit(); });
+  const queryHost = (viewerElement('question-dock') ?? viewerElement('investigation-query')) as HTMLElement;
   if (exploreMode === 'graph') { lastExplore = {}; await Promise.all([renderExploreResult(epoch), renderQuery(epoch, '', queryHost)]); }
   else await Promise.all([fetchExplore(epoch), renderQuery(epoch, '', queryHost)]);
 }
@@ -558,7 +570,7 @@ async function fetchExplore(epoch: number): Promise<void> {
   const query = exploreQuery;
   if (explorePending?.query === query) return explorePending.promise;
   const sequence = ++exploreSequence;
-  const status = document.getElementById('explore-progress');
+  const status = viewerElement('explore-progress');
   const current = () => sequence === exploreSequence && sectionIsCurrent(epoch, 'explore');
   const update = (message: string) => { if (current() && status?.isConnected) status.textContent = message ? `${query ? `Searching for “${query}”` : 'Loading graph list'}: ${message}` : ''; };
   update('Starting…');
@@ -584,7 +596,7 @@ async function fetchExplore(epoch: number): Promise<void> {
 
 async function renderExploreResult(epoch: number): Promise<void> {
   if (!sectionIsCurrent(epoch, 'explore')) return;
-  const root = document.getElementById('explore-result') as HTMLElement;
+  const root = viewerElement('explore-result') as HTMLElement;
   for (const button of Array.from(sectionHead.querySelectorAll<HTMLButtonElement>('[data-mode]'))) button.classList.toggle('active', button.dataset.mode === exploreMode);
   if (!lastExplore) return;
   if (exploreMode !== 'graph') { stopGraphLayout(); graphResizeObserver?.disconnect(); graphResizeObserver = null; renderer?.kill(); renderer = null; }
@@ -615,7 +627,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
   if (!supplied) expansionLimits.clear();
   const selected = investigationVisible && activeInvestigation;
   const displayedContext: GraphContext = { subject: supplied ? supplied.projection.selected ?? '' : graphSelected, query: exploreQuery, investigation: Boolean(selected), direction: graphDirectionFilter, lens: graphLens, kind: graphKindFilter, relationship: graphRelationshipFilter, status: graphStatusFilter, limit: graphLimit, depth: graphDepth };
-  const progress = document.getElementById('graph-progress');
+  const progress = viewerElement('graph-progress');
   const current = () => sectionIsCurrent(epoch, 'explore') && sequence === graphRenderSequence && exploreMode === 'graph';
   const graphRequest = graphSelected ? 'Loading selected subject' : exploreQuery ? `Searching graph for “${exploreQuery}”` : 'Loading graph';
   const update = (message: string) => { if (current() && progress?.isConnected) progress.textContent = message ? `${graphRequest}: ${message}` : ''; };
@@ -681,7 +693,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     ++graphIntentSequence; graphSelected = previous.subject; exploreQuery = previous.query; investigationVisible = previous.investigation; graphDirectionFilter = previous.direction;
     graphLens = previous.lens; graphKindFilter = previous.kind; graphRelationshipFilter = previous.relationship; graphStatusFilter = previous.status; graphLimit = previous.limit; graphDepth = previous.depth;
     selectedGraphNodes = new Set(previous.selectedNodes ?? []); selectedGraphEdges = new Set(previous.selectedEdges ?? []);
-    const input = document.getElementById('explore-input') as HTMLInputElement | null; if (input) input.value = exploreQuery;
+    const input = viewerElement('explore-input') as HTMLInputElement | null; if (input) input.value = exploreQuery;
     void renderGraph(root, epoch, previous.camera, previous.projection ? { projection: previous.projection, ...(previous.positions ? { positions: previous.positions } : {}), ...(previous.bounds ? { bounds: previous.bounds } : {}), ...(previous.focus ? { focus: previous.focus } : {}) } : undefined);
   });
   const kindSelect = root.querySelector<HTMLSelectElement>('#graph-kind')!;
@@ -705,8 +717,8 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     await renderGraph(root, epoch);
     return;
   }
-  const container = document.getElementById('graph') as HTMLElement;
-  const graphStatus = document.getElementById('graph-status') as HTMLElement;
+  const container = viewerElement('graph') as HTMLElement;
+  const graphStatus = viewerElement('graph-status') as HTMLElement;
   const information = root.querySelector<HTMLElement>('#graph-information');
   if (information) {
     const coverage = projection.coverage;
@@ -716,7 +728,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
   if (projection.ambiguous) {
     container.innerHTML = empty('Choose a subject', 'Several graph subjects match. Select one below to see its neighborhood.');
     graphStatus.textContent = `${projection.candidates?.length ?? 0} candidates${projection.candidatesTruncated ? ' shown · increase Nodes to see more' : ''}`;
-    const choices = document.getElementById('graph-choices')!;
+    const choices = viewerElement('graph-choices')!;
     choices.innerHTML = `<div class="card"><h3>Matching subjects</h3><div class="list">${(projection.candidates ?? []).map(node => `<button class="row row-button" data-graph-choice="${esc(node.id)}"><span class="badge">${esc(node.kind)}</span><span class="row-main"><strong>${esc(node.name ?? node.id)}</strong><small>${esc(node.locator)}</small></span><span>→</span></button>`).join('')}</div></div>`;
     for (const button of Array.from(choices.querySelectorAll<HTMLButtonElement>('[data-graph-choice]'))) button.addEventListener('click', () => { ++graphIntentSequence; graphSelected = button.dataset.graphChoice!; void renderGraph(root, epoch); });
     return;
@@ -956,36 +968,36 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
   });
   (queryPanel.querySelector('#query-text') as HTMLTextAreaElement).addEventListener('input', event => { queryDraft = (event.target as HTMLTextAreaElement).value; });
   const run = async (offset = 0) => {
-    const text = (document.getElementById('query-text') as HTMLTextAreaElement).value.trim();
-    const sourceId = (document.getElementById('query-source') as HTMLSelectElement).value;
+    const text = (viewerElement('query-text') as HTMLTextAreaElement).value.trim();
+    const sourceId = (viewerElement('query-source') as HTMLSelectElement).value;
     preferredQuerySource = sourceId;
     if (!text) return;
-    const target = document.getElementById('query-result') as HTMLElement;
-    const status = document.getElementById('query-progress') as HTMLElement;
+    const target = viewerElement('query-result') as HTMLElement;
+    const status = viewerElement('query-progress') as HTMLElement;
     const sequence = ++querySequence;
     const graphIntent = graphIntentSequence;
     const hasPreviousAnswer = target.hasChildNodes();
-    const runButton = document.getElementById('run-query') as HTMLButtonElement;
+    const runButton = viewerElement('run-query') as HTMLButtonElement;
     runButton.disabled = true;
     const update = (message: string) => { if (sequence === querySequence) status.textContent = message ? `Question “${text}”: ${message}${hasPreviousAnswer ? ' Previous answer remains visible.' : ''}` : ''; };
     update('Running question…');
     try {
-      const scope = (document.getElementById('query-scope') as HTMLInputElement).value.trim();
-      const splitKinds = (id: string) => (document.getElementById(id) as HTMLInputElement).value.split(',').map(value => value.trim()).filter(Boolean);
+      const scope = (viewerElement('query-scope') as HTMLInputElement).value.trim();
+      const splitKinds = (id: string) => (viewerElement(id) as HTMLInputElement).value.split(',').map(value => value.trim()).filter(Boolean);
       const nodeKinds = splitKinds('query-node-kinds');
       const relationshipKinds = splitKinds('query-edge-kinds');
-      const direction = (document.getElementById('query-direction') as HTMLSelectElement).value;
+      const direction = (viewerElement('query-direction') as HTMLSelectElement).value;
       const comparisonIds = splitKinds('query-comparison-ids');
-      const comparisonScope = (document.getElementById('query-comparison-scope') as HTMLInputElement).value.trim();
+      const comparisonScope = (viewerElement('query-comparison-scope') as HTMLInputElement).value.trim();
       const comparisonKinds = splitKinds('query-comparison-kinds');
-      const conditionContains = (document.getElementById('query-condition') as HTMLInputElement).value.trim();
-      const conditionValue = (document.getElementById('query-condition-truth') as HTMLSelectElement).value;
+      const conditionContains = (viewerElement('query-condition') as HTMLInputElement).value.trim();
+      const conditionValue = (viewerElement('query-condition-truth') as HTMLSelectElement).value;
       const effectKinds = splitKinds('query-effect-kinds');
-      const depth = Number((document.getElementById('query-depth') as HTMLInputElement).value) || 1;
-      const maxPasses = Number((document.getElementById('query-max-passes') as HTMLInputElement).value);
+      const depth = Number((viewerElement('query-depth') as HTMLInputElement).value) || 1;
+      const maxPasses = Number((viewerElement('query-max-passes') as HTMLInputElement).value);
       if (!Number.isSafeInteger(maxPasses) || maxPasses < 1) throw new Error('Investigation passes must be a positive whole number');
       queryMaxPasses = maxPasses; savePositiveSetting('queryMaxPasses', maxPasses);
-      const limit = Number((document.getElementById('query-limit') as HTMLInputElement).value);
+      const limit = Number((viewerElement('query-limit') as HTMLInputElement).value);
       if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Results per page must be a positive whole number');
       queryPageSize = limit; savePositiveSetting('queryPageSize', limit);
       const result = await postJson('/workbench/query', { text, offset, depth, limit, maxPasses, ...(investigationGraphId() ? { graphId: investigationGraphId()! } : {}), ...(direction ? { direction } : {}),
@@ -1064,7 +1076,7 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
       retry.onclick = () => void run(offset); status.append(retry);
     } finally { if (sequence === querySequence) runButton.disabled = false; }
   };
-  (document.getElementById('run-query') as HTMLButtonElement).addEventListener('click', () => void run());
+  (viewerElement('run-query') as HTMLButtonElement).addEventListener('click', () => void run());
 }
 
 
@@ -1115,12 +1127,12 @@ async function renderParity(epoch: number): Promise<void> {
   content.innerHTML = `<div class="card"><h3>Interaction parity</h3><h2>Compare connected behavior</h2><p>Compare interaction points and their captured graph paths across two revisions.</p><div class="query-box"><label>Base revision <input id="parity-base" value="${viewerConfig.local ? 'preview' : 'main'}"></label><label>Compare revision <input id="parity-head" value="${viewerConfig.local ? 'working-tree' : 'preview'}"></label><label>Filter by interaction or connected source or name <input id="parity-scope" placeholder="All interactions"></label><button id="compare-interactions" type="button">Compare</button></div><div id="interaction-parity-result" class="query-result"></div></div><details style="margin-top:13px"><summary>Optional expectation overlay</summary><div class="card"><h3>Expectation overlay E</h3><h2>Define what must be true</h2><p>Use stable graph IDs to describe required or forbidden entities and relationships. Development Intelligence evaluates this contract against the selected working graph without storing it or changing the selected graph.</p><div class="query-box" style="grid-template-columns:minmax(0,1fr) auto;margin-top:13px"><textarea id="parity-contract" aria-label="Parity contract JSON" style="min-height:260px">${esc(parityContractText)}</textarea><button class="primary" id="evaluate-parity" type="button" style="align-self:start">Evaluate</button></div><p class="muted">Supported requirements: required and forbidden. Missing negative evidence becomes unproven when graph coverage is incomplete.</p></div><div id="parity-result" class="query-result"></div></details>`;
   let parityOffset = 0;
   const compare = async () => {
-    const target = document.getElementById('interaction-parity-result') as HTMLElement;
+    const target = viewerElement('interaction-parity-result') as HTMLElement;
     target.innerHTML = empty('Comparing interactions', 'Following captured paths in both selected graphs…');
     try {
-      const baseRef = (document.getElementById('parity-base') as HTMLInputElement).value;
-      const headRef = (document.getElementById('parity-head') as HTMLInputElement).value;
-      const scope = (document.getElementById('parity-scope') as HTMLInputElement).value.trim();
+      const baseRef = (viewerElement('parity-base') as HTMLInputElement).value;
+      const headRef = (viewerElement('parity-head') as HTMLInputElement).value;
+      const scope = (viewerElement('parity-scope') as HTMLInputElement).value.trim();
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
       const expected = viewerConfig.accountGraphId ? expectedComparisonIds('parity-base', 'parity-head') : undefined;
       const result = await getJson('/workbench/data', new URLSearchParams({ action: 'interaction-parity', baseRef, headRef, ...(viewerConfig.accountGraphId ? { ref: headRef, ...expected } : {}), ...(scope ? { scope } : {}), offset: String(parityOffset), limit: '10', detail: 'summary' }));
@@ -1151,15 +1163,15 @@ async function renderParity(epoch: number): Promise<void> {
       target.querySelector<HTMLButtonElement>('#parity-next')?.addEventListener('click', () => { parityOffset = result.page.nextOffset; void compare(); });
     } catch (error) { target.innerHTML = `<p class="status-bad">${esc(error instanceof Error ? error.message : String(error))}</p>`; }
   };
-  (document.getElementById('compare-interactions') as HTMLButtonElement).addEventListener('click', () => { parityOffset = 0; void compare(); });
+  (viewerElement('compare-interactions') as HTMLButtonElement).addEventListener('click', () => { parityOffset = 0; void compare(); });
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
     if (!sectionIsCurrent(epoch, 'parity')) return;
     accountComparisonTargets(targets.targets ?? [], 'parity-base', 'parity-head');
   } else void compare();
   const run = async () => {
-    const textarea = document.getElementById('parity-contract') as HTMLTextAreaElement;
-    const target = document.getElementById('parity-result') as HTMLElement;
+    const textarea = viewerElement('parity-contract') as HTMLTextAreaElement;
+    const target = viewerElement('parity-result') as HTMLElement;
     parityContractText = textarea.value;
     target.innerHTML = empty('Evaluating contract', 'Comparing expected parity with the selected graph context…');
     try {
@@ -1172,7 +1184,7 @@ async function renderParity(epoch: number): Promise<void> {
       target.innerHTML = `<div class="card"><h3>Parity evaluation failed</h3><p class="status-bad">${esc(error instanceof Error ? error.message : String(error))}</p></div>`;
     }
   };
-  (document.getElementById('evaluate-parity') as HTMLButtonElement).addEventListener('click', () => void run());
+  (viewerElement('evaluate-parity') as HTMLButtonElement).addEventListener('click', () => void run());
 }
 
 function renderQueryResult(result: any): string {
@@ -1219,11 +1231,11 @@ async function renderChanges(epoch: number): Promise<void> {
   let requestNumber = 0;
   const run = async () => {
     const request = ++requestNumber;
-    const baseRef = (document.getElementById('change-base') as HTMLInputElement).value.trim();
-    const headRef = (document.getElementById('change-head') as HTMLInputElement).value.trim();
-    const pageSetting = document.getElementById('change-limit') as HTMLInputElement | null;
+    const baseRef = (viewerElement('change-base') as HTMLInputElement).value.trim();
+    const headRef = (viewerElement('change-head') as HTMLInputElement).value.trim();
+    const pageSetting = viewerElement('change-limit') as HTMLInputElement | null;
     if (pageSetting) { const n = Number(pageSetting.value); if (!Number.isSafeInteger(n) || n < 1 || n > 500) { pageSetting.setCustomValidity('Choose 1 to 500 results per page'); pageSetting.reportValidity(); return; } pageSetting.setCustomValidity(''); detailPageSize = n; }
-    const target = document.getElementById('change-result') as HTMLElement;
+    const target = viewerElement('change-result') as HTMLElement;
     target.innerHTML = empty('Loading change intelligence', viewerConfig.accountGraphId || viewerConfig.local ? 'Comparing the selected saved graphs…' : baseRef ? 'Resolving and comparing immutable historical revisions…' : 'Comparing the default and selected source states…');
     try {
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
@@ -1251,7 +1263,7 @@ async function renderChanges(epoch: number): Promise<void> {
   };
   const runAll = async () => {
     const request = ++requestNumber;
-    const target = document.getElementById('change-result') as HTMLElement;
+    const target = viewerElement('change-result') as HTMLElement;
     target.innerHTML = empty('Comparing graph targets', 'Comparing each pair using the same graph operation…');
     try {
       const comparisons: any[] = [];
@@ -1262,20 +1274,20 @@ async function renderChanges(epoch: number): Promise<void> {
         comparisons.push({ baseRef, ref, page: result.page, detail: result.detail });
         target.innerHTML = `<div class="card"><p>Source changes, moved records, analysis changes, ambiguous occurrences and provenance changes are separate. Select a pair to inspect all of its paged evidence.${comparisons.length < pairs.length ? ' Comparing remaining pairs…' : ''}</p></div>${comparisons.map((item: any) => { const t = item.page?.totals ?? {}; const count = (name: string) => Number(t['nodes.' + name] ?? 0) + Number(t['edges.' + name] ?? 0); const identity = (graph: any) => graph?.revision ?? `working ${String(graph?.sourceFingerprint ?? '').slice(0, 12)}`; return `<div class="card" style="margin-top:13px"><h3>${esc(item.baseRef)} → ${esc(item.ref)}</h3><p class="muted">${esc(identity(item.detail?.base))} → ${esc(identity(item.detail?.head))}${item.detail?.analyzerChanged ? ' · Different analyzers; rebuild targets' : ''}</p><div class="metric-grid">${metric('added', count('added'))}${metric('removed', count('removed'))}${metric('changed', count('changed'))}${metric('moved', count('moved'))}${metric('analysis added', count('analysisAdded'))}${metric('analysis removed', count('analysisRemoved'))}${metric('analysis changed', count('analysisChanged'))}${metric('ambiguous additions', count('ambiguousAdded'))}${metric('ambiguous removals', count('ambiguousRemoved'))}${metric('provenance', count('provenanceChanged'))}</div><button class="primary" data-change-base="${esc(item.baseRef)}" data-change-head="${esc(item.ref)}">Inspect this pair</button></div>`; }).join('')}`;
         for (const button of Array.from(target.querySelectorAll<HTMLButtonElement>('[data-change-base]'))) button.addEventListener('click', () => {
-          (document.getElementById('change-base') as HTMLInputElement).value = button.dataset.changeBase ?? '';
-          (document.getElementById('change-head') as HTMLInputElement).value = button.dataset.changeHead ?? '';
+          (viewerElement('change-base') as HTMLInputElement).value = button.dataset.changeBase ?? '';
+          (viewerElement('change-head') as HTMLInputElement).value = button.dataset.changeHead ?? '';
           offset = 0; void run();
         });
       }
     } catch (error) { if (request === requestNumber) target.innerHTML = `<div class="card"><h3>Comparison failed</h3><p class="status-bad">${esc(error instanceof Error ? error.message : String(error))}</p></div>`; }
   };
-  (document.getElementById('compare-revisions') as HTMLButtonElement).addEventListener('click', () => { offset = 0; void run(); });
-  document.getElementById('compare-three')?.addEventListener('click', () => { offset = 0; void runAll(); });
+  (viewerElement('compare-revisions') as HTMLButtonElement).addEventListener('click', () => { offset = 0; void run(); });
+  viewerElement('compare-three')?.addEventListener('click', () => { offset = 0; void runAll(); });
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
     if (!sectionIsCurrent(epoch, 'changes')) return;
     accountComparisonTargets(targets.targets ?? [], 'change-base', 'change-head');
-    const target = document.getElementById('change-result'); if (target) target.textContent = 'Choose a saved graph from this project to compare with the primary.';
+    const target = viewerElement('change-result'); if (target) target.textContent = 'Choose a saved graph from this project to compare with the primary.';
   } else if (viewerConfig.local) await runAll(); else await run();
 }
 
@@ -1302,11 +1314,11 @@ async function renderLocal(epoch: number): Promise<void> {
   if (installation) {
     const heapSettings = document.createElement('div');
     heapSettings.innerHTML = `${field('Graph worker heap in MiB (blank uses Node default)', 'local-worker-heap', settings.graphWorkerHeapMB ?? '')}${field('SCIP producer heap in MiB (blank uses Node default)', 'local-scip-heap', settings.scipHeapMB ?? '')}`;
-    installation.insertBefore(heapSettings, document.getElementById('local-save'));
+    installation.insertBefore(heapSettings, viewerElement('local-save'));
   }
-  const value = (id: string) => (document.getElementById(id) as HTMLInputElement).value;
+  const value = (id: string) => (viewerElement(id) as HTMLInputElement).value;
   const show = (data: any) => {
-    const history = document.getElementById('local-history');
+    const history = viewerElement('local-history');
     if (history) {
       const selectedGraphId = history.querySelector('select')?.value ?? viewerConfig.graphId;
       history.replaceChildren();
@@ -1346,7 +1358,7 @@ async function renderLocal(epoch: number): Promise<void> {
         }
       }
     }
-    const target = document.getElementById('local-job');
+    const target = viewerElement('local-job');
     if (target) target.textContent = data.job ? `${data.job.action}: ${data.job.state}${data.job.progress ? ` — ${data.job.progress.stage}${data.job.progress.total !== undefined ? ` (${data.job.progress.completed}/${data.job.progress.total} files)` : ''}` : ''}${data.job.output ? `\n${data.job.output}` : ''}` : 'No operation running.';
   };
   show(state);
@@ -1363,15 +1375,15 @@ async function renderLocal(epoch: number): Promise<void> {
   const poll = async () => {
     if (!sectionIsCurrent(epoch, 'local')) return;
     try { const current = await getJson('/workbench/local', new URLSearchParams()); show(current); if (current.job?.state === 'running') window.setTimeout(() => void poll(), 2000); }
-    catch (error) { const target = document.getElementById('local-job'); if (target) target.textContent = String(error); }
+    catch (error) { const target = viewerElement('local-job'); if (target) target.textContent = String(error); }
   };
-  (document.getElementById('local-save') as HTMLButtonElement).addEventListener('click', async () => {
+  (viewerElement('local-save') as HTMLButtonElement).addEventListener('click', async () => {
     try { await postJson('/workbench/local', { action: 'settings', repoPath: value('local-repo'), dataDir: value('local-data'), scratchDir: value('local-scratch'), backupDir: value('local-backup'), retain: Number(value('local-retain')), cacheSize: Number(value('local-cache')), port: Number(value('local-port')), graphWorkerHeapMB: value('local-worker-heap') || null, scipHeapMB: value('local-scip-heap') || null }); await poll(); }
-    catch (error) { const target = document.getElementById('local-job'); if (target) target.textContent = String(error); }
+    catch (error) { const target = viewerElement('local-job'); if (target) target.textContent = String(error); }
   });
   for (const button of Array.from(content.querySelectorAll<HTMLButtonElement>('[data-local-action]'))) button.addEventListener('click', async () => {
     try { await postJson('/workbench/local', { action: button.dataset.localAction, ref: value('local-ref'), target: value('local-target'), backupDir: value('local-backup') }); await poll(); }
-    catch (error) { const target = document.getElementById('local-job'); if (target) target.textContent = String(error); }
+    catch (error) { const target = viewerElement('local-job'); if (target) target.textContent = String(error); }
   });
   if (state.job?.state === 'running') window.setTimeout(() => void poll(), 2000);
 }
@@ -1383,7 +1395,7 @@ async function activateSection(next: Section, queryPrefill = ''): Promise<void> 
   for (const button of navButtons) button.classList.toggle('active', button.dataset.section === section);
   stopGraphLayout(); graphResizeObserver?.disconnect(); graphResizeObserver = null;
   renderer?.kill(); renderer = null;
-  if (!document.getElementById('question-dock')) queryPanel.remove();
+  if (!viewerElement('question-dock')) queryPanel.remove();
   content.replaceChildren();
   try {
     if (section === 'overview') await renderOverview(epoch);
@@ -1402,14 +1414,19 @@ async function activateSection(next: Section, queryPrefill = ''): Promise<void> 
 }
 
 // Account Workbench keeps source navigation and graph investigation in the same surface.
-if (document.getElementById('question-dock')) {
+if (viewerElement('question-dock')) {
   const inspector = document.querySelector<HTMLElement>('.inspector')!;
-  const dock = document.getElementById('question-dock')!, shell = document.querySelector<HTMLElement>('.shell')!;
+  const dock = viewerElement('question-dock')!, shell = document.querySelector<HTMLElement>('.shell')!;
   let layoutReady = false, lastLayout = '', layoutTimer: number | undefined;
   let dockApi: DockviewApi;
   const documentKinds = new Map<string, boolean>();
+  const fileOwners = new Map<string, string>();
+  const sharedPanes = new Map<string, HTMLElement>();
+  const sharedPaneStyles = new Map<string, string>();
+  let lastGraphPanelId = '';
   const compactMedia = window.matchMedia('(max-width: 720px)');
   let compact = compactMedia.matches;
+  let wideGroups: { ids: string[]; active: string | undefined; x: number; y: number; width: number; height: number }[] = [];
   const layouts: { compact?: ReturnType<DockviewApi['toJSON']>; wide?: ReturnType<DockviewApi['toJSON']>; shell?: ReturnType<DockviewApi['toJSON']> } = {};
   let graphLayouts: Record<string, unknown> = {};
   const layoutKey = () => viewerConfig.shellOnly ? 'shell' : compact ? 'compact' : 'wide';
@@ -1417,7 +1434,7 @@ if (document.getElementById('question-dock')) {
   const persistentLayout = (layout: ReturnType<DockviewApi['toJSON']>) => {
     if (!viewerConfig.shellOnly) return layout;
     const copy = structuredClone(layout) as any;
-    const removed = new Set(Object.keys(copy.panels ?? {}).filter(id => id.startsWith('document:')));
+    const removed = new Set(Object.keys(copy.panels ?? {}).filter(id => id.startsWith('document:') || id.startsWith('file:') || id.startsWith('pane:')));
     for (const id of removed) delete copy.panels[id];
     const prune = (node: any): any => {
       if (!node) return null;
@@ -1485,7 +1502,7 @@ if (document.getElementById('question-dock')) {
     .di-layout-menu{position:absolute;z-index:21;top:100%;left:10px;display:grid;gap:6px;min-width:180px;padding:10px;background:#101b29;border:1px solid #334963;border-radius:6px;box-shadow:0 8px 24px #0008}
     .di-layout-toolbar button,.di-source-pane .inspector-tabs button{font-size:12px;color:#dbe7f6;background:#14243a;border:1px solid #334963;border-radius:5px;padding:6px 9px;cursor:pointer}
     .di-layout-toolbar details{position:relative;color:#dbe7f6;font-size:12px}.di-layout-toolbar summary{cursor:pointer;padding:6px 9px;border:1px solid #334963;border-radius:5px;background:#14243a}
-    .di-move-controls{position:absolute;z-index:20;right:0;min-width:220px;display:grid;gap:8px;padding:12px;background:#101b29;border:1px solid #334963;border-radius:6px;box-shadow:0 8px 24px #0008}
+    .di-move-controls{position:absolute;z-index:20;left:0;min-width:220px;display:grid;gap:8px;padding:12px;background:#101b29;border:1px solid #334963;border-radius:6px;box-shadow:0 8px 24px #0008}
     .di-move-controls label{display:grid;gap:4px}.di-move-controls select{background:#0d1624;color:#edf4ff;border:1px solid #334963;border-radius:5px;padding:6px}
     .di-source-pane button[aria-current="true"]{border-color:#75d6f5;background:#1b3850}
   `; document.head.append(style);
@@ -1497,7 +1514,7 @@ if (document.getElementById('question-dock')) {
     }
     for (const [label, attribute] of [['Settings', 'data-graph-settings'], ['Build snapshot', 'data-build-graph']] as const) {
       const control = document.createElement('button'); control.type = 'button'; control.textContent = label;
-      control.onclick = () => { try { const list = parent.document.getElementById('graphs') ?? document.getElementById('graphs'); const matching = Array.from(list?.querySelectorAll<HTMLButtonElement>(`[${attribute}]`) ?? []).find(item => item.getAttribute(attribute) === viewerConfig.accountGraphId); matching?.click(); } catch { /* The account shell owns graph settings and build actions. */ } };
+      control.onclick = () => { try { const list = parent.document.getElementById('graphs') ?? viewerElement('graphs'); const matching = Array.from(list?.querySelectorAll<HTMLButtonElement>(`[${attribute}]`) ?? []).find(item => item.getAttribute(attribute) === viewerConfig.accountGraphId); matching?.click(); } catch { /* The account shell owns graph settings and build actions. */ } };
       actions.append(control);
     }
     graphPane.prepend(actions);
@@ -1505,6 +1522,7 @@ if (document.getElementById('question-dock')) {
   const parkedPanels = document.createElement('div'); parkedPanels.hidden = true;
   shell.replaceChildren(navigation, host, parkedPanels);
   const panes: Record<string, HTMLElement> = { graph: graphPane, questions: dock, inspector, files: filesPane, source: sourcePane };
+  if (viewerConfig.graphDocument) window.__DI_SHARED_PANES__ = { questions: dock, inspector, files: filesPane };
   if (parent !== window && !viewerConfig.graphDocument) {
     try {
       for (const [id, elementId] of [['graphs', 'graphs-panel'], ['activity', 'activity-panel'], ['home', 'workbench-home'], ['setup', 'graph-setup']] as const) {
@@ -1514,6 +1532,18 @@ if (document.getElementById('question-dock')) {
   }
 
   dockApi = createDockview(host, { createComponent: ({ name }) => {
+    if (name === 'shared-graph-pane') {
+      const wrapper = document.createElement('div'); wrapper.style.cssText = 'height:100%;width:100%;min-width:0;min-height:0;overflow:auto';
+      const shadow = wrapper.attachShadow({ mode: 'open' });
+      const styles = document.createElement('style');
+      const surface = document.createElement('div'); surface.className = 'di-dockview'; surface.style.cssText = 'height:100%;width:100%;min-width:0;min-height:0';
+      shadow.append(styles, surface);
+      return { element: wrapper, init: ({ params }) => {
+        const key = typeof params.key === 'string' ? params.key : '';
+        styles.textContent = sharedPaneStyles.get(key) ?? '';
+        const pane = sharedPanes.get(key); if (pane) surface.append(pane);
+      }, dispose: () => { for (const child of Array.from(surface.children)) parkedPanels.append(child); } };
+    }
     if (name === 'graph-document') {
       const element = document.createElement('iframe'); element.className = 'di-graph-document';
       element.style.cssText = 'border:0;width:100%;height:100%;display:block;background:#090f18';
@@ -1553,11 +1583,18 @@ if (document.getElementById('question-dock')) {
           const file = typeof params.file === 'string' ? params.file : '';
           const graphId = typeof params.graphId === 'string' ? params.graphId : viewerConfig.graphId;
           const revision = typeof params.revision === 'string' ? params.revision : undefined;
+          const accountGraphId = typeof params.accountGraphId === 'string' ? params.accountGraphId : undefined;
+          const snapshotGraphId = typeof params.snapshotGraphId === 'string' ? params.snapshotGraphId : undefined;
           if (!file) { status.textContent = 'Source file is unavailable.'; return; }
+          if (viewerConfig.shellOnly && (!accountGraphId || !snapshotGraphId || !graphId)) { status.textContent = 'The source snapshot context is unavailable. Reopen the file from its graph.'; return; }
           const load = async () => {
             status.textContent = 'Loading ' + file + '…';
             try {
-              const result = await getJson('/workbench/source', new URLSearchParams({ file, ...(graphId ? { graphId } : {}) }), message => { if (!disposed) status.textContent = `${file}: ${message}`; });
+              const progress = (message: string) => { if (!disposed) status.textContent = `${file}: ${message}`; };
+              const query = new URLSearchParams({ file, ...(graphId ? { graphId } : {}) });
+              const result = viewerConfig.shellOnly
+                ? await accountInvestigation({ path: '/workbench/source', method: 'GET', query: query.toString() }, progress, undefined, { accountGraphId: accountGraphId!, snapshotGraphId: snapshotGraphId! })
+                : await getJson('/workbench/source', query, progress);
               if (disposed) return;
               if (result.file !== file || (graphId && result.graphId !== graphId) || (revision && result.revision !== revision)) throw new Error('Source identity does not match the selected file and graph. Reopen the graph and try again.');
               status.textContent = `${result.file} · ${result.revision ? 'revision ' + result.revision : 'working source snapshot'} · Read only`;
@@ -1597,6 +1634,24 @@ if (document.getElementById('question-dock')) {
       else panel.group.api.setSize({ width: savedSize ?? (id === 'source' ? sourceWidth : 280) });
     });
   };
+  const showSharedPane = (graphId: string, kind: 'files' | 'inspector' | 'questions', activate = true) => {
+    const key = 'pane:' + graphId + ':' + kind, pane = sharedPanes.get(key), graph = dockApi.getPanel('document:' + graphId);
+    if (!pane || !graph) return;
+    const existing = dockApi.getPanel(key);
+    if (existing) { if (activate) existing.api.setActive(); return; }
+    const graphName = graph.title || 'Graph';
+    const label = kind === 'files' ? 'File Tree' : kind === 'inspector' ? 'Inspector' : 'Questions';
+    const library = dockApi.getPanel('graphs');
+    const sameKind = dockApi.panels.find(item => item.id.startsWith('pane:') && item.id.endsWith(':' + kind));
+    const anchor = sameKind ?? (kind === 'files' && library ? library : graph);
+    const direction = compact || sameKind || (kind === 'files' && library) ? 'within' : kind === 'questions' ? 'below' : kind === 'inspector' ? 'right' : 'left';
+    const panel = dockApi.addPanel({ id: key, component: 'shared-graph-pane', title: label + ' · ' + graphName, renderer: 'always', params: { key }, position: { referencePanel: anchor.id, direction } });
+    if (kind === 'files') {
+      const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.dataset.documentPanel === 'document:' + graphId);
+      frame?.contentWindow?.postMessage({ type: 'di-load-shared-files' }, location.origin);
+    }
+    if (activate) panel.api.setActive();
+  };
   const resetLayout = () => {
     const documents = viewerConfig.shellOnly ? dockApi.panels.filter(panel => panel.id.startsWith('document:')) : [];
     if (documents.length) {
@@ -1606,24 +1661,29 @@ if (document.getElementById('question-dock')) {
         try { frame.contentWindow?.__DI_GRAPH_LAYOUT__?.reset(); } catch { /* A graph may still be loading. */ }
       }
       const anchor = documents[0]!;
-      for (const panel of documents.slice(1)) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
+      for (const panel of dockApi.panels.filter(item => item.id !== anchor.id && (item.id.startsWith('document:') || item.id.startsWith('file:')))) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
       if (panes.home) { addPanel('home'); const home = dockApi.getPanel('home'); if (home && home.group !== anchor.group) home.api.moveTo({ group: anchor.group, position: 'center' }); }
       if (panes.graphs) { addPanel('graphs'); const library = dockApi.getPanel('graphs'); if (library) library.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'left' }); }
+      for (const kind of ['files', 'inspector', 'questions'] as const) {
+        const keys = [...sharedPanes.keys()].filter(key => key.endsWith(':' + kind));
+        for (const key of keys) { const graphId = key.slice(5, -(kind.length + 1)); showSharedPane(graphId, kind, false); }
+        const panels = keys.map(key => dockApi.getPanel(key)).filter((panel): panel is NonNullable<typeof panel> => Boolean(panel));
+        const reference = kind === 'files' ? dockApi.getPanel('graphs') ?? anchor : anchor;
+        const first = panels[0];
+        if (first && (first.group !== reference.group || (kind !== 'files' && !compact))) first.api.moveTo({ group: reference.group, position: kind === 'files' || compact ? 'center' : kind === 'inspector' ? 'right' : 'bottom' });
+        if (first) for (const panel of panels.slice(1)) if (panel.group !== first.group) panel.api.moveTo({ group: first.group, position: 'center' });
+      }
       dockApi.getPanel('activity')?.api.close(); anchor.api.setActive(); return;
     }
     if (viewerConfig.graphDocument && dockApi.getPanel('graph')) {
-      const active = dockApi.activePanel?.id, graph = dockApi.getPanel('graph')!;
-      for (const panel of dockApi.panels.filter(item => item.id.startsWith('file:'))) if (panel.group !== graph.group) panel.api.moveTo({ group: graph.group, position: 'center' });
-      addPanel('questions'); dockApi.getPanel('questions')?.api.moveTo({ group: graph.group, position: 'bottom' });
-      addPanel('inspector'); dockApi.getPanel('inspector')?.api.moveTo({ group: graph.group, position: 'right' });
-      addPanel('files'); dockApi.getPanel('files')?.api.moveTo({ group: graph.group, position: compact ? 'center' : 'left' });
-      (active && dockApi.getPanel(active) ? dockApi.getPanel(active) : graph)?.api.setActive(); return;
+      dockApi.getPanel('graph')?.api.setActive(); return;
     }
     dockApi.clear();
     if (viewerConfig.shellOnly && panes.home) { addPanel('home'); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left'); dockApi.getPanel('home')?.api.setActive(); }
-    else { addPanel('graph'); addPanel('questions'); addPanel('inspector'); if (panes.graphs) { addPanel('graphs'); addPanel('files', 'within'); dockApi.getPanel('graphs')?.api.setActive(); } else if (viewerConfig.graphDocument) addPanel('files', 'left'); dockApi.getPanel('graph')?.api.setActive(); }
+    else if (viewerConfig.graphDocument) addPanel('graph');
+    else { addPanel('graph'); addPanel('questions'); addPanel('inspector'); if (panes.graphs) { addPanel('graphs'); addPanel('files', 'within'); dockApi.getPanel('graphs')?.api.setActive(); } dockApi.getPanel('graph')?.api.setActive(); }
   };
-  document.addEventListener('di-show-questions', () => addPanel('questions'));
+  document.addEventListener('di-show-questions', () => { if (viewerConfig.graphDocument) parent.postMessage({ type: 'di-show-shared-pane', kind: 'questions' }, location.origin); else addPanel('questions'); });
   resetLayout();
   const layoutControls = document.createElement('details'); layoutControls.className = 'di-layout-toolbar';
   if (viewerConfig.graphDocument) layoutControls.hidden = true;
@@ -1634,13 +1694,14 @@ if (document.getElementById('question-dock')) {
     const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.onclick = () => { action(); layoutControls.open = false; }; layoutMenu.append(button);
   }
   const activeGraphLayout = () => {
-    const panelId = dockApi.activePanel?.id;
+    const activeId = dockApi.activePanel?.id ?? '';
+    const panelId = activeId.startsWith('document:') ? activeId : fileOwners.get(activeId) ?? lastGraphPanelId;
     const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.dataset.documentPanel === panelId);
     try { return frame?.contentWindow?.__DI_GRAPH_LAYOUT__; } catch { return undefined; }
   };
-  if (viewerConfig.shellOnly) for (const [label, id] of [['Graph', 'graph'], ['File Tree', 'files'], ['Inspector', 'inspector'], ['Questions', 'questions']] as const) {
+  if (viewerConfig.shellOnly) for (const [label, id] of [['File Tree', 'files'], ['Inspector', 'inspector'], ['Questions', 'questions']] as const) {
     const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
-    button.onclick = () => { activeGraphLayout()?.show(id); layoutControls.open = false; }; layoutMenu.append(button);
+    button.onclick = () => { const active = dockApi.activePanel?.id ?? ''; const owner = active.startsWith('document:') ? active : fileOwners.get(active) ?? lastGraphPanelId; if (owner.startsWith('document:')) showSharedPane(owner.slice(9), id); layoutControls.open = false; }; layoutMenu.append(button);
   }
   if (viewerConfig.graphDocument) window.__DI_GRAPH_LAYOUT__ = {
     list: () => dockApi.panels.map(panel => ({ id: panel.id, title: panel.title || panel.id })),
@@ -1659,9 +1720,6 @@ if (document.getElementById('question-dock')) {
     for (const panel of dockApi.panels) {
       const label = panel.title || panel.id;
       moving.add(new Option(label, panel.id)); destination.add(new Option(label, panel.id));
-    }
-    for (const panel of activeGraphLayout()?.list() ?? []) {
-      moving.add(new Option('Graph: ' + panel.title, 'inner:' + panel.id)); destination.add(new Option('Graph: ' + panel.title, 'inner:' + panel.id));
     }
     if (dockApi.getPanel(current)) moving.value = current;
     if (dockApi.getPanel(target)) destination.value = target;
@@ -1692,6 +1750,37 @@ if (document.getElementById('question-dock')) {
   });
   window.addEventListener('message', event => {
     if (event.origin !== location.origin) return;
+    if (viewerConfig.shellOnly && event.data?.type === 'di-register-shared-panes') {
+      const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.contentWindow === event.source);
+      const config = frame?.contentWindow?.__DEVINT_VIEWER__, owned = frame?.contentWindow?.__DI_SHARED_PANES__;
+      const graphId = config?.accountGraphId;
+      if (!frame || !graphId || frame.dataset.documentPanel !== 'document:' + graphId || !owned) return;
+      const css = Array.from(frame.contentDocument?.head.querySelectorAll('style') ?? []).map(style => style.textContent ?? '').join('\n');
+      for (const kind of ['files', 'inspector', 'questions'] as const) if (owned[kind]) { const key = 'pane:' + graphId + ':' + kind; sharedPanes.set(key, owned[kind]!); sharedPaneStyles.set(key, css); }
+      showSharedPane(graphId, 'files', false); showSharedPane(graphId, 'inspector', false); showSharedPane(graphId, 'questions', false);
+      dockApi.getPanel('graphs')?.api.setActive();
+      dockApi.getPanel('document:' + graphId)?.api.setActive(); return;
+    }
+    if (viewerConfig.shellOnly && event.data?.type === 'di-show-shared-pane') {
+      const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.contentWindow === event.source);
+      const graphId = frame?.contentWindow?.__DEVINT_VIEWER__?.accountGraphId, kind = event.data.kind;
+      if (frame && graphId && frame.dataset.documentPanel === 'document:' + graphId && (kind === 'files' || kind === 'inspector' || kind === 'questions')) showSharedPane(graphId, kind);
+      return;
+    }
+    if (viewerConfig.shellOnly && event.data?.type === 'di-open-shared-file') {
+      const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.contentWindow === event.source);
+      const config = frame?.contentWindow?.__DEVINT_VIEWER__;
+      const { file, graphId, revision } = event.data;
+      if (!frame || !config?.accountGraphId || !config.graphId || typeof file !== 'string' || !file || typeof graphId !== 'string' || !graphId) return;
+      if (frame.dataset.documentPanel !== 'document:' + config.accountGraphId) return;
+      const id = 'file:' + encodeURIComponent(config.accountGraphId) + ':' + encodeURIComponent(graphId) + ':' + encodeURIComponent(file);
+      fileOwners.set(id, 'document:' + config.accountGraphId);
+      const existing = dockApi.getPanel(id);
+      if (existing) { existing.api.setActive(); return; }
+      const anchor = dockApi.getPanel('document:' + config.accountGraphId);
+      const panel = dockApi.addPanel({ id, component: 'source-file', title: `${file.split('/').pop() || file} · ${graphId.slice(0, 8)}`, renderer: 'always', params: { file, graphId, revision: typeof revision === 'string' ? revision : undefined, accountGraphId: config.accountGraphId, snapshotGraphId: config.graphId }, ...(anchor ? { position: { referencePanel: anchor.id, direction: 'within' } } : {}) });
+      panel.api.setActive(); return;
+    }
     if (viewerConfig.shellOnly && event.data?.type === 'di-graph-layout') {
       const graphId = event.data.graphId;
       const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.contentWindow === event.source && item.dataset.documentPanel === 'document:' + graphId);
@@ -1699,6 +1788,7 @@ if (document.getElementById('question-dock')) {
       return;
     }
     if (event.source !== parent) return;
+    if (viewerConfig.graphDocument && event.data?.type === 'di-load-shared-files') { document.dispatchEvent(new Event('di-load-files')); return; }
     if (viewerConfig.shellOnly && event.data?.type === 'di-close-graph-document' && typeof event.data.graphId === 'string') {
       dockApi.getPanel('document:' + event.data.graphId)?.api.close(); return;
     }
@@ -1721,8 +1811,8 @@ if (document.getElementById('question-dock')) {
     const differentGraph = !viewerConfig.shellOnly && layoutGraphIdentity !== (viewerConfig.accountGraphId || viewerConfig.graphId || '');
     if (savedLayouts && typeof savedLayouts === 'object') { layouts.compact = savedLayouts.compact; layouts.wide = savedLayouts.wide; layouts.shell = savedLayouts.shell; }
     const saved = layouts[layoutKey()];
-    if (saved && !JSON.stringify(saved).includes('graph-document') && !JSON.stringify(saved).includes('graph-setup-document')) { try { dockApi.fromJSON(saved); } catch { resetLayout(); } }
-    else if (!savedLayouts && event.data.layout && typeof event.data.layout === 'object' && ('inspectorSide' in event.data.layout || 'questionPosition' in event.data.layout)) {
+    if (!viewerConfig.graphDocument && saved && !JSON.stringify(saved).includes('graph-document') && !JSON.stringify(saved).includes('graph-setup-document')) { try { dockApi.fromJSON(saved); } catch { resetLayout(); } }
+    else if (!viewerConfig.graphDocument && !savedLayouts && event.data.layout && typeof event.data.layout === 'object' && ('inspectorSide' in event.data.layout || 'questionPosition' in event.data.layout)) {
       const legacy = event.data.layout;
       dockApi.clear(); addPanel('graph');
       addPanel('questions', legacy.questionPosition === 'top' ? 'above' : 'below', legacy.questionHeight);
@@ -1744,11 +1834,30 @@ if (document.getElementById('question-dock')) {
   compactMedia.addEventListener('change', event => {
     if (!layouts[layoutKey()]) layouts[layoutKey()] = dockApi.toJSON();
     if (viewerConfig.shellOnly && dockApi.panels.some(panel => panel.id.startsWith('document:'))) {
-      compact = event.matches;
       const anchor = dockApi.panels.find(panel => panel.id.startsWith('document:'));
-      const library = dockApi.getPanel('graphs');
-      if (anchor && library) library.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'left' });
-      anchor?.api.setActive(); saveLayout(); return;
+      const selected = dockApi.activePanel?.id;
+      if (anchor && event.matches) {
+        wideGroups = dockApi.groups.map(group => {
+          const rect = group.model.tabsListElement.getBoundingClientRect();
+          return { ids: group.panels.map(panel => panel.id), active: group.activePanel?.id, x: rect.x, y: rect.y, width: group.width, height: group.height };
+        });
+        for (const panel of [...dockApi.panels]) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
+      } else if (anchor && wideGroups.length) {
+        const base = wideGroups.find(group => group.ids.includes(anchor.id));
+        if (base) for (const saved of wideGroups.filter(group => group !== base)) {
+          const first = saved.ids.map(id => dockApi.getPanel(id)).find(Boolean);
+          if (!first) continue;
+          const dx = saved.x + saved.width / 2 - (base.x + base.width / 2);
+          const dy = saved.y + saved.height / 2 - (base.y + base.height / 2);
+          first.api.moveTo({ group: anchor.group, position: Math.abs(dx) >= Math.abs(dy) ? dx < 0 ? 'left' : 'right' : dy < 0 ? 'top' : 'bottom' });
+          for (const id of saved.ids) { const panel = dockApi.getPanel(id); if (panel && panel.group !== first.group) panel.api.moveTo({ group: first.group, position: 'center' }); }
+        }
+        for (const saved of wideGroups) if (saved.active) dockApi.getPanel(saved.active)?.api.setActive();
+        wideGroups = [];
+      }
+      compact = event.matches;
+      if (selected) dockApi.getPanel(selected)?.api.setActive();
+      saveLayout(); return;
     }
     compact = event.matches; layoutReady = false;
     const saved = layouts[layoutKey()];
@@ -1760,13 +1869,39 @@ if (document.getElementById('question-dock')) {
   });
   dockApi.onDidRemovePanel(panel => { queueMicrotask(() => {
     if (panel.id.startsWith('document:') && !dockApi.getPanel(panel.id)) documentKinds.delete(panel.id);
+    if (panel.id.startsWith('file:') && !dockApi.getPanel(panel.id)) fileOwners.delete(panel.id);
+    if (panel.id.startsWith('document:') && !dockApi.getPanel(panel.id)) {
+      const prefix = 'pane:' + panel.id.slice(9) + ':';
+      for (const [key, pane] of sharedPanes) if (key.startsWith(prefix)) { dockApi.getPanel(key)?.api.close(); pane.remove(); sharedPanes.delete(key); sharedPaneStyles.delete(key); }
+    }
     if (dockApi.getPanel(panel.id) || !panes[panel.id]) return;
     parkedPanels.append(panes[panel.id]!);
   }); });
+  let synchronizingGraph = false;
+  dockApi.onDidActivePanelChange(event => {
+    if (synchronizingGraph) return;
+    const id = event.panel?.id ?? '';
+    if (id.startsWith('document:')) {
+      lastGraphPanelId = id;
+      const graphId = id.slice(9); synchronizingGraph = true;
+      try {
+        for (const kind of ['files', 'inspector', 'questions']) {
+          const panel = dockApi.getPanel('pane:' + graphId + ':' + kind);
+          if (kind === 'files' && dockApi.getPanel('graphs')?.group.activePanel?.id === 'graphs') continue;
+          if (panel && panel.group !== event.panel?.group) panel.api.setActive();
+        }
+        event.panel?.api.setActive();
+      } finally { synchronizingGraph = false; }
+    } else if (id.startsWith('pane:')) lastGraphPanelId = 'document:' + id.slice(5, id.lastIndexOf(':'));
+  });
   const showGraph = () => { addPanel('graph'); window.dispatchEvent(new Event('resize')); };
   for (const button of navButtons) button.addEventListener('click', showGraph);
   const openFile = async (file: string, graphId = viewerConfig.graphId, revision?: string) => {
     if (!revision && graphId === viewerConfig.graphId) revision = viewerConfig.revision ?? undefined;
+    if (viewerConfig.graphDocument && graphId) {
+      parent.postMessage({ type: 'di-open-shared-file', file, graphId, revision }, location.origin);
+      return;
+    }
     const id = 'file:' + encodeURIComponent(graphId ?? '') + ':' + encodeURIComponent(file), existing = dockApi.getPanel(id);
     if (existing) { existing.api.setActive(); return; }
     addPanel('graph');
@@ -1803,6 +1938,7 @@ if (document.getElementById('question-dock')) {
   };
   document.addEventListener('di-load-files', () => void loadFiles());
   if (dockApi.getPanel('files')) void loadFiles();
+  if (viewerConfig.graphDocument) parent.postMessage({ type: 'di-register-shared-panes' }, location.origin);
 }
 
 for (const button of navButtons) button.addEventListener('click', () => void activateSection(button.dataset.section as Section));
@@ -1812,7 +1948,7 @@ globalForm.addEventListener('submit', event => { event.preventDefault(); const v
 document.addEventListener('keydown', event => { if (event.key === '/' && document.activeElement?.tagName !== 'INPUT' && document.activeElement?.tagName !== 'TEXTAREA' && !(event.target instanceof Element && event.target.closest('.cm-editor'))) { event.preventDefault(); globalInput.focus(); } });
 
 if (viewerConfig.machineBuild) {
-  const status = document.getElementById('machine-build-status');
+  const status = viewerElement('machine-build-status');
   let awaitingGraph = false;
   const pollBuild = async (): Promise<void> => {
     if (!status) return;
