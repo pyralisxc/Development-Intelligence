@@ -3,7 +3,7 @@ import { graphFamilyMemberships } from './graphFamilies.js';
 import winkNLP from 'wink-nlp';
 import model from 'wink-eng-lite-web-model';
 import type { GraphFamilyMembership, GraphNode, IntelligenceGraph } from '../types.js';
-import { availableRelationshipContracts, BEHAVIOR_PATH_RELATIONS } from './graphKnowledge.js';
+import { availableRelationshipContracts, BEHAVIOR_PATH_RELATIONS, isCallEffectKind } from './graphKnowledge.js';
 import { isWrittenTestSource } from './independentSourceVerification.js';
 import { SOURCE_ANALYSIS_SUPPORT } from './analyzers/index.js';
 import { indexedBindingGraph, indexedIncidentEdges, indexedNodeTags, indexedRecords, indexedTextCandidates, isIndexedPlanningView, isIndexedSelectedView, openIndexedFamilyAccess } from './localGraphIndex.js';
@@ -182,7 +182,7 @@ function containsName(question: string, name: string, caseSensitive = false): bo
 
 export const GRAPH_SUBJECT_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'type', 'declaration', 'file', 'route', 'api', 'feature', 'capability', 'surface', 'ui-element', 'dom-interaction', 'interaction-handler', 'provider', 'mcp-tool', 'tool-registration', 'rpc-call', 'http-call', 'sql-function', 'sql-procedure', 'call-reference', 'variable-reference', 'parameter', 'argument', 'source-binding']);
 
-type ActionFactMatch = { subjectId: string; factId: string; line: number | null; actionGroups: number[]; objectGroups: number[]; language?: { requested: string; word: string; relation: 'literal' | 'synonym' | 'hypernym'; sense?: string | number; relatedSense?: string | number; siteId: string; declarationId: string; sourceEdgeId: string; signatureEdgeId: string } };
+type ActionFactMatch = { subjectId: string; factId: string; line: number | null; actionGroups: number[]; objectGroups: number[]; callSiteId?: string; sourceCallEdgeId?: string; occurrenceEdgeId?: string; targetId?: string; bindingEdgeId?: string; language?: { requested: string; word: string; relation: 'literal' | 'synonym' | 'hypernym'; sense?: string | number; relatedSense?: string | number; siteId: string; declarationId: string; sourceEdgeId: string; signatureEdgeId: string } };
 type SubjectSelection = { targetRefinementCandidates: number; actionFacts: Map<string, ActionFactMatch[]>; subjects: GraphNode[]; excludedWeakerMatches: number; matchedTermGroups: Map<string, number>; matchedGroupIndexes: Map<string, number[]>; matchedNameGroups: Map<string, number>; fullyDescribedSubjects: Set<string>; selection: 'repository' | 'scope' | 'exact-name' | 'terms' | 'none' };
 const plannedSelections = new WeakMap<IntelligenceGraph, Map<string, SubjectSelection>>();
 
@@ -314,12 +314,12 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
         if (!terms.some(term => includesTerm(text, term))) continue;
         const { lines } = matchedSourceLines(fact, language.termGroups, includesTerm);
         for (const line of lines) considerGroups(value.functionId, line.groupIndexes);
-        if (fact.kind === 'source-effect' && (fact.value as { kind?: unknown }).kind === 'call' && lines.length) sourceCallFacts.set(fact.id, { owner: value.functionId, lines });
+        if (fact.kind === 'source-effect' && isCallEffectKind((fact.value as { kind?: unknown }).kind) && lines.length) sourceCallFacts.set(fact.id, { owner: value.functionId, lines });
         // A candidate action must occur in the callee of a written source call,
         // not merely in a string, comment or unrelated statement. Pair it with
         // another question concept on that same source line; the recorded call
         // and its owning subject remain the evidence, not the word match.
-        if (fact.kind === 'source-effect' && (fact.value as { kind?: unknown }).kind === 'call' && actionGroups.size && objectGroups.size
+        if (fact.kind === 'source-effect' && isCallEffectKind((fact.value as { kind?: unknown }).kind) && actionGroups.size && objectGroups.size
           && lines.some(line => line.groupIndexes.some(index => actionGroups.has(index))
             && line.groupIndexes.some(index => objectGroups.has(index) && !actionGroups.has(index)))) {
           const structure = (fact.value as { expressionStructure?: unknown }).expressionStructure;
@@ -328,7 +328,7 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
           const stack: Part[] = root ? [root] : [];
           const source = fact.value as { rawStartLine?: unknown; sourceLine?: unknown };
           const startLine = typeof source.rawStartLine === 'number' ? source.rawStartLine : typeof source.sourceLine === 'number' ? source.sourceLine : Number(/:(\d+)(?::|$)/u.exec(fact.locator)?.[1] ?? 0);
-          const callees: Array<{ text: string; line: number | null }> = [];
+          const callees: Array<{ text: string; name: string; line: number | null }> = [];
           while (stack.length) {
             const part = stack.pop()!;
             if (typeof part.kind === 'string' && ['ArrowFunction', 'FunctionExpression', 'FunctionDeclaration', 'MethodDeclaration'].includes(part.kind)) continue;
@@ -338,13 +338,23 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
               while (pending.length) { const current = pending.pop()!; if (typeof current.text === 'string') names.push(current.text); if (Array.isArray(current.children)) pending.push(...current.children as Part[]); }
               const position = typeof children[0].start === 'number' && typeof root?.start === 'number' ? Math.max(0, children[0].start - root.start) : 0;
               const line = startLine ? startLine + (fact.raw ?? '').slice(0, position).split('\n').length - 1 : null;
-              callees.push({ text: words(names.join(' ')), line });
+              callees.push({ text: words(names.join(' ')), name: words(names[0] ?? ''), line });
             }
             stack.push(...children);
           }
           for (const line of lines) {
             const actions = line.groupIndexes.filter(index => actionGroups.has(index)
-              && language.termGroups[index]!.some(term => callees.some(callee => callee.line === line.line && includesTerm(callee.text, words(term)))));
+              && language.termGroups[index]!.some(term => callees.some(callee => {
+                if (callee.line !== line.line || !includesTerm(callee.text, words(term))) return false;
+                // If the callable names a more specific thing after the
+                // requested target, that thing is its object (for example,
+                // building an index is not by itself building the graph).
+                const targetGroups = [...objectGroups].filter(group => language.termGroups[group]!.some(word => includesTerm(callee.name, words(word))));
+                const nameWords = callee.name.trim().split(/\s+/u);
+                const qualifier = nameWords.findIndex(word => ['by', 'for', 'from', 'with', 'using', 'in', 'to'].includes(word));
+                const finalWord = (qualifier < 0 ? nameWords : nameWords.slice(0, qualifier)).at(-1) ?? '';
+                return !targetGroups.length || targetGroups.some(group => language.termGroups[group]!.some(word => includesTerm(finalWord, words(word))));
+              })));
             const objects = line.groupIndexes.filter(index => objectGroups.has(index) && !actionGroups.has(index));
             if (!actions.length || !objects.length) continue;
             const matches = actionFacts.get(value.functionId) ?? [];
@@ -360,6 +370,31 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
       for (const edge of graph.edges) if (edge.kind === 'contains-source-call' && edge.status === 'resolved' && edge.from && edge.to) {
         const source = sourceCallFacts.get(edge.from); if (!source) continue;
         const list = callSources.get(edge.to) ?? []; list.push({ ...source, factId: edge.from, edgeId: edge.id }); callSources.set(edge.to, list);
+      }
+      // Attach the actual call occurrence and uniquely resolved target to a
+      // matched effect when the compiler supplied that handoff. This lets the
+      // graph view follow the same source call named by the answer.
+      const occurrencesBySite = new Map<string, typeof graph.edges>();
+      const bindingsBySite = new Map<string, typeof graph.edges>();
+      for (const edge of graph.edges) {
+        if (edge.status !== 'resolved') continue;
+        const siteId = edge.kind === 'calls-site' ? edge.to : edge.kind === 'resolves_to' ? edge.from : null;
+        if (!siteId || !callSources.has(siteId)) continue;
+        const index = edge.kind === 'calls-site' ? occurrencesBySite : bindingsBySite;
+        const entries = index.get(siteId) ?? []; entries.push(edge); index.set(siteId, entries);
+      }
+      for (const [siteId, sources] of callSources) {
+        const site = byId.get(siteId);
+        if (!site?.name) continue;
+        const occurrence = occurrencesBySite.get(siteId) ?? [];
+        const bindings = (bindingsBySite.get(siteId) ?? []).filter(edge => edge.to);
+        for (const source of sources) for (const match of actionFacts.get(source.owner) ?? []) {
+          if (match.factId !== source.factId || !match.actionGroups.some(index => language.termGroups[index]!.some(term => includesTerm(words(site.name!), words(term))))) continue;
+          match.callSiteId = siteId; match.sourceCallEdgeId = source.edgeId;
+          const owners = occurrence.filter(edge => edge.from === source.owner);
+          if (owners.length === 1) match.occurrenceEdgeId = owners[0]!.id;
+          if (bindings.length === 1) { match.targetId = bindings[0]!.to!; match.bindingEdgeId = bindings[0]!.id; }
+        }
       }
       for (const edge of graph.edges) if (edge.kind === 'has-declared-signature' && edge.status === 'resolved' && edge.from && edge.to) {
         const declaration = byId.get(edge.to);
@@ -436,7 +471,27 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
         const name = words(node.name ?? '');
         const nameGroups = language.termGroups.filter(group => group.some(term => includesTerm(name, words(term)))).length;
         const locator = words(node.locator);
-        const raw = words(node.raw ?? '');
+        // Some producers store a JSON representation of the typed value in
+        // raw. Its owner and source IDs establish identity, not the meaning of
+        // the subject: otherwise a parent name can make every child appear to
+        // match. Keep actual
+        // source text intact and search the meaningful fields of structured
+        // values without treating reference metadata as subject content.
+        const rawValue = node.raw ?? '';
+        let rawContent = rawValue;
+        if (rawValue.startsWith('{') && node.value && typeof node.value === 'object' && !Array.isArray(node.value)) {
+          try {
+            const parsed = JSON.parse(rawValue);
+            const projected = isIndexedPlanningView(graph) && parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+              && ((typeof parsed.owner === 'string' && parsed.owner.startsWith('symbol:'))
+                || (typeof parsed.functionId === 'string' && parsed.functionId.startsWith('symbol:'))
+                || parsed.sourceId === node.sourceId)
+              && Object.entries(node.value).every(([key, value]) => JSON.stringify(parsed[key]) === JSON.stringify(value));
+            if (JSON.stringify(node.value) === rawValue || projected) rawContent = JSON.stringify(parsed, (key, value) =>
+              /^(?:id|owner|functionId|sourceId|sourceSha256|locator)$/iu.test(key) ? undefined : value);
+          } catch { /* Raw source can begin with a brace without being JSON. */ }
+        }
+        const raw = words(rawContent);
         const classification = words([node.kind, ...(node.tags ?? [])].join(' '));
         const descriptionValue = node.value && typeof node.value === 'object'
           ? (node.value as { description?: unknown }).description : undefined;
@@ -498,7 +553,11 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
       const scoredById = new Map(scored.map(item => [item.node.id, item]));
       for (const item of scored) for (const membership of familyOf(item.node)) {
         if (!membership.roles.includes('callback') || membership.id === item.node.id || !scoredById.has(membership.id)) continue;
-        const concepts = new Set([...(matchedGroupIndexes.get(item.node.id) ?? []), ...(matchedGroupIndexes.get(membership.id) ?? [])]);
+        const callbackConcepts = matchedGroupIndexes.get(item.node.id) ?? [];
+        // A parent matching by itself does not make every callback in that
+        // parent another match. The callback must contribute its own terms.
+        if (!callbackConcepts.length) continue;
+        const concepts = new Set([...callbackConcepts, ...(matchedGroupIndexes.get(membership.id) ?? [])]);
         if (concepts.size >= minimum) { callbackOwners.add(membership.id); connectedCallbacks.add(item.node.id); }
       }
       const constrained = intersected.length > 0 || connectedCallbacks.size > 0;
@@ -1072,8 +1131,8 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
       && (fact.matchedKind || (fact.effectKind && requestedEffects.some(effect => fact.effectKind!.split('-').includes(effect)))))
     || fact.externalDeclarations.some(declaration => declaration.matchedGroups.length > 0))
     && (fact.kind === 'source-condition' || (fact.kind === 'source-effect'
-      && ['call', 'write', 'return', 'throw'].includes(fact.effectKind ?? '')
-      && (fact.effectKind !== 'call' || fact.controlContext.length > 0)))).map(fact => fact.id));
+      && (isCallEffectKind(fact.effectKind) || ['write', 'return', 'throw'].includes(fact.effectKind ?? ''))
+      && (!isCallEffectKind(fact.effectKind) || fact.controlContext.length > 0)))).map(fact => fact.id));
   let bindingGraph = indexedBindingGraph(graph, roots);
   if (!bindingGraph) {
     const bindingEdges = new Map<string, typeof graph.edges>();

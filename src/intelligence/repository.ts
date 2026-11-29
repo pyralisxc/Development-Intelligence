@@ -25,7 +25,7 @@ import { positiveIntegerSetting } from './capacity.js';
 import { SourceStageCache } from './sourceStageCache.js';
 
 export const GRAPH_DIRECTORY = '.development-intelligence';
-export const ANALYZER_VERSION = '2.49.0-layered-binding-evidence';
+export const ANALYZER_VERSION = '2.51.0-reconciled-call-effects';
 
 type LanguageProducerInput = { bytes: Uint8Array; fallbackError?: string } | { error: string } | null;
 
@@ -124,8 +124,7 @@ async function addLanguageProducerFacts(root: string, graph: IntelligenceGraph, 
     // identities and deduplicates its own emissions. Sort without creating a
     // second graph-sized map; graph integrity still checks every identity.
     const edges = result.graph.edges.sort((a, b) => a.id.localeCompare(b.id));
-    const fingerprints = graphFingerprints(nodes, edges, graph.evidence);
-    return { ...graph, nodes, edges, ...fingerprints,
+    return { ...graph, nodes, edges,
       graphId: graph.sourceState ? `worktree-${graph.sourceFingerprint}-${stableHash([graph.sourceState.headRevision, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}` : `repo-${graph.repositoryRevision}-${stableHash([graph.sourceFingerprint, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}`,
       producerCoverage: [{ producer: result.index.producer.name,
         state: result.counts.sourceDocumentsSkipped || result.counts.sourceDocumentsNotIndexed || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition ? 'partial' : 'complete',
@@ -2282,26 +2281,30 @@ async function deriveCrossFileAndFrameworkFacts(input: {
 
 function ensureSemanticTargets(nodes: GraphNode[], edges: GraphEdge[]): GraphNode[] {
   const ids = new Set(nodes.map(node => node.id));
-  const additions: GraphNode[] = [];
+  const references = new Map<string, Set<string>>();
   for (const edge of edges) {
     if (edge.layer !== 'semantic' || !edge.to || ids.has(edge.to)) continue;
     const separator = edge.to.indexOf(':');
     if (separator <= 0) continue;
     const kind = edge.to.slice(0, separator);
     if (!SEMANTIC_PREFIXES.has(kind)) continue;
-    additions.push(semanticEntity({
-      id: edge.to,
-      sourceId: 'semantic-reference',
-      kind,
-      locator: edge.to,
-      name: edge.to.slice(separator + 1),
-      value: { id: edge.to, referenced: true },
-      tags: ['referenced'],
-      ...(edge.evidenceIds?.length ? { evidenceIds: edge.evidenceIds } : {}),
-    }));
-    ids.add(edge.to);
+    const evidence = references.get(edge.to) ?? new Set<string>();
+    for (const id of edge.evidenceIds ?? []) evidence.add(id);
+    references.set(edge.to, evidence);
   }
-  return additions;
+  return [...references].map(([id, evidence]) => {
+    const separator = id.indexOf(':');
+    return semanticEntity({
+      id,
+      sourceId: 'semantic-reference',
+      kind: id.slice(0, separator),
+      locator: id,
+      name: id.slice(separator + 1),
+      value: { id, referenced: true },
+      tags: ['referenced'],
+      ...(evidence.size ? { evidenceIds: [...evidence].sort() } : {}),
+    });
+  });
 }
 
 
@@ -2821,26 +2824,16 @@ async function buildPreparedRepositoryGraph(input: {
     ...(warnings.length ? { warnings } : {}),
   };
 
-  input.progress?.({ stage: 'resolving-relationships' });
-  resolveUnityGraph({
-    revision: input.workingTree ? null : input.revision,
-    createdAt,
-    trackedPaths,
-    nodes,
-    edges,
-    evidence,
-    fileNodes,
-  });
-  resolvePolyglotModules({ nodes, edges, fileNodes });
-  resolveGoCallCandidates({ nodes, edges });
-  resolveCSharpReferences({ nodes, edges });
-  resolveUnityReverseUsage({ nodes, edges, fileNodes });
-
+  // Compiler and framework producers contribute source-located facts before
+  // cross-producer relationship resolution. SCIP consumes those identities and
+  // compiler edges; its own symbols and occurrences then participate in the
+  // same final graph reconciliation.
+  input.progress?.({ stage: 'analyzing-compiler-and-frameworks' });
   const compiler = compilerTypeScriptReferences({
     root: input.root, sourceTexts, nodes, fileNodes, options: loadCompilerOptions(input.root),
   });
-  for (const node of compiler.nodes) nodes.push(node);
-  for (const edge of compiler.edges) edges.push(edge);
+  nodes.push(...compiler.nodes);
+  edges.push(...compiler.edges);
   await deriveCrossFileAndFrameworkFacts({
     root: input.root, sourceTexts, nodes, edges, evidence, fileNodes,
   });
@@ -2849,14 +2842,11 @@ async function buildPreparedRepositoryGraph(input: {
     warnings.push(compilerWarning);
     repositorySource.warnings = [...warnings];
   }
-  nodes.push(...ensureSemanticTargets(nodes, edges));
-  const merged = mergeNodes(nodes);
-  nodes = merged.nodes;
+  const initial = mergeNodes(nodes);
+  nodes = initial.nodes;
   evidence = mergeEvidence(evidence);
-  edges = resolveFrameworkSpine(nodes, edges);
-  edges = dedupeEdges(resolveEvidenceSpine(nodes, resolveCrossSource(nodes, edges)));
+  edges = dedupeEdges(edges);
 
-  sourceTexts.clear();
   const fingerprint = await sourceFingerprint(input.root, input.workingTree);
   if (beforeFingerprint && beforeFingerprint !== fingerprint) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
   const fingerprints = graphFingerprints(nodes, edges, evidence);
@@ -2893,11 +2883,14 @@ async function buildPreparedRepositoryGraph(input: {
     nodes,
     edges,
     namingDivergences: [],
-    explicitValueConflicts: merged.conflicts,
+    explicitValueConflicts: initial.conflicts,
     unmatchedNodeIds: [],
     unavailableSourceIds: [],
     coverage,
   };
+  // The remaining producers and resolvers use captured graph facts, not source
+  // text. Release the texts before reconciling potentially large SCIP output.
+  sourceTexts.clear();
   input.progress?.({ stage: 'reconciling-producers' });
   let produced = await addLanguageProducerFacts(input.root, graph, languageProducer);
   if (input.joern) {
@@ -2914,6 +2907,29 @@ async function buildPreparedRepositoryGraph(input: {
     const graphId = produced.sourceState ? `worktree-${produced.sourceFingerprint}-${graphSuffix}` : `repo-${sourceIdentity}-${graphSuffix}`;
     produced = { ...projection.graph, graphId, producerCoverage: [...(produced.producerCoverage ?? []), producerCoverage] };
   }
+  // Resolve the repository-wide relationships only after all available
+  // producers have contributed, so their facts share the same final handoff.
+  input.progress?.({ stage: 'resolving-relationships' });
+  nodes = produced.nodes;
+  edges = produced.edges;
+  evidence = produced.evidence;
+  resolveUnityGraph({
+    revision: input.workingTree ? null : input.revision,
+    createdAt, trackedPaths, nodes, edges, evidence, fileNodes,
+  });
+  resolvePolyglotModules({ nodes, edges, fileNodes });
+  resolveGoCallCandidates({ nodes, edges });
+  resolveCSharpReferences({ nodes, edges });
+  resolveUnityReverseUsage({ nodes, edges, fileNodes });
+  nodes.push(...ensureSemanticTargets(nodes, edges));
+  const reconciled = mergeNodes(nodes);
+  nodes = reconciled.nodes;
+  evidence = mergeEvidence(evidence);
+  edges = dedupeEdges(resolveEvidenceSpine(nodes, resolveFrameworkSpine(nodes, resolveCrossSource(nodes, edges))));
+  const finalFingerprints = graphFingerprints(nodes, edges, evidence);
+  produced = { ...produced, nodes, edges, evidence, ...finalFingerprints,
+    explicitValueConflicts: [...new Map([...produced.explicitValueConflicts, ...reconciled.conflicts]
+      .map(conflict => [JSON.stringify(conflict), conflict])).values()] };
   if (beforeFingerprint && beforeFingerprint !== await sourceFingerprint(input.root, true)) throw new Error('Working files changed during graph construction; rebuild to use one consistent source state');
   produced.namingDivergences = deriveNamingDivergences(produced.nodes, produced.edges);
   produced.unmatchedNodeIds = deriveUnmatched(produced.nodes, produced.edges);

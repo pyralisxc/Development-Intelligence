@@ -1,4 +1,5 @@
 import { graphFamilyMemberships } from './graphFamilies.js';
+import { isCallEffectKind } from './graphKnowledge.js';
 import { lexicalActionHints } from './lexicalKnowledge.js';
 import { indexedIncidentEdges, materializeIndexedQuestionGraph } from './localGraphIndex.js';
 import { investigationSelection, questionSelection, sourceEffectForCall } from './investigation.js';
@@ -1660,11 +1661,16 @@ export async function queryWorkbenchRequest(input: {
     const tokens = enabled ? requestedActionTokens(language.tokens, inferred).filter(token => language.termGroups.some(group => group.includes(token.lemma))) : [];
     lexicalHints.set(question, Object.fromEntries(tokens.map(token => [token.lemma, []])));
   }
-  let includeWeakerSubjects = false;
-  const filterInput = (question: string, effectiveScope?: string): GraphFilterInput => ({ text: question,
+  type PassOptions = { includeWeakerSubjects: boolean; offset?: number };
+  const passOptions = new Map<number, PassOptions>();
+  const settledItems = new Map<number, Record<string, any>>();
+  let activeQuestionIndex = 0;
+  const filterInput = (question: string, effectiveScope?: string): GraphFilterInput => {
+    const offset = passOptions.get(activeQuestionIndex)?.offset ?? input.offset;
+    return { text: question,
         ...(Object.keys(lexicalHints.get(question) ?? {}).length ? { lexicalHints: lexicalHints.get(question)! } : {}),
         ...(effectiveScope ? { scope: effectiveScope } : {}),
-        ...(input.offset !== undefined ? { offset: input.offset } : {}),
+        ...(offset !== undefined ? { offset } : {}),
         ...(input.limit !== undefined ? { limit: input.limit } : {}),
         ...(input.nodeKinds?.length ? { nodeKinds: input.nodeKinds } : {}),
         ...(input.relationshipKinds?.length ? { relationshipKinds: input.relationshipKinds } : {}),
@@ -1677,11 +1683,22 @@ export async function queryWorkbenchRequest(input: {
         ...(input.conditionTruth !== undefined ? { conditionTruth: input.conditionTruth } : {}),
         ...(input.effectKinds?.length ? { effectKinds: input.effectKinds } : {}),
         ...(input.depth !== undefined ? { depth: input.depth } : {}),
-        ...(includeWeakerSubjects ? { includeWeakerSubjects: true } : {}),
-  });
+        ...(passOptions.get(activeQuestionIndex)?.includeWeakerSubjects ? { includeWeakerSubjects: true } : {}),
+    };
+  };
 
   type PreparedQuestion = { input: GraphFilterInput; plan: ReturnType<typeof planGraphSubjects>; sequence: { maxPasses: number; passes: Array<{ number: number; method: string; matchedSubjects: number; matchingActions: number; targetRefinementCandidates: number }>; stopReason: string } };
   let indexedPrepared: PreparedQuestion | undefined;
+  const requestedNounGroups = (language: ReturnType<typeof interpretGraphLanguage>, filter: GraphFilterInput): number[] => {
+    const actions = requestedActionTokens(language.tokens, new Set(Object.keys(filter.lexicalHints ?? {})))
+      .filter(token => language.termGroups.some(group => group.includes(token.lemma)));
+    const actionStart = actions.length ? Math.min(...actions.map(token => token.start)) : -1;
+    const nouns = language.termGroups.flatMap((group, index) => language.tokens.some(token =>
+      ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [index] : []);
+    const afterAction = nouns.filter(index => language.tokens.some(token => token.start > actionStart
+      && ['NOUN', 'PROPN'].includes(token.partOfSpeech) && language.termGroups[index]!.includes(token.lemma)));
+    return afterAction.length ? afterAction : nouns;
+  };
   const prepareQuestion = async (graph: IntelligenceGraph, question: string, scope?: string, aliasesOnly = false): Promise<PreparedQuestion> => {
     const language = interpretations.get(question)!;
     let filter = filterInput(question, scope);
@@ -1692,11 +1709,11 @@ export async function queryWorkbenchRequest(input: {
     const methods = Object.values(filter.lexicalHints ?? {}).some(hints => hints.length)
       ? ['literal', 'related-action'] : ['literal'];
     const actions = Object.keys(filter.lexicalHints ?? {});
-    const nounGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [index] : []);
+    const nounGroups = requestedNounGroups(language, filter);
     const modifierGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => token.partOfSpeech === 'ADJ' && group.includes(token.lemma)) ? [index] : []);
     const selected = new Set(plan.subjects.map(node => node.id));
     const grounded = () => [...plan.actionFacts].some(([owner, facts]) => selected.has(owner) && facts.some(fact =>
-      nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
+      nounGroups.length > 0 && nounGroups.every(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
     const canExpand = !aliasesOnly && plan.selection === 'terms' && actions.length > 0 && !language.negated && !grounded();
     let stopReason = aliasesOnly ? 'exact-name' : grounded() ? 'matching-action-context' : 'no-further-expansion';
     if (canExpand) {
@@ -1707,7 +1724,7 @@ export async function queryWorkbenchRequest(input: {
         if (!methods.includes('related-action')) methods.push('related-action');
         const secondSelected = new Set(plan.subjects.map(node => node.id));
         const matched = [...plan.actionFacts].some(([owner, facts]) => secondSelected.has(owner) && facts.some(fact =>
-          nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
+          nounGroups.length > 0 && nounGroups.every(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
         stopReason = matched ? 'matching-action-context' : 'no-further-expansion';
       } else stopReason = 'no-further-expansion';
     }
@@ -1723,6 +1740,9 @@ export async function queryWorkbenchRequest(input: {
     let previousSubject: string | undefined;
     const items: Array<Record<string, any>> = [];
     for (const [index, question] of questions.entries()) {
+      activeQuestionIndex = index;
+      const settled = settledItems.get(index);
+      if (settled) { items.push(settled); previousSubject = settled.subject?.id; continue; }
       if (!question) { previousSubject = undefined; items.push({ index, question, status: 'error', error: 'Question is empty' }); continue; }
       const inheritedScope = !input.scope && previousSubject && /\b(?:it|its|itself)\b/iu.test(question)
         ? previousSubject : undefined;
@@ -1846,8 +1866,8 @@ export async function queryWorkbenchRequest(input: {
           // Calls, conditions and direct effects have distinct graph identities.
           // Do not summarize nested callable bodies as effects of their creator.
           if (fact.nestedCallable || !(fact.kind === 'call-reference' || fact.kind === 'source-condition'
-            || (fact.kind === 'source-effect' && ['call', 'write', 'return', 'throw'].includes(fact.effectKind)))) return [];
-          const contextualCall = fact.kind === 'source-effect' && fact.effectKind === 'call';
+            || (fact.kind === 'source-effect' && (isCallEffectKind(fact.effectKind) || ['write', 'return', 'throw'].includes(fact.effectKind))))) return [];
+          const contextualCall = fact.kind === 'source-effect' && isCallEffectKind(fact.effectKind);
           if (contextualCall && !(fact.controlContext ?? []).length) return [];
           let matches = (fact.matchedLines ?? []).filter((line: any) => {
             const groups: number[] = line.groupIndexes ?? [];
@@ -1865,7 +1885,7 @@ export async function queryWorkbenchRequest(input: {
         // Prefer expressions that directly mention more distinct concepts in
         // the question. Keep every tied fact and all graph records in details;
         // the owner's name alone must not promote every incidental expression.
-        const contextualCalls = matchingFacts.filter((fact: any) => fact.kind === 'source-effect' && fact.effectKind === 'call');
+        const contextualCalls = matchingFacts.filter((fact: any) => fact.kind === 'source-effect' && isCallEffectKind(fact.effectKind));
         const distinctFacts = matchingFacts.filter((fact: any) => fact.kind !== 'call-reference' || !contextualCalls.some((effect: any) =>
           effect.sourceId === fact.sourceId && typeof fact.expression === 'string' && typeof effect.expression === 'string'
           && effect.expression.includes(fact.expression) && effect.matchedLines.some((line: any) => fact.matchedLines.some((other: any) => other.line === line.line))));
@@ -1953,24 +1973,10 @@ export async function queryWorkbenchRequest(input: {
           if (matches.length) existing.ranking = { ...existing.ranking, actionFacts: matches, actionPathEdgeIds: [...new Set(paths)] };
         }
       }
-      // Connect selected callable subjects through their bound source call sites.
-      // Preserve source order within each callable; control flow may choose a
-      // subset, so these are not presented as an observed execution trace.
-      const selectedSubjects = new Map<string, any>();
-      for (const group of result.connectedGroups ?? []) for (const member of group.subjects ?? []) selectedSubjects.set(member.id, member);
-      const connectedCalls = result.sourceFamilies.flatMap((family: any) => {
-        const owner = selectedSubjects.get(family.subjectId);
-        if (!owner) return [];
-        const calls = (family.sourceCalls ?? []).filter((call: any) => selectedSubjects.has(call.targetId));
-        if (!calls.length) return [];
-        return [`• ${owner.name ?? owner.id} (${owner.locator}): ${calls.map((call: any) => `${call.name}${call.targetName !== call.name ? ` → ${call.targetName}` : ''} (${call.locator})${call.occurrenceStatus === 'candidate' || call.bindingStatus === 'candidate' ? ' [candidate]' : ''}`).join(' → ')}`];
-      });
-      const connectedCallSummary = connectedCalls.length
-        ? `Connected call sites in source order (branches and loops can change which calls apply):\n${connectedCalls.join('\n')}\n\n` : '';
       const language = interpretations.get(question)!;
-      const nounGroups = language.termGroups.flatMap((group, i) => language.tokens.some(token => ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [i] : []);
+      const nounGroups = requestedNounGroups(language, prepared.input);
       const modifierGroups = language.termGroups.flatMap((group, i) => language.tokens.some(token => token.partOfSpeech === 'ADJ' && group.includes(token.lemma)) ? [i] : []);
-      const groundedAction = (fact: any) => nounGroups.some(i => fact.objectGroups.includes(i)) && modifierGroups.every(i => fact.objectGroups.includes(i));
+      const groundedAction = (fact: any) => nounGroups.length > 0 && nounGroups.every(i => fact.objectGroups.includes(i)) && modifierGroups.every(i => fact.objectGroups.includes(i));
       const groundedGroups = displayGroups.filter(group => (group.ranking?.actionFacts ?? []).some(groundedAction));
       // Keep the complete selection in the investigation, while leading the
       // written answer with paths matching the requested action and target.
@@ -1987,7 +1993,7 @@ export async function queryWorkbenchRequest(input: {
       const presentedGroups: any[] = [];
       const scopedAnswer = !result.interpretation.negated && result.interpretation.selection === 'terms' && result.subjects.length
         ? (Array.isArray(result.connectedGroups)
-          ? `${!hasMatchedActions && searchingForAction ? 'No source call has yet matched the requested action and target terms together. The following are connected candidates.\n\n' : ''}${hasMatchedActions ? '' : connectedCallSummary}Connected source paths (${result.subjectTotal} matching subjects; ${hasMatchedActions ? `${result.connectedGroupTotal} candidate paths` : `${answerGroups.length} shown of ${result.connectedGroupTotal} candidate paths`}):\n\n`
+          ? `${!hasMatchedActions && searchingForAction ? 'No source call has yet matched the requested action and target terms together. The following are connected candidates.\n\n' : ''}Connected source paths (${result.subjectTotal} matching subjects; ${hasMatchedActions ? `${result.connectedGroupTotal} candidate paths` : `${answerGroups.length} shown of ${result.connectedGroupTotal} candidate paths`}):\n\n`
             + answerGroups.map((group: any) => {
               const focusedIds = Array.isArray(group.ranking?.actionPathEdgeIds) ? new Set<string>(group.ranking.actionPathEdgeIds) : null;
               const visibleLinks = focusedIds ? group.links.filter((edge: any) => focusedIds.has(edge.id)) : group.links;
@@ -2090,12 +2096,9 @@ export async function queryWorkbenchRequest(input: {
         : '') || relationshipAnswer || scopedAnswer || (focus.length
         ? `${subject.name ?? subject.id}: ${focus.map((fact: any) => `${fact.expression}${fact.locator ? ` at ${fact.locator}` : ''}${fact.requirements.length ? ` when ${fact.requirements.map((requirement: any) => `${requirement.expectedTruth ? '' : 'not '}(${requirement.predicate ?? requirement.conditionId})`).join(' and ')}` : ''}${fact.controlContext.length ? ` within ${fact.controlContext.map((context: any) => `${context.kind}${context.expression ? ` (${context.expression}${context.caseValue ? `; case ${context.caseValue}` : ''})` : ''}`).join(' > ')}` : ''}${fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}${describeReferencedValues(fact.id)}`).join('; ')}`
         : '') || familyAnswer || ambiguousAnswer || `Found ${result.subjectTotal} matching subjects and ${result.navigation.total} matching relationships in the ${result.navigation.direction} direction.${result.interpretation.negated ? ' The question’s negative wording is retained in the result.' : ''}`;
-      const sourceAnalysis = (result.sourceAnalysis ?? []).map((item: any) => `${item.technology}: ${item.precision}`).join('; ');
       const lexicalCoverage = result.interpretation.lexicalCoverage;
       const selectionNote = lexicalCoverage && lexicalCoverage.bestDisplayedSubject < lexicalCoverage.termGroups
         ? `\n\nSelection is incomplete: the strongest displayed subject matches ${lexicalCoverage.bestDisplayedSubject} of ${lexicalCoverage.termGroups} question-term groups. These sources may not answer the full question; refine the subject or inspect more results.` : '';
-      const excludedNote = lexicalCoverage?.excludedWeakerMatches
-        ? `\n\n${lexicalCoverage.excludedWeakerMatches} subjects matched fewer question concepts and were excluded from this selection; refine the question or scope to inspect them.` : '';
       const presentedSubjects = new Set<string>(presentedGroups.flatMap(group => [
         ...(group.subjects ?? []).map((node: any) => node.id),
         ...(group.linkNodes ?? []).map((node: any) => node.id),
@@ -2126,7 +2129,7 @@ export async function queryWorkbenchRequest(input: {
         ...(inheritedScope ? { inheritedSubject: inheritedScope } : {}),
         ...(searchingForAction && result.interpretation.selection === 'terms'
           ? { assessment: { actionRequested: true, actionAndTargetMatched: presentedActionFacts.size > 0 } } : {}),
-        answer: `${answer}${selectionNote}${excludedNote}${sourceAnalysis ? `\n\nCurrent DI source-analysis capabilities (selected graph analyzer: ${graph.analyzerVersion}; see graph coverage for this build): ${sourceAnalysis}.` : ''}` ,
+        answer: `${answer}${selectionNote}`,
         routing: { tool: 'graph-filter', selection: result.interpretation.selection }, investigation: questionSelection(graph, selection), result });
     }
     const request = { mode, graphId: graph.graphId, revision: graph.repositoryRevision, ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
@@ -2157,48 +2160,69 @@ export async function queryWorkbenchRequest(input: {
   return { project: input.project, graphId: graph.graphId, revision: graph.repositoryRevision, request, items };
   };
 
-  // A pass includes subject selection, graph navigation and answer composition.
-  // When action-and-target grounding is missing, a subsequent pass may inspect
-  // weaker lexical subjects that the initial selection excluded. The original
-  // interpretation, constraints and evidence rules remain unchanged.
+  // Each pass completes selection, navigation and composition. An unsupported
+  // action may need additional target candidates or another ranked path page;
+  // neither lookup is itself counted as a completed investigation.
   const investigate = async (attempt: () => Promise<Record<string, unknown> | null>): Promise<Record<string, unknown> | null> => {
-    includeWeakerSubjects = false;
-    const initial = await attempt();
-    if (!initial || input.sourceId) return initial;
+    passOptions.clear(); settledItems.clear(); activeQuestionIndex = 0;
+    if (input.sourceId) return await attempt();
     type AttemptItem = Record<string, any>;
-    const firstItems: AttemptItem[] = Array.isArray(initial.items) ? initial.items as AttemptItem[] : [initial];
-    const canRefine = (item: AttemptItem) => item.status === 'ok'
-      && item.assessment?.actionRequested === true && item.assessment?.actionAndTargetMatched === false
-      && item.result?.interpretation?.selection === 'terms'
-      && !item.result?.interpretation?.negated
-      && Number(item.sequence?.passes?.[0]?.targetRefinementCandidates ?? 0) > 0
-      && Object.keys(lexicalHints.get(item.question) ?? {}).length > 0;
-    const needsWiderSubjects = firstItems.some(canRefine);
-    let second: Record<string, unknown> | null = null;
-    if (needsWiderSubjects && maxPasses > 1) {
-      includeWeakerSubjects = true;
-      second = await attempt();
+    type State = { history: Array<Record<string, unknown>>; best?: AttemptItem; widened: boolean; visited: Set<number> };
+    const states = new Map<number, State>();
+    let response: Record<string, unknown> | null = null;
+    for (let pass = 1; pass <= maxPasses; pass++) {
+      activeQuestionIndex = 0;
+      response = await attempt();
+      if (!response) return null;
+      const items: AttemptItem[] = Array.isArray(response.items) ? response.items as AttemptItem[] : [response];
+      let hasPending = false;
+      for (const [position, item] of items.entries()) {
+        const index = typeof item.index === 'number' ? item.index : position;
+        if (settledItems.has(index)) continue;
+        if (item.status !== 'ok' || !item.sequence) { settledItems.set(index, item); continue; }
+        let state = states.get(index);
+        if (!state) { state = { history: [], widened: false, visited: new Set() }; states.set(index, state); }
+        const options = passOptions.get(index) ?? { includeWeakerSubjects: false };
+        const offset = options.offset ?? input.offset ?? 0;
+        state.visited.add(offset);
+        const evidence = item.assessment;
+        const grounded = evidence?.actionRequested === true && evidence.actionAndTargetMatched === true;
+        const connected = (item.result?.connectedGroups ?? []).some((group: any) => (group.links ?? []).length > 0);
+        const bestConnected = (state.best?.result?.connectedGroups ?? []).some((group: any) => (group.links ?? []).length > 0);
+        if (!state.best || grounded || (!evidence?.actionRequested && connected && !bestConnected)) state.best = item;
+        const attemptSummary = item.sequence.passes?.[0] ?? {};
+        state.history.push({ ...attemptSummary, number: state.history.length + 1, offset,
+          ...(options.includeWeakerSubjects ? { method: `target-candidates+${attemptSummary.method}` } : {}),
+          ...(offset !== (input.offset ?? 0) ? { source: 'next-ranked-paths' } : {}) });
+        const canRefine = item.result?.interpretation?.selection === 'terms' && !item.result?.interpretation?.negated
+          && (evidence?.actionRequested ? !evidence.actionAndTargetMatched : !connected);
+        let next: PassOptions | null = null;
+        if (canRefine && !state.widened && Number(attemptSummary.targetRefinementCandidates ?? 0) > 0) {
+          state.widened = true;
+          next = { includeWeakerSubjects: true, offset: input.offset ?? 0 };
+        } else if (canRefine) {
+          const nextOffset = item.result?.page?.nextOffset;
+          if (Number.isSafeInteger(nextOffset) && nextOffset >= 0 && !state.visited.has(nextOffset)) {
+            next = { includeWeakerSubjects: state.widened, offset: nextOffset };
+          }
+        }
+        if (next && pass < maxPasses) { passOptions.set(index, next); hasPending = true; continue; }
+        const best = state.best ?? item;
+        const stopReason = grounded ? 'matching-action-context' : next ? 'pass-limit'
+          : canRefine ? 'no-further-expansion'
+            : best.assessment?.actionRequested && !best.assessment.actionAndTargetMatched ? 'no-grounded-answer'
+              : best.sequence.stopReason;
+        const note = stopReason === 'pass-limit'
+          ? `\n\nInvestigation stopped after ${state.history.length} complete passes; additional candidate subjects or ranked paths remain to inspect.` : '';
+        settledItems.set(index, { ...best, answer: `${best.answer ?? ''}${note}`,
+          sequence: { maxPasses, passes: state.history, stopReason } });
+      }
+      if (!hasPending) break;
     }
-    const secondItems: AttemptItem[] = second ? (Array.isArray(second.items) ? second.items as AttemptItem[] : [second]) : [];
-    const finish = (first: AttemptItem, position: number): AttemptItem => {
-      if (!first.sequence) return first;
-      if (!canRefine(first)) return first.assessment?.actionRequested && !first.assessment.actionAndTargetMatched
-        ? { ...first, sequence: { ...first.sequence, stopReason: 'no-grounded-answer' } } : first;
-      const refined = secondItems[position];
-      const firstPass = first.sequence.passes?.[0];
-      const secondPass = refined?.sequence?.passes?.[0];
-      const improved = refined?.status === 'ok' && refined.assessment?.actionAndTargetMatched === true
-        && first.assessment?.actionAndTargetMatched === false;
-      const chosen = improved ? refined : first;
-      const passes = [firstPass, ...(secondPass ? [{ ...secondPass, number: 2, method: `weaker-subjects+${secondPass.method}` }] : [])].filter(Boolean);
-      const stopReason = improved ? 'matching-action-context' : !second && maxPasses === 1
-        ? 'pass-limit' : 'no-further-expansion';
-      const note = stopReason === 'pass-limit' ? '\n\nInvestigation stopped at the configured limit of 1 pass; weaker matching subjects are available for another attempt.' : '';
-      return { ...chosen, answer: `${chosen.answer ?? ''}${note}`, sequence: { maxPasses, passes, stopReason } };
-    };
-    return Array.isArray(initial.items)
-      ? { ...initial, items: firstItems.map(finish) }
-      : finish(firstItems[0]!, 0);
+    if (!response) return null;
+    const items = Array.isArray(response.items) ? response.items as AttemptItem[] : [response];
+    const finalItems = items.map((item, index) => settledItems.get(typeof item.index === 'number' ? item.index : index) ?? item);
+    return Array.isArray(response.items) ? { ...response, items: finalItems } : finalItems[0]!;
   };
 
   if (!input.sourceId && !input.rankBy && !input.semanticDepth && questions.length === 1 && questions.every(Boolean)) {
@@ -2207,8 +2231,17 @@ export async function queryWorkbenchRequest(input: {
     const needsRepository = analyzed.some(item => item.terms.length && item.terms.every(term => repositoryWords.has(term)));
     if (!needsRepository) {
       let candidateSource: IntelligenceGraph | undefined;
-      const result = await withIndexedLocalGraph(input.project, { ref: input.ref, graphId: input.graphId }, async envelope => investigate(async () => {
+      const result = await withIndexedLocalGraph(input.project, { ref: input.ref, graphId: input.graphId }, async envelope => {
+        const selections = new Map<boolean, { graph: IntelligenceGraph; prepared: PreparedQuestion }>();
+        return investigate(async () => {
         candidateSource = envelope;
+        const widened = Boolean(passOptions.get(0)?.includeWeakerSubjects);
+        const cached = selections.get(widened);
+        if (cached) {
+          indexedPrepared = { ...cached.prepared, input: filterInput(questions[0]!, input.scope) };
+          rememberGraphSubjects(cached.graph, indexedPrepared.input, indexedPrepared.plan);
+          return run(cached.graph);
+        }
         const plannedInput = filterInput(questions[0]!, input.scope);
         let prepared: PreparedQuestion | undefined;
         const graph = await materializeIndexedQuestionGraph(envelope, analyzed, {
@@ -2234,8 +2267,10 @@ export async function queryWorkbenchRequest(input: {
           ...(input.comparisonScope ? { comparisonScope: input.comparisonScope } : {}),
           ...(input.comparisonKinds?.length ? { comparisonKinds: input.comparisonKinds } : {}),
         });
+        if (graph && prepared) selections.set(widened, { graph, prepared });
         return graph ? await run(graph) : null;
-      }), async graph => investigate(async () => run(graph)));
+      });
+      }, async graph => investigate(async () => run(graph)));
       if (result) return { ...result, observability: { instanceId: runtimeInstanceId, graphAccess: null, generationColdBuild: null,
         queryArtifacts: null, analysisMs: null, elapsedBeforeSerializationMs: Date.now() - requestStarted,
         mode: 'local-selection', serializationMs: null } };

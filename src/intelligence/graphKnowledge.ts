@@ -18,6 +18,11 @@ export type NodeTrait = 'container' | 'callable' | 'symbol' | 'source-site'
 export type RealizationFacet = 'human' | 'agent' | 'transport'
   | 'implementation' | 'persistence' | 'provider';
 
+/** Source effect variants that contain a written call occurrence. */
+export function isCallEffectKind(kind: unknown): boolean {
+  return kind === 'call' || kind === 'initializer-call' || kind === 'return-call';
+}
+
 /** Relationships already used to follow captured interaction behavior.
  * Individual investigations choose their own roots, direction and evidence. */
 export const BEHAVIOR_PATH_RELATIONS: ReadonlySet<string> = new Set(['has-interaction', 'spreads-properties', 'potential-value-from', 'registers-interaction', 'potentially-provided-by', 'handled_by', 'binds_to', 'calls', 'calls-site', 'resolves_to', 'invokes', 'dispatches', 'triggers', 'routes-to', 'links_to', 'registered-as', 'handles-method', 'implemented-by', 'has-condition', 'has-effect', 'requires-condition', 'guarded-by', 'under-condition', 'declares-state', 'writes', 'reads', 'persists']);
