@@ -3,6 +3,7 @@ import ts from 'typescript';
 import type { GraphNode, GraphEdge } from '../types.js';
 import { observation, resolution } from './model.js';
 import { templateTarget } from './analyzers/typescriptBehavior.js';
+import { isCallEffectKind } from './graphKnowledge.js';
 
 /**
  * Optional, bounded compiler-symbol lens over the existing graph.
@@ -229,7 +230,7 @@ export function compilerTypeScriptReferences(input: {
     for (const effect of input.nodes) {
       if (effect.kind !== 'source-effect' || !effect.sourceId.startsWith('repo:') || !effect.value || typeof effect.value !== 'object') continue;
       const value = effect.value as { kind?: unknown; functionId?: unknown; expressionStructure?: unknown };
-      if (value.kind !== 'call' || typeof value.functionId !== 'string') continue;
+      if (!isCallEffectKind(value.kind) || typeof value.functionId !== 'string') continue;
       const root = value.expressionStructure as { kind?: unknown; start?: unknown; end?: unknown; children?: Array<{ kind?: unknown; start?: unknown; end?: unknown }> } | undefined;
       const call = root?.kind === 'CallExpression' ? root : root?.kind === 'AwaitExpression'
         ? root.children?.find(child => child.kind === 'CallExpression') : undefined;

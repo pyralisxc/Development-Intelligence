@@ -570,8 +570,9 @@ export async function materializeIndexedQuestionGraph(graph: IntelligenceGraph, 
       INSERT OR IGNORE INTO selected_edges SELECT e.id FROM frontier f CROSS JOIN edges e INDEXED BY edge_dst ON e.dst=f.id WHERE e.status <> 'unresolved' AND e.kind IN ('has-source-occurrence','calls-site','has-declared-signature');`);
     if (options.includeDeclaredActions) db.exec(`
       INSERT OR IGNORE INTO selected_edges SELECT e.id FROM frontier f JOIN nodes n ON n.id=f.id CROSS JOIN edges e INDEXED BY edge_src ON e.src=f.id WHERE n.kind='source-effect' AND e.status='resolved' AND e.kind='contains-source-call';
-      INSERT OR IGNORE INTO selected_edges SELECT e.id FROM selected_edges x JOIN edges source ON source.id=x.id CROSS JOIN edges e INDEXED BY edge_src ON e.src=source.dst WHERE source.kind='contains-source-call' AND e.status='resolved' AND e.kind='has-declared-signature';
-      INSERT OR IGNORE INTO selected SELECT e.dst FROM selected_edges x JOIN edges e ON e.id=x.id JOIN nodes n ON n.id=e.dst WHERE e.kind IN ('contains-source-call','has-declared-signature');`);
+      INSERT OR IGNORE INTO selected_edges SELECT e.id FROM selected_edges x JOIN edges source ON source.id=x.id CROSS JOIN edges e INDEXED BY edge_src ON e.src=source.dst WHERE source.kind='contains-source-call' AND e.status='resolved' AND e.kind IN ('has-declared-signature','resolves_to');
+      INSERT OR IGNORE INTO selected_edges SELECT e.id FROM selected_edges x JOIN edges source ON source.id=x.id CROSS JOIN edges e INDEXED BY edge_dst ON e.dst=source.dst WHERE source.kind='contains-source-call' AND e.status='resolved' AND e.kind='calls-site';
+      INSERT OR IGNORE INTO selected SELECT e.dst FROM selected_edges x JOIN edges e ON e.id=x.id JOIN nodes n ON n.id=e.dst WHERE e.kind IN ('contains-source-call','has-declared-signature','resolves_to');`);
     db.exec(`INSERT OR IGNORE INTO selected SELECT e.src FROM selected_edges x CROSS JOIN edges e ON e.id=x.id JOIN nodes n ON n.id=e.src WHERE e.src IS NOT NULL;`);
     let chosen = exactSubjects;
     if (!chosen) {

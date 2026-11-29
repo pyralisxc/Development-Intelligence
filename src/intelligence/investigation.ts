@@ -1,5 +1,6 @@
 import type { IntelligenceGraph } from '../types.js';
 import { indexedIncidentEdges, indexedRecords } from './localGraphIndex.js';
+import { isCallEffectKind } from './graphKnowledge.js';
 
 /** A revision-bound view of graph records selected by an operation. It owns no facts. */
 export function investigationSelection(graph: IntelligenceGraph, operation: string, input: {
@@ -48,7 +49,7 @@ export function sourceEffectForCall(item: any, families: any[], linkedEffects: R
   if (!offset) return null;
   const family = families.find((entry: any) => entry.subjectId === item.edge.from);
   const matches = (family?.facts ?? []).filter((fact: any) => fact.kind === 'source-effect'
-    && fact.effectKind === 'call' && fact.sourceId === item.to?.sourceId
+    && isCallEffectKind(fact.effectKind) && fact.sourceId === item.to?.sourceId
     && (linkedEffects.has(fact.id) || fact.locator.endsWith(`:effect-offset-${offset}`)));
   return matches.length === 1 ? matches[0] : null;
 }
@@ -98,9 +99,9 @@ export function questionSelection(graph: IntelligenceGraph, result: any) {
     .filter((id: unknown): id is string => typeof id === 'string');
   const focus = {
     nodeIds: [...subjects.map((node: any) => node.id), ...comparison.map((item: any) => item.node?.id),
-      ...actionMatches.flatMap((match: any) => [match.factId, match.language?.siteId, match.language?.declarationId])].filter((id: unknown): id is string => typeof id === 'string'),
+      ...actionMatches.flatMap((match: any) => [match.factId, match.callSiteId, match.targetId, match.language?.siteId, match.language?.declarationId])].filter((id: unknown): id is string => typeof id === 'string'),
     edgeIds: [...links.map((edge: any) => edge?.id), ...comparison.flatMap((item: any) => item.relationshipIds ?? []), ...(actionMatches.length ? [] : callEdgeIds),
-      ...actionMatches.flatMap((match: any) => [match.language?.sourceEdgeId, match.language?.signatureEdgeId])].filter((id: unknown): id is string => typeof id === 'string'),
+      ...actionMatches.flatMap((match: any) => [match.sourceCallEdgeId, match.occurrenceEdgeId, match.bindingEdgeId, match.language?.sourceEdgeId, match.language?.signatureEdgeId])].filter((id: unknown): id is string => typeof id === 'string'),
   };
   // The graph follows the displayed paths and their relevant source context.
   // Other family facts remain available in result.sourceFamilies; adding all
