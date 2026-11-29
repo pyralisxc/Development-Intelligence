@@ -187,7 +187,7 @@ export function canonicalReconcileCronAuthorized(headers: Record<string, unknown
 }
 
 export function createDevelopmentIntelligenceServer() {
-  const server = http.createServer((req: any, res: any) => withVercelRequestContext(req.headers ?? {}, async () => {
+  const server = http.createServer((req: any, res: any) => { void withVercelRequestContext(req.headers ?? {}, async () => {
     if (!validateHost(req, res)) return;
     const requestUrl = new URL(req.url ?? '/', 'http://development-intelligence.local');
     if (computeOnly() && (
@@ -760,7 +760,10 @@ export function createDevelopmentIntelligenceServer() {
       const code = (error as any)?.rpcCode ?? -32603;
       json(res, statusCode, rpcError(null, code, error instanceof Error ? error.message : String(error)));
     }
-  }));
+  }).catch((error: unknown) => {
+    if (res.headersSent) { res.destroy(error instanceof Error ? error : undefined); return; }
+    json(res, 500, { error: 'Request could not be completed' });
+  }); });
   // A long-lived local account service owns its own recovery timer. Vercel uses
   // the authenticated schedule instead; reads never drive this timer.
   let dispatchTimer: ReturnType<typeof setInterval> | undefined;

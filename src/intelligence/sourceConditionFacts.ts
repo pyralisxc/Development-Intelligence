@@ -228,7 +228,7 @@ export function analyzeSourceConditionStatements(
     };
     visit(root, requirements, context, complete, false);
   };
-  const scan = (list: readonly ts.Statement[], requirements: SourceRequirement[], depth: number, context: SourceControlContext[] = [], inheritedComplete = true): void => {
+  const scan = (list: readonly ts.Statement[], requirements: SourceRequirement[], depth: number, context: SourceControlContext[] = [], inheritedComplete = true): { active: SourceRequirement[]; complete: boolean; terminated: boolean } => {
     const active = [...requirements];
     let complete = inheritedComplete;
     for (const stmt of list) {
@@ -252,7 +252,7 @@ export function analyzeSourceConditionStatements(
           const elseNodes = ts.isBlock(stmt.elseStatement) ? [...stmt.elseStatement.statements] : [stmt.elseStatement];
           scan(elseNodes, [...active, { conditionId: id, expectedTruth: false }], depth + 1, context, complete);
         }
-        if (branch.trueBranchTerminates && branch.falseBranchTerminates) return;
+        if (branch.trueBranchTerminates && branch.falseBranchTerminates) return { active, complete, terminated: true };
         if (branch.trueBranchTerminates) active.push({ conditionId: id, expectedTruth: false });
         else if (branch.falseBranchTerminates) active.push({ conditionId: id, expectedTruth: true });
         if (unknownConstructs.length > previousUnknown) complete = false;
@@ -260,14 +260,17 @@ export function analyzeSourceConditionStatements(
         scanExpression(stmt.expression, active, context, complete);
         recordEffect(returnCall(stmt.expression) ? 'return-call' : 'return',
           stmt, stmt.expression, active, context, complete);
-        return;
+        return { active, complete, terminated: true };
       } else if (ts.isThrowStatement(stmt)) {
         scanExpression(stmt.expression, active, context, complete);
         recordEffect('throw', stmt, stmt.expression, active, context, complete);
-        return;
+        return { active, complete, terminated: true };
       } else if (ts.isBlock(stmt)) {
         const previousUnknown = unknownConstructs.length;
-        scan([...stmt.statements], active, depth + 1, context, complete);
+        const nested = scan([...stmt.statements], active, depth + 1, context, complete);
+        active.splice(0, active.length, ...nested.active);
+        complete = nested.complete;
+        if (nested.terminated) return { active, complete, terminated: true };
         if (unknownConstructs.length > previousUnknown) complete = false;
       }
       else if (ts.isExpressionStatement(stmt)) {
@@ -326,6 +329,7 @@ export function analyzeSourceConditionStatements(
         complete = false;
       }
     }
+    return { active, complete, terminated: false };
   };
   scan(statements, [], 0);
 

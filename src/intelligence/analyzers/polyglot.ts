@@ -249,6 +249,7 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
   const identities = new Map<string, number>();
   const importIdentities = new Map<string, number>();
   const referenceIdentities = new Map<string, number>();
+  const pythonCalls: Array<{ owner: Observation; site: Observation; targetName: string }> = [];
   let parseErrors = 0;
 
   const lineOf = (node: SgNode) => node.range().start.line + 1;
@@ -304,6 +305,20 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
 
   const visit = (node: SgNode, scope: string[], owner: Observation | null): void => {
     if (node.kind() === 'ERROR') parseErrors += 1;
+    if (language === 'python' && owner && ['function', 'method', 'constructor'].includes(owner.kind) && node.kind() === 'call') {
+      const callee = node.field('function');
+      if (callee) {
+        const name = callee.text().trim(), offset = node.range().start.index;
+        const site = observation({ id: `reference:${context.locatorBase}#python:call:${offset}`, sourceId: context.source.id,
+          kind: 'call-reference', locator: `${context.locatorBase}:${lineOf(node)}:call-offset-${offset}`,
+          name, field: 'call', value: { language, referenceKind: 'call', functionId: owner.id },
+          raw: node.text(), tags: [language, 'tree-sitter', 'reference'], layer: 'structural', checkpoint: false });
+        observations.push(site);
+        resolutions.push(resolution({ from: owner.id, to: site.id, kind: 'calls-site', strategy: 'python-call-syntax',
+          confidence: 1, status: 'resolved', evidence: [site.locator], layer: 'structural', checkpoint: false }));
+        if (callee.kind() === 'identifier') pythonCalls.push({ owner, site, targetName: name });
+      }
+    }
     if (language === 'csharp' && owner) {
       const ownerValue = owner.value && typeof owner.value === 'object' ? owner.value as Record<string, unknown> : null;
       const ownerQualifiedName = typeof ownerValue?.qualifiedName === 'string' ? ownerValue.qualifiedName : null;
@@ -386,6 +401,21 @@ export function analyzePolyglot(context: AnalyzeContext, extension: string): Ana
   for (const child of topLevel) {
     if (child.id() === sourceDeclarationNode?.id()) continue;
     visit(child, rootScope, sourceDeclaration);
+  }
+
+  // A same-file name is a useful candidate, not proof of Python's dynamic binding.
+  const pythonTargets = new Map<string, Observation[]>();
+  if (language === 'python') for (const item of observations) if (item.kind === 'function' && item.name) {
+    const entries = pythonTargets.get(item.name) ?? []; entries.push(item); pythonTargets.set(item.name, entries);
+  }
+  for (const call of pythonCalls) {
+    const candidates = pythonTargets.get(call.targetName) ?? [];
+    if (candidates.length !== 1) continue;
+    const target = candidates[0]!;
+    for (const [from, to, kind] of [[call.site.id, target.id, 'resolves_to'], [call.owner.id, target.id, 'calls']] as const) {
+      resolutions.push(resolution({ from, to, kind, strategy: 'python-lexical-candidate', confidence: null,
+        status: 'candidate', evidence: [call.site.locator, target.locator], layer: 'structural', checkpoint: false }));
+    }
   }
 
   return {
