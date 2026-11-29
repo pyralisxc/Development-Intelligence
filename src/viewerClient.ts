@@ -122,10 +122,10 @@ graphStyles.textContent = `
   .graph-toolbar button,.graph-toolbar summary,.graph-selection button{font-size:12px}
   .graph-filters{position:relative;color:#c6d8e8;font-size:12px}
   .graph-filters summary{cursor:pointer;list-style:none;border:1px solid #38516e;border-radius:6px;background:#14243a;padding:6px 9px}
-  .graph-filter-menu{position:absolute;top:calc(100% + 5px);left:0;z-index:12;width:260px;max-height:min(260px,35vh);overflow:auto;padding:10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;background:#101c2b;border:1px solid #38516e;border-radius:8px;box-shadow:0 10px 30px #000a}
+  .graph-filter-menu{position:absolute;top:calc(100% + 5px);left:0;z-index:12;width:min(360px,calc(100vw - 36px));max-height:min(480px,65vh);overflow:auto;padding:10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;background:#101c2b;border:1px solid #38516e;border-radius:8px;box-shadow:0 10px 30px #000a}
   .graph-filter-menu label{display:grid;gap:3px;min-width:0}.graph-filter-menu label:nth-child(-n+3){grid-column:1/-1}.graph-filter-menu select,.graph-filter-menu input{width:100%;min-width:0;background:#0d1624;color:#edf4ff;border:1px solid #38516e;border-radius:5px;padding:5px}
-  .graph-selection{position:absolute;z-index:3;left:10px;top:10px;right:10px;display:flex;align-items:center;gap:5px;flex-wrap:wrap;pointer-events:none}
-  .graph-selection>*{pointer-events:auto}.graph-selection [data-selection-name]{padding:6px 8px;border-radius:5px;background:#152a3b;color:#e8f7ff;font-size:12px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .graph-selection{position:relative;z-index:3;display:flex;align-items:center;gap:5px;flex-wrap:wrap;pointer-events:none}
+  .graph-selection:not(:has([data-selection-name]:not([hidden]))){display:none}.graph-selection{padding:0 0 7px}.graph-selection>*{pointer-events:auto}.graph-selection [data-selection-name]{padding:6px 8px;border-radius:5px;background:#152a3b;color:#e8f7ff;font-size:12px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .graph-shell{background:radial-gradient(ellipse at 50% 35%,#12283a 0%,#0a1523 55%,#070d15 100%)}
   .graph-shell canvas{outline-offset:-3px}.graph-status{max-width:calc(100% - 24px);line-height:1.4}
   .graph-toolbar button:focus-visible,.graph-filters summary:focus-visible,.graph-selection button:focus-visible{outline:2px solid #82dcff;outline-offset:2px}
@@ -249,6 +249,14 @@ function withContext(params: URLSearchParams): URLSearchParams {
 
 type ProgressReporter = (message: string) => void;
 
+async function readResponseJson(response: Response, action: string): Promise<any> {
+  const text = await response.text();
+  let value: any;
+  try { value = JSON.parse(text); } catch { throw new Error(`${action} is temporarily unavailable (HTTP ${response.status}). Please try again.`); }
+  if (!response.ok) throw new Error(typeof value?.error === 'string' ? value.error : `${action} failed (HTTP ${response.status}). Please try again.`);
+  return value;
+}
+
 async function getJson(path: string, params: URLSearchParams, progress?: ProgressReporter): Promise<any> {
   if (viewerConfig.accountGraphId) return await accountInvestigation({ path, method: 'GET', query: withContext(params).toString() }, progress);
   const response = await fetch(`${path}?${withContext(params).toString()}`, { headers: { accept: 'application/json' } });
@@ -281,8 +289,12 @@ async function accountInvestigation(request: Record<string, unknown>, progress?:
   try { created = await fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'investigate-graph', graphId: sourceContext?.accountGraphId ?? viewerConfig.accountGraphId, snapshotGraphId: sourceContext?.snapshotGraphId ?? viewerConfig.graphId, request, ...(runOn ? { runOn } : {}) }) }); }
   catch { throw new Error('Could not confirm whether the request started. It may still be running; try again only if needed.'); }
   if (created.status === 401) { window.location.assign('/account'); throw new Error('Sign in to continue'); }
-  const job = await created.json();
-  if (!created.ok) throw new Error(job.error ?? 'Could not start investigation');
+  let job: any;
+  try { job = await readResponseJson(created, 'Starting the investigation'); }
+  catch (error) {
+    if (created.ok || created.status >= 500) throw new Error('Could not confirm whether the request started. It may still be running; try again only if needed.');
+    throw error;
+  }
   pendingInvestigations.add(job.id);
   try {
   let interruptions = 0;
@@ -296,8 +308,8 @@ async function accountInvestigation(request: Record<string, unknown>, progress?:
       throw new Error('The connection to this request was lost. Run the question again.');
     }
     if (response.status === 401) { window.location.assign('/account'); throw new Error('Sign in to continue'); }
-    const current = await response.json();
-    if (!response.ok || !current) throw new Error(current?.error ?? 'Investigation unavailable');
+    const current = await readResponseJson(response, 'Checking the investigation');
+    if (!current) throw new Error('Investigation unavailable. Please try again.');
     interruptions = 0;
     const stage = current.progress?.stage;
     const stages: Record<string, string> = { 'starting-hosted-worker': 'Starting the hosted worker…', 'preparing-hosted-worker': 'Preparing the hosted worker…', starting: 'Starting the query service…', 'querying-snapshot': 'Reading the saved snapshot…', 'transferring-investigation': 'Transferring the result…' };
@@ -312,7 +324,7 @@ async function accountInvestigation(request: Record<string, unknown>, progress?:
           const problem = await partResponse.json().catch(() => null);
           throw new Error(problem?.error ?? 'Could not retrieve investigation result');
         }
-        const { part } = await partResponse.json();
+        const { part } = await readResponseJson(partResponse, 'Retrieving the investigation result');
         const binary = atob(part);
         chunks.push(Uint8Array.from(binary, character => character.charCodeAt(0)));
       }
@@ -656,7 +668,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
   stopGraphLayout();
   graphResizeObserver?.disconnect(); graphResizeObserver = null;
   renderer?.kill(); renderer = null;
-  root.innerHTML = `<div class="graph-toolbar"><div class="segmented" aria-label="Graph view">${(['architecture', 'parity', 'code'] as GraphLens[]).map(lens => `<button type="button" data-lens="${lens}" aria-pressed="${graphLens === lens}" class="${graphLens === lens ? 'active' : ''}">${lens}</button>`).join('')}</div><details class="graph-filters"><summary>Filters${graphKindFilter || graphStatusFilter || graphRelationshipFilter || graphDirectionFilter || graphLimit !== 700 || graphDepth !== 2 ? ' • active' : ''}</summary><div class="graph-filter-menu"><label>Subject kind<select id="graph-kind" aria-label="Subject kind"><option value="">All visible kinds</option></select></label><label>Relationship kind<select id="graph-edge-kind" aria-label="Relationship kind"><option value="">All visible relationships</option></select></label><label>Relationship status<select id="graph-edge-status" aria-label="Relationship status"><option value="">All statuses</option><option value="resolved">Resolved</option><option value="candidate">Candidate</option><option value="unresolved">Unresolved</option></select></label><label>Direction from selected subject<select id="graph-direction" aria-label="Direction from selected subject"><option value="">Both directions</option><option value="outbound">Outgoing</option><option value="inbound">Incoming</option></select></label><label>Maximum nodes<input id="graph-limit" aria-label="Graph node limit" type="number" min="1" value="${graphLimit}"></label><label>Traversal depth<input id="graph-depth" aria-label="Graph traversal depth" type="number" min="1" value="${graphDepth}"></label><button id="graph-apply" type="button">Apply</button><button id="graph-clear-filters" type="button">Clear filters</button></div></details><button id="graph-back" type="button" ${graphHistory.length ? '' : 'disabled'}>Back</button><button id="graph-zoom-in" type="button" aria-label="Zoom in">+</button><button id="graph-zoom-out" type="button" aria-label="Zoom out">−</button><button id="graph-reset" type="button">Fit graph</button>${activeInvestigation ? `<button id="graph-follow" type="button">${investigationVisible ? 'Show graph context' : 'Show investigation'}</button>` : ''}</div><div class="graph-filter-summary" id="graph-filter-summary"></div><div class="graph-shell"><div id="graph" class="graph" role="img" aria-label="Development Intelligence graph. Use the list view for keyboard navigation."></div><div class="graph-selection"><span id="graph-selected-label" data-selection-name hidden></span><button id="graph-expand" type="button" hidden>Expand neighbors</button><button id="graph-neighborhood" type="button" hidden>Focus neighborhood</button><button id="graph-clear-selection" type="button" hidden>Clear selection</button><button id="graph-scope" type="button" disabled hidden>Use for question</button><button id="graph-compare-selection" type="button" hidden>Use for comparison</button></div><div id="graph-status" class="graph-status" role="status">Loading graph…</div></div><div id="graph-information"></div><div id="graph-choices"></div>`;
+  root.innerHTML = `<div class="graph-toolbar"><div class="segmented" aria-label="Graph view">${(['architecture', 'parity', 'code'] as GraphLens[]).map(lens => `<button type="button" data-lens="${lens}" aria-pressed="${graphLens === lens}" class="${graphLens === lens ? 'active' : ''}">${lens}</button>`).join('')}</div><details class="graph-filters"><summary>Filters${graphKindFilter || graphStatusFilter || graphRelationshipFilter || graphDirectionFilter || graphLimit !== 700 || graphDepth !== 2 ? ' • active' : ''}</summary><div class="graph-filter-menu"><label>Subject kind<select id="graph-kind" aria-label="Subject kind"><option value="">All visible kinds</option></select></label><label>Relationship kind<select id="graph-edge-kind" aria-label="Relationship kind"><option value="">All visible relationships</option></select></label><label>Relationship status<select id="graph-edge-status" aria-label="Relationship status"><option value="">All statuses</option><option value="resolved">Resolved</option><option value="candidate">Candidate</option><option value="unresolved">Unresolved</option></select></label><label>Direction from selected subject<select id="graph-direction" aria-label="Direction from selected subject"><option value="">Both directions</option><option value="outbound">Outgoing</option><option value="inbound">Incoming</option></select></label><label>Maximum nodes<input id="graph-limit" aria-label="Graph node limit" type="number" min="1" value="${graphLimit}"></label><label>Traversal depth<input id="graph-depth" aria-label="Graph traversal depth" type="number" min="1" value="${graphDepth}"></label><button id="graph-apply" type="button">Apply</button><button id="graph-clear-filters" type="button">Clear filters</button></div></details><button id="graph-back" type="button" ${graphHistory.length ? '' : 'disabled'}>Back</button><button id="graph-zoom-in" type="button" aria-label="Zoom in">+</button><button id="graph-zoom-out" type="button" aria-label="Zoom out">−</button><button id="graph-reset" type="button">Fit graph</button>${activeInvestigation ? `<button id="graph-follow" type="button">${investigationVisible ? 'Show graph context' : 'Show investigation'}</button>` : ''}</div><div class="graph-filter-summary" id="graph-filter-summary"></div><div class="graph-selection"><span id="graph-selected-label" data-selection-name hidden></span><button id="graph-expand" type="button" hidden>Expand neighbors</button><button id="graph-neighborhood" type="button" hidden>Focus neighborhood</button><button id="graph-clear-selection" type="button" hidden>Clear selection</button><button id="graph-scope" type="button" disabled hidden>Use for question</button><button id="graph-compare-selection" type="button" hidden>Use for comparison</button><button id="graph-inspect" type="button" hidden>Open Inspector</button></div><div class="graph-shell"><div id="graph" class="graph" role="img" aria-label="Development Intelligence graph. Use the list view for keyboard navigation."></div><div id="graph-status" class="graph-status" role="status">Loading graph…</div></div><div id="graph-information"></div><div id="graph-choices"></div>`;
   const renderFilteredProjection = () => {
     if (!renderer) { void renderGraph(root, epoch); return; }
     const positions: GraphPositions = { ...supplied?.positions };
@@ -751,6 +763,8 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     const neighborhood = root.querySelector<HTMLButtonElement>('#graph-neighborhood')!;
     neighborhood.hidden = false; neighborhood.disabled = displayedContext.subject === graphSelected && !displayedContext.investigation;
     root.querySelector<HTMLButtonElement>('#graph-expand')!.hidden = false;
+    const inspect = root.querySelector<HTMLButtonElement>('#graph-inspect')!;
+    inspect.hidden = false; inspect.onclick = () => { if (viewerConfig.graphDocument) parent.postMessage({ type: 'di-show-shared-pane', kind: 'inspector' }, location.origin); else document.dispatchEvent(new Event('di-show-inspector')); };
     root.querySelector<HTMLButtonElement>('#graph-clear-selection')!.hidden = false;
   }
   const graph = new MultiGraph({ allowSelfLoops: false });
@@ -794,7 +808,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     });
   };
   try {
-    renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: .35, labelGridCellSize: 85, labelRenderedSizeThreshold: 5, zIndex: true,
+    renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: .65, labelGridCellSize: 100, labelRenderedSizeThreshold: 3, zIndex: true,
     nodeReducer: (id, data) => {
       const focus = focusedNodes();
       if (!focus.size) return { ...data, color: selected?.focusNodeIds?.includes(id) ? '#f6c95f' : data.color };
@@ -845,6 +859,8 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     const neighborhood = root.querySelector<HTMLButtonElement>('#graph-neighborhood')!;
     neighborhood.hidden = false; neighborhood.disabled = displayedContext.subject === graphSelected && !displayedContext.investigation;
     root.querySelector<HTMLButtonElement>('#graph-expand')!.hidden = false;
+    const inspect = root.querySelector<HTMLButtonElement>('#graph-inspect')!;
+    inspect.hidden = false; inspect.onclick = () => { if (viewerConfig.graphDocument) parent.postMessage({ type: 'di-show-shared-pane', kind: 'inspector' }, location.origin); else document.dispatchEvent(new Event('di-show-inspector')); };
     root.querySelector<HTMLButtonElement>('#graph-clear-selection')!.hidden = false;
     void openInspector(event.node, undefined, String(graph.getNodeAttribute(event.node, 'label')));
     if (directionChangedSubject) void renderGraph(root, epoch);
@@ -912,7 +928,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     ++graphIntentSequence; graphSelected = ''; graphDirectionFilter = ''; selectedGraphNodes.clear(); selectedGraphEdges.clear(); hoveredNode = '';
     if (directionWasActive) { void renderGraph(root, epoch); return; }
     root.querySelector<HTMLElement>('#graph-selected-label')!.hidden = true;
-    for (const id of ['graph-expand', 'graph-neighborhood', 'graph-clear-selection', 'graph-scope', 'graph-compare-selection']) root.querySelector<HTMLButtonElement>(`#${id}`)!.hidden = true;
+    for (const id of ['graph-expand', 'graph-neighborhood', 'graph-clear-selection', 'graph-scope', 'graph-compare-selection', 'graph-inspect']) root.querySelector<HTMLButtonElement>(`#${id}`)!.hidden = true;
     renderer?.refresh();
   });
   root.querySelector<HTMLButtonElement>('#graph-scope')?.addEventListener('click', () => {
@@ -1567,7 +1583,7 @@ if (viewerElement('question-dock')) {
     const next = JSON.stringify(layout); if (next === lastLayout) return; lastLayout = next;
     parent.postMessage({ type: 'di-layout', layout }, location.origin);
   };
-  const filesPane = document.createElement('div'); filesPane.className = 'inspector-body'; filesPane.hidden = true;
+  const filesPane = document.createElement('div'); filesPane.className = 'inspector-body di-file-tree'; filesPane.hidden = true;
   filesPane.hidden = false;
   const fileLanguage = (file: string) => {
     if (/\.(tsx?|jsx?)$/i.test(file)) return javascript({ typescript: /\.tsx?$/i.test(file), jsx: /\.[jt]sx$/i.test(file) });
@@ -1586,6 +1602,7 @@ if (viewerElement('question-dock')) {
     .shell{display:flex;flex-direction:column;min-width:0;min-height:0}.di-dockview{flex:1;min-height:0;width:100%}
     .di-dockview .workspace,.di-dockview .inspector,.di-source-pane{height:100%;width:100%;min-width:0;min-height:0;overflow:auto}
     .di-source-pane{display:flex;flex-direction:column;background:#090f18}
+    .di-file-tree .nav-button{display:block;width:100%;padding:5px 8px;margin:1px 0;overflow-wrap:anywhere}.di-file-tree details{padding-left:12px}.di-file-tree summary{padding:5px 0;cursor:pointer}
     .di-dockview #question-dock{height:100%;max-height:none;resize:none;overflow:auto;padding:8px;background:#0b1420}
     .di-dockview #question-dock .query-box{grid-template-columns:minmax(0,1fr) minmax(90px,140px) auto;margin:0}
     .di-dockview #question-dock .query-box:has(#query-source[hidden]){grid-template-columns:minmax(0,1fr) auto}
@@ -1600,8 +1617,7 @@ if (viewerElement('question-dock')) {
     .di-dockview .workspace #content:has(.graph-shell){display:flex;flex-direction:column;overflow:hidden}
     .di-dockview .investigation-layout:has(.graph-shell){flex:1;min-height:0;align-items:stretch}
     .di-dockview #explore-result:has(.graph-shell){display:flex;flex-direction:column;min-height:0}
-    .di-dockview .graph-shell{flex:1;height:auto;min-height:0}
-    @media(max-height:650px){.di-dockview .workspace #content:has(.graph-shell){display:block;overflow:auto}.di-dockview .investigation-layout:has(.graph-shell),.di-dockview #explore-result:has(.graph-shell){display:block}.di-dockview .graph-shell{height:260px;min-height:260px}}
+    .di-dockview .graph-shell{flex:1;height:auto;min-height:180px}
     .di-layout-toolbar{position:relative;padding:6px 10px;border-bottom:1px solid #26364d;background:#0c131e}
     .di-layout-toolbar>summary{display:inline-block;cursor:pointer;color:#dbe7f6;font-size:12px;padding:6px 9px;border:1px solid #334963;border-radius:5px;background:#14243a}
     .di-layout-menu{position:absolute;z-index:21;top:100%;left:10px;display:grid;gap:6px;min-width:180px;padding:10px;background:#101b29;border:1px solid #334963;border-radius:6px;box-shadow:0 8px 24px #0008}
@@ -1759,7 +1775,10 @@ if (viewerElement('question-dock')) {
     const message = document.createElement('p');
     message.textContent = kind === 'files' ? 'Open a graph to browse its files.' : kind === 'inspector' ? 'Open a graph and select an item to inspect it.' : 'Open a graph to ask questions.';
     message.style.cssText = 'margin:16px;color:#a8b8ca;font:13px/1.5 system-ui,sans-serif';
-    surface.replaceChildren(message);
+    const open = document.createElement('button'); open.type = 'button'; open.textContent = 'Open Graph Library';
+    open.style.cssText = 'margin:0 16px;padding:6px 9px;color:#dbe7f6;background:#14243a;border:1px solid #334963;border-radius:5px;cursor:pointer';
+    open.onclick = () => addPanel('graphs');
+    surface.replaceChildren(message, open);
   }
   const clearSharedPanes = () => {
     for (const kind of ['files', 'inspector', 'questions'] as const) {
@@ -1843,19 +1862,20 @@ if (viewerElement('question-dock')) {
       if (inspectorPanel) inspectorPanel.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'right' });
       if (questions && inspectorPanel && questions.group !== inspectorPanel.group) questions.api.moveTo({ group: inspectorPanel.group, position: 'center' });
       if (!compact) { dockApi.getPanel('graphs')?.group.api.setSize({ width: 240 }); inspectorPanel?.group.api.setSize({ width: 280 }); }
-      dockApi.getPanel('activity')?.api.close(); anchor.api.setActive(); return;
+      anchor.api.setActive(); return;
     }
     dockApi.clear();
     if (viewerConfig.shellOnly && panes.home) { addPanel('home'); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left'); for (const kind of ['files', 'inspector', 'questions'] as const) ensureSharedPane(kind); dockApi.getPanel('home')?.api.setActive(); }
     else { addPanel('graph'); addPanel('questions'); addPanel('inspector'); if (panes.graphs) { addPanel('graphs'); addPanel('files', 'within'); dockApi.getPanel('graphs')?.api.setActive(); } dockApi.getPanel('graph')?.api.setActive(); }
   };
   document.addEventListener('di-show-questions', () => addPanel('questions'));
+  document.addEventListener('di-show-inspector', () => addPanel('inspector'));
   resetLayout();
   const layoutControls = document.createElement('details'); layoutControls.className = 'di-layout-toolbar';
   const layoutSummary = document.createElement('summary'); layoutSummary.textContent = 'Layout';
   const layoutMenu = document.createElement('div'); layoutMenu.className = 'di-layout-menu';
   layoutControls.append(layoutSummary, layoutMenu);
-  for (const [label, action] of [...(panes.graphs ? [['Graph Library', () => addPanel('graphs')], ['Home', () => addPanel('home')], ['Activity', () => addPanel('activity')]] as const : []), ...(viewerConfig.shellOnly ? [] : [['Graph', () => addPanel('graph')], ['Questions', () => addPanel('questions')], ['Inspector', () => addPanel('inspector')], ['File Tree', () => addPanel('files', 'within')]] as const), ['Reset layout', resetLayout] as const]) {
+  for (const [label, action] of [...(panes.graphs ? [['Graph Library', () => addPanel('graphs')], ['Home', () => addPanel('home')], ['Activity', () => addPanel('activity')]] as const : []), ...(viewerConfig.shellOnly ? [] : [['Graph', () => addPanel('graph')], ['Questions', () => addPanel('questions')], ['Inspector', () => addPanel('inspector')], ['File Tree', () => addPanel('files', 'within')]] as const), ['Arrange for investigation', resetLayout] as const]) {
     const button = document.createElement('button'); button.type = 'button'; button.textContent = label; button.onclick = () => { action(); layoutControls.open = false; }; layoutMenu.append(button);
   }
   if (viewerConfig.shellOnly) for (const [label, id] of [['File Tree', 'files'], ['Inspector', 'inspector'], ['Questions', 'questions']] as const) {
