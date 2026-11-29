@@ -41,8 +41,44 @@ export function observedGraphIds(graph: IntelligenceGraph, value: unknown, index
   return { nodeIds: [...nodes], edgeIds: [...edges] };
 }
 
+/** Resolve one displayed call occurrence to its unique source effect. */
+export function sourceEffectForCall(item: any, families: any[], linkedEffects: ReadonlySet<string>): any | null {
+  if (item.edge.kind !== 'calls-site') return null;
+  const offset = /:call-offset-(\d+)-\d+$/u.exec(item.to?.locator ?? '')?.[1];
+  if (!offset) return null;
+  const family = families.find((entry: any) => entry.subjectId === item.edge.from);
+  const matches = (family?.facts ?? []).filter((fact: any) => fact.kind === 'source-effect'
+    && fact.effectKind === 'call' && fact.sourceId === item.to?.sourceId
+    && (linkedEffects.has(fact.id) || fact.locator.endsWith(`:effect-offset-${offset}`)));
+  return matches.length === 1 ? matches[0] : null;
+}
+
 export function questionSelection(graph: IntelligenceGraph, result: any) {
   const grouped = Array.isArray(result.connectedGroups);
+  const displayedRelationships = (result.navigation?.relationships ?? [])
+    .filter((item: any) => item.edge.status === 'resolved' || item.edge.status === 'candidate');
+  // A direct relationship answer displays its selected edges. Other source
+  // families and bindings remain in the result for inspection; bringing all of
+  // them into the graph would make the visual selection describe another view.
+  const relationshipFocus = !grouped && result.interpretation?.selection !== 'terms'
+    && !result.interpretation?.negated && result.navigation?.relationshipKinds?.length
+    && displayedRelationships.length > 0;
+  // A displayed written call may have an exact source-effect record containing
+  // its conditions. Keep those facts rather than every fact owned by the caller.
+  const siteItems = relationshipFocus ? displayedRelationships.filter((item: any) => item.edge.kind === 'calls-site') : [];
+  const siteIds = new Set<string>(siteItems.map((item: any) => item.to?.id).filter((id: unknown): id is string => typeof id === 'string'));
+  const siteEdges = siteIds.size ? indexedIncidentEdges(graph, siteIds, 'inbound') ?? graph.edges : [];
+  const directSourceNodes = new Set<string>();
+  for (const item of siteItems) {
+    const effects = new Set<string>(siteEdges.flatMap(edge => edge.kind === 'contains-source-call'
+      && edge.status === 'resolved' && edge.to === item.to?.id && edge.from ? [edge.from] : []));
+    const fact = sourceEffectForCall(item, result.sourceFamilies ?? [], effects);
+    if (!fact) continue;
+    directSourceNodes.add(fact.id);
+    for (const requirement of fact.requirements ?? []) {
+      if (typeof requirement.conditionNodeId === 'string') directSourceNodes.add(requirement.conditionNodeId);
+    }
+  }
   const subjects = grouped ? result.connectedGroups.flatMap((group: any) => {
     if (!Array.isArray(group.ranking?.actionPathEdgeIds)) return group.subjects ?? [];
     const ids = new Set([group.anchorId, ...(group.ranking.actionFacts ?? []).map((match: any) => match.subjectId)]);
@@ -52,12 +88,12 @@ export function questionSelection(graph: IntelligenceGraph, result: any) {
     if (!Array.isArray(group.ranking?.actionPathEdgeIds)) return group.links ?? [];
     const ids = new Set(group.ranking.actionPathEdgeIds);
     return (group.links ?? []).filter((edge: any) => ids.has(edge.id));
-  }) : (result.navigation?.relationships ?? []).map((item: any) => item.edge);
+  }) : (relationshipFocus ? displayedRelationships : result.navigation?.relationships ?? []).map((item: any) => item.edge);
   const groupContextNodes = grouped ? result.connectedGroups.flatMap((group: any) => (group.subjects ?? []).map((node: any) => node.id)) : [];
   const groupContextEdges = grouped ? result.connectedGroups.flatMap((group: any) => (group.links ?? []).map((edge: any) => edge.id)) : [];
   const comparison = result.comparison?.items ?? [];
   const actionMatches = grouped ? result.connectedGroups.flatMap((group: any) => group.ranking?.actionFacts ?? []) : [];
-  const callEdgeIds = (result.sourceFamilies ?? []).flatMap((family: any) => (family.sourceCalls ?? [])
+  const callEdgeIds = (relationshipFocus ? [] : result.sourceFamilies ?? []).flatMap((family: any) => (family.sourceCalls ?? [])
     .flatMap((call: any) => [call.occurrenceEdgeId, call.bindingEdgeId]))
     .filter((id: unknown): id is string => typeof id === 'string');
   const focus = {
@@ -69,7 +105,7 @@ export function questionSelection(graph: IntelligenceGraph, result: any) {
   // The graph follows the displayed paths and their relevant source context.
   // Other family facts remain available in result.sourceFamilies; adding all
   // of them to the visual selection can obscure the path with unrelated code.
-  const contextNodeIds: string[] = [...groupContextNodes, ...(result.sourceFamilies ?? []).flatMap((family: any) => {
+  const contextNodeIds: string[] = [...directSourceNodes, ...groupContextNodes, ...(relationshipFocus ? [] : result.sourceFamilies ?? []).flatMap((family: any) => {
     const focused = new Set((family.focusedFacts ?? []).map((fact: any) => fact.id));
     const facts = (family.facts ?? []).filter((fact: any) => focused.has(fact.id)
       || fact.matchedKind || (fact.matchedLines ?? []).length
@@ -79,12 +115,12 @@ export function questionSelection(graph: IntelligenceGraph, result: any) {
       ...(fact.externalDeclarations ?? []).map((declaration: any) => declaration.id)])];
   })
     .filter((id: unknown): id is string => typeof id === 'string')];
-  for (const node of result.bindingGraph?.nodes ?? []) if (typeof node.id === 'string') contextNodeIds.push(node.id);
+  for (const node of relationshipFocus ? [] : result.bindingGraph?.nodes ?? []) if (typeof node.id === 'string') contextNodeIds.push(node.id);
   const selectedNodes = new Set([...focus.nodeIds, ...contextNodeIds]);
   const factEdges = (indexedIncidentEdges(graph, selectedNodes, 'outbound') ?? graph.edges).filter(edge => edge.from && edge.to && selectedNodes.has(edge.from) && selectedNodes.has(edge.to)
     && ['has-condition', 'has-effect', 'has-source-binding', 'references-binding', 'contains-source-call', 'has-declared-signature', 'has-source-control', 'requires-condition', 'calls-site'].includes(edge.kind));
   return investigationSelection(graph, 'question', { ...focus, contextNodeIds,
-    contextEdgeIds: [...groupContextEdges, ...callEdgeIds, ...factEdges.map(edge => edge.id), ...(result.bindingGraph?.edges ?? []).map((edge: any) => edge.id)], page: result.page, scope: result.scope });
+    contextEdgeIds: [...groupContextEdges, ...callEdgeIds, ...factEdges.map(edge => edge.id), ...(relationshipFocus ? [] : result.bindingGraph?.edges ?? []).map((edge: any) => edge.id)], page: result.page, scope: result.scope });
 }
 
 /** Select only the records on the requested page and on the appropriate side. */
