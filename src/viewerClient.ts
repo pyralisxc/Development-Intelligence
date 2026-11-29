@@ -13,7 +13,7 @@ import dockviewCss from 'dockview/dist/styles/dockview.css';
 
 declare global {
   interface Window {
-    __DEVINT_VIEWER__?: { project: string; ref?: string; graphId?: string; accountGraphId?: string; runOptions?: Array<{ id: string; label: string }>; section?: string; local?: boolean; machineBuild?: boolean; buildRevision?: string; revision?: string | null; shellOnly?: boolean };
+    __DEVINT_VIEWER__?: { project: string; ref?: string; graphId?: string; accountGraphId?: string; graphName?: string; runOptions?: Array<{ id: string; label: string }>; section?: string; local?: boolean; machineBuild?: boolean; buildRevision?: string; revision?: string | null; shellOnly?: boolean };
   }
 }
 
@@ -411,6 +411,11 @@ function renderInspector(): void {
     const code = data.code;
     if (!code?.lines?.length) { inspectorBody.innerHTML = empty('No single code location', 'This entity does not map cleanly to one exact source snippet. Use Explore or Query to find related implementation.'); return; }
     inspectorBody.innerHTML = `<div class="quick-note">${esc(code.file)} · revision ${esc(code.revision)}</div><div class="raw">${code.lines.map((line: any) => `<div class="code-line">${esc(String(line.line).padStart(4, ' '))}  ${esc(line.text)}</div>`).join('')}</div>`;
+    if (viewerConfig.accountGraphId && data.graphId === viewerConfig.graphId) {
+      const open = document.createElement('button'); open.type = 'button'; open.textContent = 'Open full file';
+      open.onclick = () => document.dispatchEvent(new CustomEvent('di-open-source-file', { detail: { file: code.file } }));
+      inspectorBody.prepend(open);
+    }
     return;
   }
   if (inspectorTab === 'evidence') {
@@ -1388,8 +1393,10 @@ if (document.getElementById('question-dock')) {
     .di-dockview #question-dock .query-box:has(#query-source[hidden]){grid-template-columns:minmax(0,1fr) auto}
     .di-dockview #question-dock button{background:#14243a;color:#dbe7f6;border:1px solid #334963;border-radius:5px;padding:5px 8px;cursor:pointer}
     .di-dockview .inspector{resize:none}
-    .di-dockview #graphs-panel,.di-dockview #activity-panel,.di-dockview #workbench-home{display:block;width:100%;height:100%;min-width:0;min-height:0;overflow:auto;box-sizing:border-box;padding:12px;background:#101824;color:#dbe7f6}
-    .di-dockview #graphs-panel h2,.di-dockview #activity-panel h2{font-size:15px;margin:0 0 12px}.di-dockview #graphs-panel button,.di-dockview #activity-panel button,.di-dockview #workbench-home button{background:#14243a;color:#dbe7f6;border:1px solid #334963;border-radius:5px;padding:6px 9px;cursor:pointer}
+    .di-dockview #graphs-panel,.di-dockview #activity-panel,.di-dockview #workbench-home,.di-dockview #graph-setup{width:100%;height:100%;min-width:0;min-height:0;overflow:auto;box-sizing:border-box;padding:16px;background:#101824;color:#dbe7f6}
+    .di-dockview #graphs-panel h2,.di-dockview #activity-panel h2{font-size:15px;margin:0 0 12px}.di-dockview #graphs-panel button,.di-dockview #activity-panel button,.di-dockview #workbench-home button,.di-dockview #graph-setup button,.di-graph-actions button{background:#14243a;color:#dbe7f6;border:1px solid #334963;border-radius:5px;padding:6px 9px;cursor:pointer}
+    .di-dockview #graphs-panel [data-graph-settings],.di-dockview #graphs-panel [data-build-graph]{display:none}
+    .di-graph-actions{display:flex;gap:6px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid #26364d}
     .di-dockview .graph-item,.di-dockview .activity-entry{padding:10px 0;border-bottom:1px solid #33445a}.di-dockview .graph-meta,.di-dockview .build-state{display:grid;gap:3px;margin-top:6px;font-size:12px;color:#a8bbd0;overflow-wrap:anywhere}.di-dockview .home-summary,.di-dockview .home-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 
     .di-dockview .workspace #content:has(.graph-shell){display:flex;flex-direction:column;overflow:hidden}
@@ -1405,6 +1412,19 @@ if (document.getElementById('question-dock')) {
     .di-move-controls label{display:grid;gap:4px}.di-move-controls select{background:#0d1624;color:#edf4ff;border:1px solid #334963;border-radius:5px;padding:6px}
     .di-source-pane button[aria-current="true"]{border-color:#75d6f5;background:#1b3850}
   `; document.head.append(style);
+  if (viewerConfig.accountGraphId) {
+    const actions = document.createElement('div'); actions.className = 'di-graph-actions'; actions.setAttribute('aria-label', 'Graph actions');
+    for (const [label, target] of [['Graph', 'explore'], ['Changes', 'changes'], ['Parity', 'parity'], ['Sources', 'sources']] as const) {
+      const control = document.createElement('button'); control.type = 'button'; control.textContent = label;
+      control.onclick = () => document.querySelector<HTMLButtonElement>(`[data-section="${target}"]`)?.click(); actions.append(control);
+    }
+    for (const [label, attribute] of [['Settings', 'data-graph-settings'], ['Build snapshot', 'data-build-graph']] as const) {
+      const control = document.createElement('button'); control.type = 'button'; control.textContent = label;
+      control.onclick = () => { try { const list = parent.document.getElementById('graphs') ?? document.getElementById('graphs'); const matching = Array.from(list?.querySelectorAll<HTMLButtonElement>(`[${attribute}]`) ?? []).find(item => item.getAttribute(attribute) === viewerConfig.accountGraphId); matching?.click(); } catch { /* The account shell owns graph settings and build actions. */ } };
+      actions.append(control);
+    }
+    graphPane.prepend(actions);
+  }
   const parkedPanels = document.createElement('div'); parkedPanels.hidden = true;
   shell.replaceChildren(navigation, host, parkedPanels);
   const panes: Record<string, HTMLElement> = { graph: graphPane, questions: dock, inspector, files: filesPane, source: sourcePane };
@@ -1453,7 +1473,7 @@ if (document.getElementById('question-dock')) {
   } });
   const addPanel = (id: string, placement?: 'left' | 'right' | 'above' | 'below' | 'within', size?: number) => {
     const existing = dockApi.getPanel(id); if (existing) { existing.api.setActive(); return; }
-    const titles: Record<string, string> = { graph: 'Graph', questions: 'Questions', inspector: 'Inspector', files: 'File Tree', source: 'Source', graphs: 'Graph Library', activity: 'Activity', home: 'Home', setup: panes.setup?.dataset.title || 'Graph' };
+    const titles: Record<string, string> = { graph: viewerConfig.graphName || 'Graph', questions: 'Questions', inspector: 'Inspector', files: 'File Tree', source: 'Source', graphs: 'Graph Library', activity: 'Activity', home: 'Home', setup: panes.setup?.dataset.title || 'Graph' };
     const graphWidth = dockApi.getPanel('graph')?.group.api.width ?? host.clientWidth;
     // Dockview may take space from neighboring groups as well as the reference
     // group. Keep Source in the graph group unless the whole row has room for
@@ -1539,6 +1559,7 @@ if (document.getElementById('question-dock')) {
     // cannot be reconstructed from layout data alone; reopen it from Library.
     if (viewerConfig.shellOnly) dockApi.getPanel('setup')?.api.close();
     if (!viewerConfig.shellOnly && !dockApi.getPanel('graph')) addPanel('graph');
+    if (viewerConfig.graphName) dockApi.getPanel('graph')?.api.setTitle(viewerConfig.graphName);
     if (panes.graphs && !dockApi.getPanel('graphs')) addPanel('graphs');
     requestAnimationFrame(() => { layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); });
   });
@@ -1548,6 +1569,7 @@ if (document.getElementById('question-dock')) {
     const saved = layouts[layoutKey()];
     if (saved) { try { dockApi.fromJSON(saved); } catch { resetLayout(); } } else resetLayout();
     if (!viewerConfig.shellOnly && !dockApi.getPanel('graph')) addPanel('graph');
+    if (viewerConfig.graphName) dockApi.getPanel('graph')?.api.setTitle(viewerConfig.graphName);
     if (panes.graphs && !dockApi.getPanel('graphs')) addPanel('graphs');
     requestAnimationFrame(() => { layoutReady = true; saveLayout(); });
   });
@@ -1564,6 +1586,10 @@ if (document.getElementById('question-dock')) {
     const panel = dockApi.addPanel({ id, component: 'source-file', params: { file }, title: file.split('/').pop() ?? file, renderer: 'always', position: { referencePanel: 'graph', direction: 'within' } });
     panel.api.setActive();
   };
+  document.addEventListener('di-open-source-file', event => {
+    const file = (event as CustomEvent<{ file?: unknown }>).detail?.file;
+    if (typeof file === 'string' && file) void openFile(file);
+  });
   let loaded = false, filesLoading = false;
   const loadFiles = async () => {
     if (loaded || filesLoading) return;
