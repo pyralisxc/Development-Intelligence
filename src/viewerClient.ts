@@ -120,10 +120,11 @@ graphStyles.textContent = `
   .di-dockview .inspector:has(#inspector-progress:not(:empty):not([hidden])){grid-template-rows:auto auto auto auto minmax(0,1fr)}
   .graph-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:7px}
   .graph-toolbar button,.graph-toolbar summary,.graph-selection button{font-size:12px}
-  .graph-filters{position:relative;color:#c6d8e8;font-size:12px}
-  .graph-filters summary{cursor:pointer;list-style:none;border:1px solid #38516e;border-radius:6px;background:#14243a;padding:6px 9px}
+  .graph-filters,.graph-browse{position:relative;color:#c6d8e8;font-size:12px}
+  .graph-filters summary,.graph-browse summary{cursor:pointer;list-style:none;border:1px solid #38516e;border-radius:6px;background:#14243a;padding:6px 9px}
   .graph-filter-menu{position:absolute;top:calc(100% + 5px);left:0;z-index:12;width:min(360px,calc(100vw - 36px));max-height:min(480px,65vh);overflow:auto;padding:10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:7px;background:#101c2b;border:1px solid #38516e;border-radius:8px;box-shadow:0 10px 30px #000a}
   .graph-filter-menu label{display:grid;gap:3px;min-width:0}.graph-filter-menu label:nth-child(-n+3){grid-column:1/-1}.graph-filter-menu select,.graph-filter-menu input{width:100%;min-width:0;background:#0d1624;color:#edf4ff;border:1px solid #38516e;border-radius:5px;padding:5px}
+  .graph-browse-menu{position:absolute;top:calc(100% + 5px);left:0;z-index:15;width:min(400px,calc(100vw - 36px));max-height:min(500px,65vh);overflow:auto;padding:10px;background:#101c2b;border:1px solid #38516e;border-radius:8px;box-shadow:0 10px 30px #000a}.graph-browse-menu label{display:grid;gap:4px}.graph-browse-menu input{width:100%;min-width:0;padding:7px;background:#0d1624;color:#edf4ff;border:1px solid #38516e;border-radius:5px}.graph-browse-menu p{font-size:11px;color:#b6c7d7;margin:8px 0}.graph-browse-list{display:grid;gap:3px}.graph-browse-list button{display:block;width:100%;text-align:left}.graph-browse-list strong,.graph-browse-list small{display:block;overflow-wrap:anywhere}.graph-browse-list small{color:#a9bed2;margin-top:3px}.graph-browse-more{margin-top:8px}
   .graph-selection{position:relative;z-index:3;display:flex;align-items:center;gap:5px;flex-wrap:wrap;pointer-events:none}
   .graph-selection:not(:has([data-selection-name]:not([hidden]))){display:none}.graph-selection{padding:0 0 7px}.graph-selection>*{pointer-events:auto}.graph-selection [data-selection-name]{padding:6px 8px;border-radius:5px;background:#152a3b;color:#e8f7ff;font-size:12px;max-width:45%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .graph-shell{background:radial-gradient(ellipse at 50% 35%,#12283a 0%,#0a1523 55%,#070d15 100%)}
@@ -668,7 +669,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
   stopGraphLayout();
   graphResizeObserver?.disconnect(); graphResizeObserver = null;
   renderer?.kill(); renderer = null;
-  root.innerHTML = `<div class="graph-toolbar"><div class="segmented" aria-label="Graph view">${(['architecture', 'parity', 'code'] as GraphLens[]).map(lens => `<button type="button" data-lens="${lens}" aria-pressed="${graphLens === lens}" class="${graphLens === lens ? 'active' : ''}">${lens}</button>`).join('')}</div><details class="graph-filters"><summary>Filters${graphKindFilter || graphStatusFilter || graphRelationshipFilter || graphDirectionFilter || graphLimit !== 700 || graphDepth !== 2 ? ' • active' : ''}</summary><div class="graph-filter-menu"><label>Subject kind<select id="graph-kind" aria-label="Subject kind"><option value="">All visible kinds</option></select></label><label>Relationship kind<select id="graph-edge-kind" aria-label="Relationship kind"><option value="">All visible relationships</option></select></label><label>Relationship status<select id="graph-edge-status" aria-label="Relationship status"><option value="">All statuses</option><option value="resolved">Resolved</option><option value="candidate">Candidate</option><option value="unresolved">Unresolved</option></select></label><label>Direction from selected subject<select id="graph-direction" aria-label="Direction from selected subject"><option value="">Both directions</option><option value="outbound">Outgoing</option><option value="inbound">Incoming</option></select></label><label>Maximum nodes<input id="graph-limit" aria-label="Graph node limit" type="number" min="1" value="${graphLimit}"></label><label>Traversal depth<input id="graph-depth" aria-label="Graph traversal depth" type="number" min="1" value="${graphDepth}"></label><button id="graph-apply" type="button">Apply</button><button id="graph-clear-filters" type="button">Clear filters</button></div></details><button id="graph-back" type="button" ${graphHistory.length ? '' : 'disabled'}>Back</button><button id="graph-zoom-in" type="button" aria-label="Zoom in">+</button><button id="graph-zoom-out" type="button" aria-label="Zoom out">−</button><button id="graph-reset" type="button">Fit graph</button>${activeInvestigation ? `<button id="graph-follow" type="button">${investigationVisible ? 'Show graph context' : 'Show investigation'}</button>` : ''}</div><div class="graph-filter-summary" id="graph-filter-summary"></div><div class="graph-selection"><span id="graph-selected-label" data-selection-name hidden></span><button id="graph-expand" type="button" hidden>Expand neighbors</button><button id="graph-neighborhood" type="button" hidden>Focus neighborhood</button><button id="graph-clear-selection" type="button" hidden>Clear selection</button><button id="graph-scope" type="button" disabled hidden>Use for question</button><button id="graph-compare-selection" type="button" hidden>Use for comparison</button><button id="graph-inspect" type="button" hidden>Open Inspector</button></div><div class="graph-shell"><div id="graph" class="graph" role="img" aria-label="Development Intelligence graph. Use the list view for keyboard navigation."></div><div id="graph-status" class="graph-status" role="status">Loading graph…</div></div><div id="graph-information"></div><div id="graph-choices"></div>`;
+  root.innerHTML = `<div class="graph-toolbar"><div class="segmented" aria-label="Graph view">${(['architecture', 'parity', 'code'] as GraphLens[]).map(lens => `<button type="button" data-lens="${lens}" aria-pressed="${graphLens === lens}" class="${graphLens === lens ? 'active' : ''}">${lens}</button>`).join('')}</div><details class="graph-filters"><summary>Filters${graphKindFilter || graphStatusFilter || graphRelationshipFilter || graphDirectionFilter || graphLimit !== 700 || graphDepth !== 2 ? ' • active' : ''}</summary><div class="graph-filter-menu"><label>Subject kind<select id="graph-kind" aria-label="Subject kind"><option value="">All visible kinds</option></select></label><label>Relationship kind<select id="graph-edge-kind" aria-label="Relationship kind"><option value="">All visible relationships</option></select></label><label>Relationship status<select id="graph-edge-status" aria-label="Relationship status"><option value="">All statuses</option><option value="resolved">Resolved</option><option value="candidate">Candidate</option><option value="unresolved">Unresolved</option></select></label><label>Direction from selected subject<select id="graph-direction" aria-label="Direction from selected subject"><option value="">Both directions</option><option value="outbound">Outgoing</option><option value="inbound">Incoming</option></select></label><label>Maximum nodes<input id="graph-limit" aria-label="Graph node limit" type="number" min="1" value="${graphLimit}"></label><label>Traversal depth<input id="graph-depth" aria-label="Graph traversal depth" type="number" min="1" value="${graphDepth}"></label><button id="graph-apply" type="button">Apply</button><button id="graph-clear-filters" type="button">Clear filters</button></div></details><details class="graph-browse" hidden><summary>Browse subjects</summary><div class="graph-browse-menu"><label>Find in displayed graph<input type="search" id="graph-browse-search" placeholder="Name, kind, or source path"></label><p id="graph-browse-count" role="status"></p><div id="graph-browse-list" class="graph-browse-list"></div><button id="graph-browse-more" class="graph-browse-more" type="button" hidden>Show more</button></div></details><button id="graph-back" type="button" ${graphHistory.length ? '' : 'disabled'}>Back</button><button id="graph-zoom-in" type="button" aria-label="Zoom in">+</button><button id="graph-zoom-out" type="button" aria-label="Zoom out">−</button><button id="graph-reset" type="button">Fit graph</button>${activeInvestigation ? `<button id="graph-follow" type="button">${investigationVisible ? 'Show graph context' : 'Show investigation'}</button>` : ''}</div><div class="graph-filter-summary" id="graph-filter-summary"></div><div class="graph-selection"><span id="graph-selected-label" data-selection-name role="status" aria-live="polite" hidden></span><button id="graph-expand" type="button" hidden>Expand neighbors</button><button id="graph-neighborhood" type="button" hidden>Focus neighborhood</button><button id="graph-clear-selection" type="button" hidden>Clear selection</button><button id="graph-scope" type="button" disabled hidden>Use for question</button><button id="graph-compare-selection" type="button" hidden>Use for comparison</button><button id="graph-inspect" type="button" hidden>Open Inspector</button></div><div class="graph-shell"><div id="graph" class="graph" role="img" aria-label="Development Intelligence graph. Use the list view for keyboard navigation."></div><div id="graph-status" class="graph-status" role="status">Loading graph…</div></div><div id="graph-information"></div><div id="graph-choices"></div>`;
   const renderFilteredProjection = () => {
     if (!renderer) { void renderGraph(root, epoch); return; }
     const positions: GraphPositions = { ...supplied?.positions };
@@ -844,27 +845,65 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
   if (restoreCamera) renderer.getCamera().setState(restoreCamera);
   renderer.on('enterNode', ({ node }) => { hoveredNode = node; renderer?.refresh(); });
   renderer.on('leaveNode', () => { hoveredNode = ''; renderer?.refresh(); });
-  renderer.on('clickNode', event => {
+  const selectGraphNode = (node: string, extend = false): boolean => {
     ++graphIntentSequence; preserveGraphSelection();
-    const directionChangedSubject = Boolean(graphDirectionFilter && graphSelected !== event.node);
-    graphSelected = event.node;
-    if (event.event.original.shiftKey) { if (selectedGraphNodes.has(event.node)) selectedGraphNodes.delete(event.node); else selectedGraphNodes.add(event.node); }
-    else { selectedGraphNodes.clear(); selectedGraphNodes.add(event.node); }
+    const directionChangedSubject = Boolean(graphDirectionFilter && graphSelected !== node);
+    graphSelected = node;
+    if (extend) { if (selectedGraphNodes.has(node)) selectedGraphNodes.delete(node); else selectedGraphNodes.add(node); }
+    else { selectedGraphNodes.clear(); selectedGraphNodes.add(node); }
     renderer?.refresh();
     const button = root.querySelector<HTMLButtonElement>('#graph-scope');
     if (button) { button.disabled = false; button.hidden = false; }
     const compare = root.querySelector<HTMLElement>('#graph-compare-selection'); if (compare) compare.hidden = false;
     const label = root.querySelector<HTMLElement>('#graph-selected-label');
-    if (label) { label.textContent = `Selected: ${graph.getNodeAttribute(event.node, 'label')}${selectedGraphNodes.size > 1 ? ` · ${selectedGraphNodes.size} selected` : ''}`; label.hidden = false; }
+    if (label) { label.textContent = `Selected: ${graph.getNodeAttribute(node, 'label')}${selectedGraphNodes.size > 1 ? ` · ${selectedGraphNodes.size} selected` : ''}`; label.hidden = false; }
     const neighborhood = root.querySelector<HTMLButtonElement>('#graph-neighborhood')!;
     neighborhood.hidden = false; neighborhood.disabled = displayedContext.subject === graphSelected && !displayedContext.investigation;
     root.querySelector<HTMLButtonElement>('#graph-expand')!.hidden = false;
     const inspect = root.querySelector<HTMLButtonElement>('#graph-inspect')!;
     inspect.hidden = false; inspect.onclick = () => { if (viewerConfig.graphDocument) parent.postMessage({ type: 'di-show-shared-pane', kind: 'inspector' }, location.origin); else document.dispatchEvent(new Event('di-show-inspector')); };
     root.querySelector<HTMLButtonElement>('#graph-clear-selection')!.hidden = false;
-    void openInspector(event.node, undefined, String(graph.getNodeAttribute(event.node, 'label')));
+    void openInspector(node, undefined, String(graph.getNodeAttribute(node, 'label')));
     if (directionChangedSubject) void renderGraph(root, epoch);
-  });
+    return directionChangedSubject;
+  };
+  renderer.on('clickNode', event => { selectGraphNode(event.node, event.event.original.shiftKey); });
+  let browseFocused = '';
+  const centerSubject = (id: string) => {
+    if (!renderer || !graph.hasNode(id)) return;
+    const node = renderer.getNodeDisplayData(id); if (!node) return;
+    const target = { x: node.x, y: node.y, ratio: Math.min(renderer.getCamera().getState().ratio, .32) };
+    if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) renderer.getCamera().setState(target);
+    else void renderer.getCamera().animate(target, { duration: 180 });
+  };
+  const browser = root.querySelector<HTMLDetailsElement>('.graph-browse')!; browser.hidden = false;
+  const search = root.querySelector<HTMLInputElement>('#graph-browse-search')!;
+  const list = root.querySelector<HTMLElement>('#graph-browse-list')!;
+  const count = root.querySelector<HTMLElement>('#graph-browse-count')!;
+  const more = root.querySelector<HTMLButtonElement>('#graph-browse-more')!;
+  let browseLimit = 30;
+  const subjects = projection.nodes.filter(node => graph.hasNode(node.id)).sort((a, b) => graph.degree(b.id) - graph.degree(a.id) || String(a.name ?? a.id).localeCompare(String(b.name ?? b.id)));
+  const drawSubjects = () => {
+    const terms = search.value.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const matches = subjects.filter(node => { const text = `${node.name ?? ''} ${node.kind} ${node.locator ?? ''} ${node.id}`.toLocaleLowerCase(); return terms.every(term => text.includes(term)); });
+    count.textContent = `Showing ${Math.min(browseLimit, matches.length)} of ${matches.length} matching subjects in this displayed graph${projection.truncated ? ' · projection is bounded' : ''}. Ordered by visible connections.`;
+    list.replaceChildren();
+    for (const node of matches.slice(0, browseLimit)) {
+      const button = document.createElement('button'); button.type = 'button';
+      const name = document.createElement('strong'); name.textContent = node.name ?? node.id;
+      const detail = document.createElement('small'); detail.textContent = `${node.kind} · ${graph.degree(node.id)} visible connections${node.locator ? ` · ${node.locator}` : ''}`;
+      button.append(name, detail); button.onclick = () => {
+        browseFocused = node.id; const reloading = selectGraphNode(node.id);
+        if (!reloading) centerSubject(node.id);
+        browser.open = false; browser.querySelector<HTMLElement>('summary')?.focus();
+      }; list.append(button);
+    }
+    more.hidden = matches.length <= browseLimit;
+  };
+  search.addEventListener('input', () => { browseLimit = 30; drawSubjects(); });
+  more.onclick = () => { browseLimit += 30; drawSubjects(); if (more.hidden) search.focus(); };
+  browser.addEventListener('toggle', () => { if (browser.open) { drawSubjects(); search.focus(); } });
+  browser.addEventListener('keydown', event => { if (event.key === 'Escape' && browser.open) { event.preventDefault(); browser.open = false; browser.querySelector<HTMLElement>('summary')?.focus(); } });
   renderer.on('clickEdge', event => {
     ++graphIntentSequence; preserveGraphSelection();
     if (event.event.original.shiftKey) { if (selectedGraphEdges.has(event.edge)) selectedGraphEdges.delete(event.edge); else selectedGraphEdges.add(event.edge); }
@@ -974,7 +1013,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
           const point = layoutGraph.getNodeAttributes(id);
           return Number.isFinite(point.x) && Number.isFinite(point.y) ? { ...attributes, x: point.x, y: point.y } : attributes;
         }, { attributes: ['x', 'y'] });
-        visibleRenderer.refresh(); graphStatus.textContent = statusText;
+        visibleRenderer.refresh(); if (browseFocused && graphSelected === browseFocused) centerSubject(browseFocused); graphStatus.textContent = statusText;
       }, graph.order > 250 ? 1600 : 900);
     } catch {
       stopGraphLayout();
