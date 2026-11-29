@@ -771,7 +771,23 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     }
     return focusCache;
   };
-  renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: .35, labelGridCellSize: 85, labelRenderedSizeThreshold: 5, zIndex: true,
+  const showGraphUnavailable = () => {
+    if (!current()) return;
+    stopGraphLayout(); graphResizeObserver?.disconnect(); graphResizeObserver = null;
+    const previous = renderer; renderer = null;
+    try { previous?.kill(); } catch { /* A lost graphics context may already be unusable. */ }
+    container.removeAttribute('role'); container.removeAttribute('aria-label');
+    container.style.overflow = 'auto'; container.style.padding = '16px';
+    container.innerHTML = `<div class="card"><h3>Graph display unavailable</h3><p>The browser could not display the graph. You can inspect the subjects below, use File Tree, or retry the graph.</p><button type="button" id="retry-graph-display">Retry graph display</button><h3>Visible subjects</h3><div class="list">${projection.nodes.map(nodeRow).join('')}</div></div>`;
+    graphStatus.textContent = `${projection.nodes.length} subjects available in the list`;
+    for (const id of ['graph-zoom-in', 'graph-zoom-out', 'graph-reset']) { const button = root.querySelector<HTMLButtonElement>('#' + id); if (button) button.disabled = true; }
+    wireNodeButtons(container, projection.graphId);
+    container.querySelector<HTMLButtonElement>('#retry-graph-display')?.addEventListener('click', () => {
+      void renderGraph(root, epoch, restoreCamera, { ...supplied, projection: allProjection });
+    });
+  };
+  try {
+    renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: .35, labelGridCellSize: 85, labelRenderedSizeThreshold: 5, zIndex: true,
     nodeReducer: (id, data) => {
       const focus = focusedNodes();
       if (!focus.size) return { ...data, color: selected?.focusNodeIds?.includes(id) ? '#f6c95f' : data.color };
@@ -792,7 +808,17 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
       ctx.fillStyle = '#132a3c'; ctx.beginPath(); ctx.roundRect(x, y, width, 24, 5); ctx.fill();
       ctx.fillStyle = '#f2fbff'; ctx.textBaseline = 'middle'; ctx.fillText(label, x + 7, data.y); ctx.restore();
     },
-  });
+    });
+  } catch (error) {
+    console.warn('Graph display could not be initialized:', error);
+    showGraphUnavailable();
+    return;
+  }
+  const activeRenderer = renderer;
+  for (const canvas of Array.from(container.querySelectorAll('canvas'))) canvas.addEventListener('webglcontextlost', event => {
+    event.preventDefault();
+    if (renderer === activeRenderer) showGraphUnavailable();
+  }, { once: true });
   if (supplied?.bounds) renderer.setCustomBBox(supplied.bounds);
   if (restoreCamera) renderer.getCamera().setState(restoreCamera);
   renderer.on('enterNode', ({ node }) => { hoveredNode = node; renderer?.refresh(); });
