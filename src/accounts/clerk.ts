@@ -1,4 +1,4 @@
-import { createClerkClient, verifyToken } from '@clerk/backend';
+import { createClerkClient } from '@clerk/backend';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export interface AccountIdentity { userId: string; tokenType: 'session_token' | 'oauth_token'; }
@@ -41,14 +41,6 @@ export async function authenticateAccount(req: IncomingMessage, res: ServerRespo
     res.writeHead(307); res.end(); return null;
   }
   if (!state.isAuthenticated) {
-    if (state.reason === 'unexpected-error') {
-      const session = headers.get('cookie')?.split(';').map(part => part.trim()).find(part => part.startsWith('__session='))?.slice('__session='.length);
-      if (session) {
-        try { await verifyToken(session, { secretKey, authorizedParties: [base.origin] }); console.warn('account-auth-verification', { outcome: 'verified' }); }
-        catch (error) { const message = error instanceof Error ? error.message : ''; const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined; console.warn('account-auth-verification', { outcome: 'failed', name: error instanceof Error ? error.name : typeof error, messageKind: message === 'fetch failed' ? 'fetch-failed' : message.includes('Invalid URL') ? 'invalid-url' : message.includes('Cannot read properties') ? 'missing-property' : 'other', keyFormat: { livePrefix: secretKey.startsWith('sk_live_'), asciiOnly: /^[\x20-\x7e]+$/.test(secretKey), hasWhitespace: /\s/.test(secretKey) }, words: ['fetch', 'headers', 'header', 'ByteString', 'convert', 'character', 'invalid', 'undefined', 'function', 'crypto', 'response', 'JSON', 'URL', 'argument', 'null', 'string', 'key'].filter(word => message.toLowerCase().includes(word.toLowerCase())), causeCode: ['ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause?.code ?? '') ? cause?.code : null }); }
-      } else console.warn('account-auth-verification', { outcome: 'no-session-cookie' });
-    }
-    console.warn('account-auth-rejected', { reason: state.reason });
     res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ error: 'Sign in to continue' })); return null;
   }
