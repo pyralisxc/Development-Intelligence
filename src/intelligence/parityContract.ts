@@ -13,6 +13,7 @@ import type {
 } from '../types.js';
 import { currentGraph } from './service.js';
 import { positiveIntegerSetting } from './capacity.js';
+import { relationshipCovered, traversalCovered } from './relationshipCoverage.js';
 
 const MAX_EXPECTATIONS = positiveIntegerSetting(process.env.DEVINT_PARITY_MAX_EXPECTATIONS, Number.MAX_SAFE_INTEGER, 'DEVINT_PARITY_MAX_EXPECTATIONS');
 const MAX_TEXT_LENGTH = positiveIntegerSetting(process.env.DEVINT_PARITY_MAX_TEXT_CHARS, Number.MAX_SAFE_INTEGER, 'DEVINT_PARITY_MAX_TEXT_CHARS');
@@ -163,6 +164,8 @@ function negativeCoverage(graph: IntelligenceGraph) {
   if (!coverage) return {
     scope: 'repository' as const,
     supportsNegative: false,
+    supportsEntityNegative: false,
+    fileCoverageComplete: false,
     blockers: [],
     note: 'Coverage is unavailable, so absence cannot prove a negative expectation.',
   };
@@ -171,11 +174,13 @@ function negativeCoverage(graph: IntelligenceGraph) {
     .map(item => ({ path: item.path, status: item.status, ...(item.reason ? { reason: item.reason } : {}) }));
   return {
     scope: 'repository' as const,
-    supportsNegative: coverageSupportsNegative(coverage) && graph.unavailableSourceIds.length === 0,
+    supportsNegative: false,
+    supportsEntityNegative: false,
+    fileCoverageComplete: coverageSupportsNegative(coverage) && graph.unavailableSourceIds.length === 0,
     blockers,
     note: blockers.length
       ? 'Unsupported, partial, skipped, or failed tracked sources can contain contrary evidence; absence remains unproven.'
-      : 'Repository coverage is exhaustive for tracked sources and may support bounded negative conclusions.',
+      : 'Complete file processing does not establish exhaustive entity or relationship capture.',
   };
 }
 
@@ -206,24 +211,26 @@ function edgeMatches(edge: GraphEdge, expectation: ParityRelationshipExpectation
   return edge.from === expectation.from && edge.kind === expectation.kind && edge.to === expectation.to;
 }
 
-function evaluateRelationship(graph: IntelligenceGraph, expectation: ParityRelationshipExpectation, complete: boolean) {
+function evaluateRelationship(graph: IntelligenceGraph, expectation: ParityRelationshipExpectation) {
   const requirementValue = expectation.requirement ?? 'required';
   const observed = graph.edges.filter(edge => edgeMatches(edge, expectation));
   const resolved = observed.filter(edge => edge.status === 'resolved');
   const tentative = observed.filter(edge => edge.status !== 'resolved');
+  const relationshipComplete = relationshipCovered(graph, expectation.from, expectation.kind, 'outbound', expectation.to);
   let status: ParityExpectationResultStatus;
   if (resolved.length) status = requirementValue === 'required' ? 'satisfied' : 'forbidden-present';
   else if (tentative.length) status = 'unproven';
-  else status = negativeStatus(complete, requirementValue);
+  else status = negativeStatus(relationshipComplete, requirementValue);
   return {
     type: 'relationship' as const,
     expectation,
     status,
     observed,
+    relationshipCoverage: { supportsNegative: relationshipComplete },
     explanation: resolved.length
       ? requirementValue === 'required' ? 'The required relationship is resolved.' : 'A forbidden relationship is resolved.'
       : tentative.length ? 'The relationship has candidate or unresolved evidence but is not proven.'
-        : status === 'unproven' ? 'The relationship was not observed, but claim-scope coverage is not exhaustive so absence is not proven.'
+        : status === 'unproven' ? 'The relationship was not observed, but relationship-specific coverage does not establish its absence.'
           : requirementValue === 'required' ? 'The required relationship was not observed.' : 'The forbidden relationship was not observed.',
   };
 }
@@ -305,6 +312,9 @@ function evaluatePredicate(graph: IntelligenceGraph, predicate: ParityReachabili
   const matchedTargetIds = new Set(targets.map(node => node.id));
   const missingSubjectIds = (predicate.from.ids ?? []).filter(id => !matchedSubjectIds.has(id));
   const missingTargetIds = (predicate.to.ids ?? []).filter(id => !matchedTargetIds.has(id));
+  const relationshipComplete = complete && Boolean(predicate.from.ids?.length && predicate.to.ids?.length)
+    && missingSubjectIds.length === 0 && missingTargetIds.length === 0
+    && traversalCovered(graph, subjects.map(node => node.id), predicate.relationshipKinds ?? [], predicate.direction ?? 'outbound', predicate.maxDepth ?? 8);
   const targetIds = new Set(targets.map(node => node.id));
   const traversalBySubject = new Map(subjects.map(node => [node.id, pathsFrom(graph, node.id, targetIds, predicate, new Set(['resolved', 'candidate', 'unresolved']))]));
   const resolvedBySubject = new Map([...traversalBySubject].map(([id, traversal]) => [id, traversal.paths.filter(path => path.statuses.every(status => status === 'resolved'))]));
@@ -370,8 +380,8 @@ function evaluatePredicate(graph: IntelligenceGraph, predicate: ParityReachabili
     : tentative.length > 0;
   let status: ParityExpectationResultStatus;
   if (!subjects.length || !targets.length) status = 'not-applicable';
-  else if (resolvedMatch && (requirementValue === 'forbidden' || quantifier === 'any' || subjectUniverseClosed || complete)) status = requirementValue === 'required' ? 'satisfied' : 'forbidden-present';
-  else if (tentativeMatch || !complete || traversalIncomplete) status = 'unproven';
+  else if (resolvedMatch && (requirementValue === 'forbidden' || quantifier === 'any' || subjectUniverseClosed)) status = requirementValue === 'required' ? 'satisfied' : 'forbidden-present';
+  else if (tentativeMatch || !relationshipComplete || traversalIncomplete) status = 'unproven';
   else status = requirementValue === 'required' ? 'missing' : 'satisfied';
   const counterexamples = [...resolvedBySubject.entries()]
     .flatMap(([subjectId, paths]) => paths.slice(0, 5).map(path => ({ subjectId, ...path })))
@@ -404,10 +414,10 @@ function evaluatePredicate(graph: IntelligenceGraph, predicate: ParityReachabili
     ...(truncated ? ['Graph traversal was truncated before exhaustiveness could be established.'] : []),
     ...(unknownEndpoints ? ['Reachable relationships with unknown endpoints prevent negative graph proof.'] : []),
     ...(scopeFiles.length && !boundedScopeQualified ? ['Declared claim source scope is not closed or completely analyzed.'] : []),
-    ...(!complete && !resolvedMatch ? ['Claim-scope coverage is not exhaustive.'] : []),
+    ...(!relationshipComplete && !resolvedMatch ? ['Relationship coverage is not exhaustive for the selected traversal.'] : []),
   ];
   const replacementEligible = status === 'satisfied'
-    && (requirementValue === 'required' && (quantifier === 'any' || subjectUniverseClosed) || complete);
+    && (requirementValue === 'required' && (quantifier === 'any' || subjectUniverseClosed) || relationshipComplete);
   return {
     type: 'predicate' as const,
     predicate,
@@ -433,11 +443,11 @@ function evaluatePredicate(graph: IntelligenceGraph, predicate: ParityReachabili
 export function evaluateParityContractGraph(graph: IntelligenceGraph, contractInput: unknown): Record<string, unknown> {
   const contract = normalizeParityContract(contractInput);
   const claimCoverage = negativeCoverage(graph);
-  const complete = claimCoverage.supportsNegative;
+  const complete = claimCoverage.supportsEntityNegative;
   const results = [
     ...(contract.entities ?? []).map(item => evaluateEntity(graph, item, complete)),
-    ...(contract.relationships ?? []).map(item => evaluateRelationship(graph, item, complete)),
-    ...(contract.predicates ?? []).map(item => evaluatePredicate(graph, item, complete)),
+    ...(contract.relationships ?? []).map(item => evaluateRelationship(graph, item)),
+    ...(contract.predicates ?? []).map(item => evaluatePredicate(graph, item, claimCoverage.fileCoverageComplete)),
   ];
   const counts = { satisfied: 0, missing: 0, forbiddenPresent: 0, unproven: 0, notApplicable: 0 };
   for (const result of results) {

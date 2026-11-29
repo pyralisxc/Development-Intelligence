@@ -19,7 +19,7 @@ The [DI Product Vision and Principles](https://docs.google.com/document/d/1BmHkf
 - Raw names are preserved; naming differences are evidence rather than normalized away.
 - Deterministic relationships may be resolved; heuristics remain candidates with evidence/confidence.
 - `unresolved` and unavailable observations are legitimate results.
-- Secret-like structured values are redacted before they enter the graph.
+- Some secret-like structured fields are redacted during analysis; other source representations can retain the same literals. Do not assume saved graphs or investigation results redact all source values.
 - Runtime and technical-source access is allowlisted, bounded, and read-only.
 - Temporary checkouts/caches are disposable compute, not durable state.
 

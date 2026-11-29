@@ -7,6 +7,7 @@ import { availableRelationshipContracts, BEHAVIOR_PATH_RELATIONS, isCallEffectKi
 import { isWrittenTestSource } from './independentSourceVerification.js';
 import { SOURCE_ANALYSIS_SUPPORT } from './analyzers/index.js';
 import { indexedBindingGraph, indexedIncidentEdges, indexedNodeTags, indexedRecords, indexedTextCandidates, isIndexedPlanningView, isIndexedSelectedView, openIndexedFamilyAccess } from './localGraphIndex.js';
+import { relationshipCovered } from './relationshipCoverage.js';
 
 const nlp = winkNLP(model);
 const its = nlp.its;
@@ -1287,10 +1288,7 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
       }
       const directions = direction === 'both' ? ['inbound', 'outbound'] : [direction];
       const isCovered = (candidateId: string): boolean => depth === 1 && [...relationshipKinds].every(kind =>
-        directions.every(selected => (graph.relationshipCoverage ?? []).some(coverage =>
-          coverage.complete && coverage.relationshipKind === kind && coverage.subjectId === subject.id
-          && coverage.direction === selected
-          && (coverage.allTargets === true || coverage.comparisonIds?.includes(candidateId)))));
+        directions.every(selected => relationshipCovered(graph, subject.id, kind, selected as 'inbound' | 'outbound', candidateId)));
       const exhaustive = candidates.length > 0 && candidates.every(node => isCovered(node.id));
       const results = candidates.map(node => {
         const states = facts.get(node.id);

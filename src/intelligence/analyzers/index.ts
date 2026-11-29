@@ -44,7 +44,7 @@ export const SOURCE_ANALYSIS_SUPPORT = [
   {
     technology: 'Python',
     extensions: ['.py'],
-    precision: 'tree-sitter class/function/method identities, lexical containment, modules, and import bindings',
+    precision: 'tree-sitter class/function/method identities, lexical containment, modules, import bindings, written call occurrences and same-file lexical target candidates; Python dynamic binding remains unresolved',
   },
   {
     technology: 'PowerShell and shell',

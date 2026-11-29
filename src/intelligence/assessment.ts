@@ -21,6 +21,7 @@ export interface AssessmentCoverage {
 
 export interface ClaimCoverage {
   scope: 'proof' | 'repository';
+  basis: 'source-files';
   paths: string[];
   completeForClaimScope: boolean;
   supportsNegative: boolean;
@@ -120,11 +121,12 @@ function coverageForClaim(graph: IntelligenceGraph, nodes: readonly GraphNode[],
   const completeForClaimScope = useSummaryFallback
     ? graphCoverage(graph)?.completeForTrackedSources === true
     : blockers.length === 0 && (scope !== 'repository' || scopedFiles.length === coverage.trackedFiles);
-  const supportsNegative = scope === 'repository'
-    && completeForClaimScope
-    && graph.unavailableSourceIds.length === 0;
+  // File processing alone does not attest exhaustive entity or realization
+  // capture. Claim-specific mechanism coverage is needed for absence.
+  const supportsNegative = false;
   return {
     scope,
+    basis: 'source-files',
     paths: scope === 'repository' ? files.map(item => item.path).sort() : nodePaths,
     completeForClaimScope,
     supportsNegative,
@@ -505,7 +507,7 @@ export function assessGraph(graph: IntelligenceGraph, question: string,
           : status === 'supported'
             ? 'The hypothesis that “' + (subject || question) + '” exists is ruled out for the selected revision by complete repository claim-scope coverage.'
             : status === 'unproven'
-              ? 'The hypothesis that “' + (subject || question) + '” exists cannot be ruled out because repository claim-scope coverage is incomplete.'
+              ? 'The hypothesis that “' + (subject || question) + '” exists cannot be ruled out from the available entity coverage.'
               : 'The hypothesis that “' + (subject || question) + '” exists cannot be ruled out because coverage evidence is unavailable.',
         subjectId: null,
         proof: existenceProof,
