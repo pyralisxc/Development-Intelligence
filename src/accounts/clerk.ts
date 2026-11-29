@@ -1,4 +1,4 @@
-import { createClerkClient } from '@clerk/backend';
+import { createClerkClient, verifyToken } from '@clerk/backend';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 
 export interface AccountIdentity { userId: string; tokenType: 'session_token' | 'oauth_token'; }
@@ -41,6 +41,13 @@ export async function authenticateAccount(req: IncomingMessage, res: ServerRespo
     res.writeHead(307); res.end(); return null;
   }
   if (!state.isAuthenticated) {
+    if (state.reason === 'unexpected-error') {
+      const session = headers.get('cookie')?.split(';').map(part => part.trim()).find(part => part.startsWith('__session='))?.slice('__session='.length);
+      if (session) {
+        try { await verifyToken(session, { secretKey, authorizedParties: [base.origin] }); console.warn('account-auth-verification', { outcome: 'verified' }); }
+        catch (error) { console.warn('account-auth-verification', { outcome: 'failed', name: error instanceof Error ? error.name : typeof error, code: error && typeof error === 'object' && 'code' in error ? String(error.code) : null }); }
+      } else console.warn('account-auth-verification', { outcome: 'no-session-cookie' });
+    }
     console.warn('account-auth-rejected', { reason: state.reason });
     res.writeHead(401, { 'content-type': 'application/json', 'cache-control': 'no-store' });
     res.end(JSON.stringify({ error: 'Sign in to continue' })); return null;
