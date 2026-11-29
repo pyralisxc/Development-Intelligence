@@ -808,7 +808,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     });
   };
   try {
-    renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: .65, labelGridCellSize: 100, labelRenderedSizeThreshold: 3, zIndex: true,
+    renderer = new Sigma(graph, container, { allowInvalidContainer: true, enableEdgeEvents: true, renderEdgeLabels: projection.nodes.length < 120, labelColor: { color: '#dcecff' }, edgeLabelColor: { color: '#aabed3' }, labelDensity: projection.nodes.length > 150 ? .2 : .65, labelGridCellSize: 100, labelRenderedSizeThreshold: projection.nodes.length > 150 ? 5 : 3, zIndex: true,
     nodeReducer: (id, data) => {
       const focus = focusedNodes();
       if (!focus.size) return { ...data, color: selected?.focusNodeIds?.includes(id) ? '#f6c95f' : data.color };
@@ -1603,9 +1603,10 @@ if (viewerElement('question-dock')) {
     .di-dockview .workspace,.di-dockview .inspector,.di-source-pane{height:100%;width:100%;min-width:0;min-height:0;overflow:auto}
     .di-source-pane{display:flex;flex-direction:column;background:#090f18}
     .di-file-tree .nav-button{display:block;width:100%;padding:5px 8px;margin:1px 0;overflow-wrap:anywhere}.di-file-tree details{padding-left:12px}.di-file-tree summary{padding:5px 0;cursor:pointer}
-    .di-dockview #question-dock{height:100%;max-height:none;resize:none;overflow:auto;padding:8px;background:#0b1420}
+    .di-dockview #question-dock{height:100%;max-height:none;resize:none;overflow:auto;padding:8px;background:#0b1420;container:question-panel / inline-size}
     .di-dockview #question-dock .query-box{grid-template-columns:minmax(0,1fr) minmax(90px,140px) auto;margin:0}
     .di-dockview #question-dock .query-box:has(#query-source[hidden]){grid-template-columns:minmax(0,1fr) auto}
+    @container question-panel (max-width:440px){.di-dockview #question-dock .query-box,.di-dockview #question-dock .query-box:has(#query-source[hidden]){grid-template-columns:minmax(0,1fr) auto}.di-dockview #question-dock .query-box textarea{grid-column:1/-1}.di-dockview #question-dock .query-box label{min-width:0}.di-dockview #question-dock .query-box select{max-width:100%}}
     .di-dockview #question-dock button{background:#14243a;color:#dbe7f6;border:1px solid #334963;border-radius:5px;padding:5px 8px;cursor:pointer}
     .di-dockview .inspector{resize:none}
     .di-dockview #graphs-panel,.di-dockview #activity-panel,.di-dockview #workbench-home,.di-dockview #graph-setup{width:100%;height:100%;min-width:0;min-height:0;overflow:auto;box-sizing:border-box;padding:16px;background:#101824;color:#dbe7f6}
