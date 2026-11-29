@@ -25,7 +25,7 @@ import { positiveIntegerSetting } from './capacity.js';
 import { SourceStageCache } from './sourceStageCache.js';
 
 export const GRAPH_DIRECTORY = '.development-intelligence';
-export const ANALYZER_VERSION = '2.51.0-reconciled-call-effects';
+export const ANALYZER_VERSION = '2.52.0-component-callback-handoff';
 
 type LanguageProducerInput = { bytes: Uint8Array; fallbackError?: string } | { error: string } | null;
 

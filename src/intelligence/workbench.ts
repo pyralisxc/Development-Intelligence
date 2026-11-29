@@ -2270,10 +2270,10 @@ export async function queryWorkbenchRequest(input: {
         if (graph && prepared) selections.set(widened, { graph, prepared });
         return graph ? await run(graph) : null;
       });
-      }, async graph => investigate(async () => run(graph)));
+      });
       if (result) return { ...result, observability: { instanceId: runtimeInstanceId, graphAccess: null, generationColdBuild: null,
         queryArtifacts: null, analysisMs: null, elapsedBeforeSerializationMs: Date.now() - requestStarted,
-        mode: 'local-selection', serializationMs: null } };
+        mode: 'local-selection', selectionSource: 'generation-index', serializationMs: null } };
       if (candidateSource) {
         const { graph, access } = await graphContext(input.project, { ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
         const analysisStarted = Date.now();

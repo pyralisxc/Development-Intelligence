@@ -693,7 +693,7 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
     // shared value or helper.
     const groupingKinds = new Set(['has-interaction', 'registers-interaction', 'spreads-properties', 'potential-value-from', 'potentially-provided-by', 'handled_by', 'binds_to', 'calls', 'calls-site', 'resolves_to', 'invokes', 'dispatches', 'triggers', 'routes-to', 'links_to', 'registered-as', 'handles-method', 'implemented-by']);
     const handoffKinds = new Set([...BEHAVIOR_PATH_RELATIONS].filter(kind => groupingKinds.has(kind)));
-    for (const kind of ['contains', 'has-argument', 'argument-for', 'has-parameter', 'has-source-binding', 'references-binding', 'candidate-sql-definition']) handoffKinds.add(kind);
+    for (const kind of ['contains', 'callback-argument', 'has-argument', 'argument-for', 'has-parameter', 'has-source-binding', 'references-binding', 'candidate-sql-definition']) handoffKinds.add(kind);
     const handoffs = new Map<string, typeof graph.edges>();
     for (const edge of graph.edges) {
       if (!edge.from || !edge.to || !handoffKinds.has(edge.kind) || edge.status === 'unresolved') continue;
@@ -910,6 +910,13 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
   const interactionEdges = new Map<string, typeof graph.edges>();
   let interactionFrontier = new Set(groupPage.flatMap(group => group.subjects.filter(node => node.kind === 'ui-element').map(node => node.id)));
   for (const kind of ['has-interaction', 'binds_to', 'calls-site', 'resolves_to']) {
+    // A selected interaction path may cross a component-prop handoff and a
+    // callback argument before reaching another inline callback. Continue that
+    // callback's recorded call sites as well as the direct event callback.
+    if (kind === 'calls-site') for (const group of groupPage) {
+      if (!group.subjects.some(node => node.kind === 'ui-element')) continue;
+      for (const node of group.subjects) if (node.kind === 'function' && node.name === 'callback') interactionFrontier.add(node.id);
+    }
     if (!interactionFrontier.size) break;
     const next = new Set<string>();
     for (const edge of graph.edges) {
@@ -919,11 +926,23 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
     }
     interactionFrontier = next;
   }
+  // When a callback has multiple captured calls, retain their written source
+  // order in the path. This is not a claim that every branch executes.
+  for (const edges of interactionEdges.values()) edges.sort((left, right) => {
+    const a = left.to ? byId.get(left.to) : undefined, b = right.to ? byId.get(right.to) : undefined;
+    if (!a || !b || a.sourceId !== b.sourceId) return 0;
+    const line = (node: GraphNode) => Number(/:(\d+)(?::|$)/u.exec(node.locator)?.[1] ?? 0);
+    const offset = (node: GraphNode) => Number(/:call-offset-(\d+)/u.exec(node.locator)?.[1] ?? 0);
+    const aLine = line(a), bLine = line(b);
+    return aLine && bLine ? aLine - bLine || offset(a) - offset(b) : 0;
+  });
   for (const group of groupPage) {
     const existing = new Set(group.links.map(edge => edge.id));
     const members = new Set(group.subjects.map(node => node.id));
     const linkNodes = new Map(group.linkNodes.map(node => [node.id, node]));
-    const queue = group.subjects.filter(node => node.kind === 'ui-element').map(node => node.id);
+    const hasInteraction = group.subjects.some(node => node.kind === 'ui-element');
+    const queue = group.subjects.filter(node => node.kind === 'ui-element'
+      || (hasInteraction && node.kind === 'function' && node.name === 'callback')).map(node => node.id);
     const seen = new Set(queue);
     for (let i = 0; i < queue.length; i++) {
       const from = byId.get(queue[i]!);

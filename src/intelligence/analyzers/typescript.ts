@@ -109,7 +109,7 @@ export function analyzeTypeScript(context: AnalyzeContext): AnalyzeResult {
   const symbolsByIdentity = new Map<string, { observation: Observation; declaration: ts.Node }>();
   const identityCollisions = new Map<string, number>();
   const pendingHandlers: Array<{ ui: Observation; handler: string; line: number; ownerId: string | null }> = [];
-  const pendingInlineEvents: Array<{ point: Observation; offset: number; line: number }> = [];
+  const pendingInlineEvents: Array<{ point: Observation; offset: number; line: number; strategy?: string }> = [];
   const pendingReferences: Array<{ from: Observation; targetName: string; kind: string; line: number }> = [];
   // An inline function expression occurs in source even when its recipient
   // never invokes it. Do not infer receiver behavior from the argument site.
@@ -749,11 +749,14 @@ export function analyzeTypeScript(context: AnalyzeContext): AnalyzeResult {
         for (const attr of attrs) {
           const prop = attr.name.getText(sourceFile);
           if (!/^on[A-Z]/u.test(prop) || !attr.initializer || !ts.isJsxExpression(attr.initializer) || !attr.initializer.expression) continue;
-          const handler = callbackIdentifier(attr.initializer.expression);
-          if (!handler) continue;
-          const binding = observation({ sourceId: context.source.id, kind: 'component-prop-binding', locator: locator(attr, `:${tagName}.${prop}`), name: `${tagName}.${prop}`, field: 'component-prop', value: { component: tagName, prop, handler }, layer: 'representation', checkpoint: false });
+          const expression = unwrap(attr.initializer.expression) ?? attr.initializer.expression;
+          const inline = ts.isArrowFunction(expression) || ts.isFunctionExpression(expression);
+          const handler = inline ? undefined : callbackIdentifier(expression);
+          if (!inline && !handler) continue;
+          const binding = observation({ sourceId: context.source.id, kind: 'component-prop-binding', locator: locator(attr, `:${tagName}.${prop}`), name: `${tagName}.${prop}`, field: 'component-prop', value: { component: tagName, prop, handler: handler ?? null }, layer: 'representation', checkpoint: false });
           observations.push(binding);
-          pendingReferences.push({ from: binding, targetName: handler, kind: 'binds_to', line: lineOf(attr) });
+          if (handler) pendingReferences.push({ from: binding, targetName: handler, kind: 'binds_to', line: lineOf(attr) });
+          else pendingInlineEvents.push({ point: binding, offset: expression.getStart(sourceFile), line: lineOf(expression), strategy: 'jsx-component-prop-callback-syntax' });
         }
       }
     }
@@ -994,7 +997,7 @@ export function analyzeTypeScript(context: AnalyzeContext): AnalyzeResult {
     const prefix = `symbol:${context.locatorBase}#function:`;
     const callback = [prefix + 'callback-' + pending.offset, prefix + 'isolated-callback-' + pending.offset]
       .map(id => observationsById.get(id)).find(Boolean);
-    if (callback) resolutions.push(resolution({ from: pending.point.id, to: callback.id, kind: 'binds_to', strategy: 'dom-event-callback-syntax', confidence: 1, status: 'resolved', evidence: [pending.point.locator, `${context.locatorBase}:${pending.line}`], layer: 'representation', checkpoint: false }));
+    if (callback) resolutions.push(resolution({ from: pending.point.id, to: callback.id, kind: 'binds_to', strategy: pending.strategy ?? 'dom-event-callback-syntax', confidence: 1, status: 'resolved', evidence: [pending.point.locator, `${context.locatorBase}:${pending.line}`], layer: 'representation', checkpoint: false }));
   }
 
   for (const pending of pendingHandlers) {
