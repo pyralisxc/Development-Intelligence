@@ -18,12 +18,17 @@ declare global {
   }
 }
 
+const retainedViews = new Map<string, { head: DocumentFragment; body: DocumentFragment; epoch: number }>();
 function viewerElement(id: string): HTMLElement | null {
   const local = document.getElementById(id);
   if (local) return local;
   for (const pane of Object.values(window.__DI_SHARED_PANES__ ?? {})) {
     if (pane.id === id) return pane;
     const found = pane.querySelector<HTMLElement>('[id="' + CSS.escape(id) + '"]');
+    if (found) return found;
+  }
+  for (const view of retainedViews.values()) {
+    const found = view.body.querySelector<HTMLElement>('[id="' + CSS.escape(id) + '"]');
     if (found) return found;
   }
   return null;
@@ -523,6 +528,9 @@ async function openRelationship(edge: ProjectionEdge, from: string, to: string, 
 
 function sectionIsCurrent(epoch: number, expected: Section): boolean {
   return sectionEpoch === epoch && section === expected;
+}
+function comparisonViewIsAlive(epoch: number, expected: 'changes' | 'parity'): boolean {
+  return sectionIsCurrent(epoch, expected) || retainedViews.get(expected)?.epoch === epoch;
 }
 
 async function renderOverview(epoch: number): Promise<void> {
@@ -1161,7 +1169,7 @@ async function renderParity(epoch: number): Promise<void> {
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
       const expected = viewerConfig.accountGraphId ? expectedComparisonIds('parity-base', 'parity-head') : undefined;
       const result = await getJson('/workbench/data', new URLSearchParams({ action: 'interaction-parity', baseRef, headRef, ...(viewerConfig.accountGraphId ? { ref: headRef, ...expected } : {}), ...(scope ? { scope } : {}), offset: String(parityOffset), limit: '10', detail: 'summary' }));
-      if (!sectionIsCurrent(epoch, 'parity')) return;
+      if (!comparisonViewIsAlive(epoch, 'parity')) return;
       if (expected && (result.base?.graphId !== expected.baseGraphId || result.head?.graphId !== expected.headGraphId)) throw new Error('A selected snapshot changed during comparison. Reopen the graphs and try again.');
       target.innerHTML = `<p>${esc(result.note)}</p><p class="muted">${esc(result.potentiallyAffected)} with potentially affected paths · ${esc(result.page.total)} interaction identities · showing ${esc(result.page.total ? result.page.offset + 1 : 0)}–${esc(Math.min(result.page.offset + result.page.limit, result.page.total))}</p><div class="list">${result.items.map((item: any, index: number) => `<div class="row"><span class="badge">${esc(item.status)}</span><div class="row-main"><strong>${esc(item.after?.name ?? item.before?.name ?? item.after?.[0]?.name ?? item.before?.[0]?.name ?? 'Ambiguous interaction')}</strong><small>${esc(item.after?.locator ?? item.before?.locator ?? item.after?.[0]?.locator ?? item.before?.[0]?.locator ?? item.reason ?? '')}${item.path ? ` · ${esc(item.path.addedFacts)} added and ${esc(item.path.removedFacts)} removed path facts · ${esc(item.path.afterUnresolved)} unresolved` : ''}</small>${item.path && (item.path.addedFacts || item.path.removedFacts) ? `<button type="button" data-parity-facts="${index}">View changed graph facts</button><div data-parity-detail="${index}"></div>` : ''}</div>${(Array.isArray(item.before) ? item.before.length : item.before) ? `<button type="button" data-parity-item="${index}" data-parity-side="0">Base graph</button>` : ''}${(Array.isArray(item.after) ? item.after.length : item.after) ? `<button type="button" data-parity-item="${index}" data-parity-side="1">Compared graph</button>` : ''}</div>`).join('')}</div><div><button type="button" id="parity-previous" ${result.page.offset === 0 ? 'disabled' : ''}>Previous</button><button type="button" id="parity-next" ${result.page.nextOffset == null ? 'disabled' : ''}>Next</button></div>`;
       const details = new Map<string, Promise<any>>();
@@ -1191,7 +1199,7 @@ async function renderParity(epoch: number): Promise<void> {
   (viewerElement('compare-interactions') as HTMLButtonElement).addEventListener('click', () => { parityOffset = 0; void compare(); });
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
-    if (!sectionIsCurrent(epoch, 'parity')) return;
+    if (!comparisonViewIsAlive(epoch, 'parity')) return;
     accountComparisonTargets(targets.targets ?? [], 'parity-base', 'parity-head');
   } else void compare();
   const run = async () => {
@@ -1202,7 +1210,7 @@ async function renderParity(epoch: number): Promise<void> {
     try {
       const contract = JSON.parse(parityContractText);
       const result = await postJson('/workbench/parity', { contract });
-      if (!sectionIsCurrent(epoch, 'parity')) return;
+      if (!comparisonViewIsAlive(epoch, 'parity')) return;
       target.innerHTML = renderParityEvaluation(result);
       if (result.investigation) { const follow = document.createElement('button'); follow.textContent = 'Show observed parity on graph'; follow.addEventListener('click', () => followInvestigation(result.investigation)); target.prepend(follow); }
     } catch (error) {
@@ -1266,7 +1274,7 @@ async function renderChanges(epoch: number): Promise<void> {
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
       const expected = viewerConfig.accountGraphId ? expectedComparisonIds('change-base', 'change-head') : undefined;
       const data = await getJson('/workbench/data', new URLSearchParams({ action: 'changes', ...(baseRef ? { baseRef } : {}), ...(headRef ? { headRef, ...(viewerConfig.accountGraphId ? { ref: headRef } : {}) } : {}), ...(viewerConfig.local || viewerConfig.accountGraphId ? { offset: String(offset), limit: String(detailPageSize) } : {}) }));
-      if (!sectionIsCurrent(epoch, 'changes') || request !== requestNumber) return;
+      if (!comparisonViewIsAlive(epoch, 'changes') || request !== requestNumber) return;
       if (expected && (data.detail?.base?.graphId !== expected.baseGraphId || data.detail?.head?.graphId !== expected.headGraphId)) throw new Error('A selected snapshot changed during comparison. Reopen the graphs and try again.');
       const counts = data.counts ?? {};
       const baseIdentity = data.detail?.base?.identity;
@@ -1295,7 +1303,7 @@ async function renderChanges(epoch: number): Promise<void> {
       const pairs = [['main', 'preview'], ['main', 'working-tree'], ['preview', 'working-tree']];
       for (const [baseRef, ref] of pairs) {
         const result = await getJson('/workbench/data', new URLSearchParams({ action: 'changes', baseRef: baseRef!, headRef: ref!, offset: '0', limit: '1' }));
-        if (!sectionIsCurrent(epoch, 'changes') || request !== requestNumber) return;
+        if (!comparisonViewIsAlive(epoch, 'changes') || request !== requestNumber) return;
         comparisons.push({ baseRef, ref, page: result.page, detail: result.detail });
         target.innerHTML = `<div class="card"><p>Source changes, moved records, analysis changes, ambiguous occurrences and provenance changes are separate. Select a pair to inspect all of its paged evidence.${comparisons.length < pairs.length ? ' Comparing remaining pairs…' : ''}</p></div>${comparisons.map((item: any) => { const t = item.page?.totals ?? {}; const count = (name: string) => Number(t['nodes.' + name] ?? 0) + Number(t['edges.' + name] ?? 0); const identity = (graph: any) => graph?.revision ?? `working ${String(graph?.sourceFingerprint ?? '').slice(0, 12)}`; return `<div class="card" style="margin-top:13px"><h3>${esc(item.baseRef)} → ${esc(item.ref)}</h3><p class="muted">${esc(identity(item.detail?.base))} → ${esc(identity(item.detail?.head))}${item.detail?.analyzerChanged ? ' · Different analyzers; rebuild targets' : ''}</p><div class="metric-grid">${metric('added', count('added'))}${metric('removed', count('removed'))}${metric('changed', count('changed'))}${metric('moved', count('moved'))}${metric('analysis added', count('analysisAdded'))}${metric('analysis removed', count('analysisRemoved'))}${metric('analysis changed', count('analysisChanged'))}${metric('ambiguous additions', count('ambiguousAdded'))}${metric('ambiguous removals', count('ambiguousRemoved'))}${metric('provenance', count('provenanceChanged'))}</div><button class="primary" data-change-base="${esc(item.baseRef)}" data-change-head="${esc(item.ref)}">Inspect this pair</button></div>`; }).join('')}`;
         for (const button of Array.from(target.querySelectorAll<HTMLButtonElement>('[data-change-base]'))) button.addEventListener('click', () => {
@@ -1310,7 +1318,7 @@ async function renderChanges(epoch: number): Promise<void> {
   viewerElement('compare-three')?.addEventListener('click', () => { offset = 0; void runAll(); });
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
-    if (!sectionIsCurrent(epoch, 'changes')) return;
+    if (!comparisonViewIsAlive(epoch, 'changes')) return;
     accountComparisonTargets(targets.targets ?? [], 'change-base', 'change-head');
     const target = viewerElement('change-result'); if (target) target.textContent = 'Choose a saved graph from this project to compare with the primary.';
   } else if (viewerConfig.local) await runAll(); else await run();
@@ -1414,6 +1422,11 @@ async function renderLocal(epoch: number): Promise<void> {
 }
 
 async function activateSection(next: Section, queryPrefill = ''): Promise<void> {
+  if (viewerConfig.graphDocument && (section === 'changes' || section === 'parity') && content.hasChildNodes()) {
+    const head = document.createDocumentFragment(), body = document.createDocumentFragment();
+    head.append(...Array.from(sectionHead.childNodes)); body.append(...Array.from(content.childNodes));
+    retainedViews.set(section, { head, body, epoch: retainedViews.get(section)?.epoch ?? sectionEpoch });
+  }
   const epoch = ++sectionEpoch;
   ++exploreSequence; explorePending = null;
   section = next;
@@ -1423,6 +1436,8 @@ async function activateSection(next: Section, queryPrefill = ''): Promise<void> 
   renderer?.kill(); renderer = null;
   if (!viewerElement('question-dock')) queryPanel.remove();
   content.replaceChildren();
+  const retained = viewerConfig.graphDocument ? retainedViews.get(next) : undefined;
+  if (retained) { sectionHead.replaceChildren(retained.head); content.append(retained.body); return; }
   try {
     if (section === 'overview') await renderOverview(epoch);
     else if (section === 'explore') await loadExplore(epoch);
