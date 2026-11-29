@@ -60,8 +60,9 @@ export function renderGraphViewer(graph: Pick<IntelligenceGraph, 'project' | 'so
   const clerkScripts = accountGraphId ? `<script defer crossorigin="anonymous" src="https://${clerkHost}/npm/@clerk/ui@1/dist/ui.browser.js"></script><script defer crossorigin="anonymous" data-clerk-publishable-key="${clerkKey}" src="https://${clerkHost}/npm/@clerk/clerk-js@6/dist/clerk.browser.js"></script><script>window.addEventListener('load',()=>Clerk.load({ui:{ClerkUI:window.__internal_ClerkUICtor}}));</script>` : '';
   return `<!doctype html>
 <html lang="en">
-<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${project} — Development Intelligence</title><style>${sharedCss()}${assessmentCss()}${embedded ? embeddedWorkbenchCss() : ''}</style>${clerkScripts}</head>
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${project} — Development Intelligence</title><style>${sharedCss()}${assessmentCss()}${embedded ? embeddedWorkbenchCss() : ''}${shellOnly ? 'html.di-shell-pending .app{visibility:hidden}#di-shell-startup{display:none}html.di-shell-pending #di-shell-startup{display:block;position:fixed;inset:0;z-index:10;padding:24px;background:#090f18;color:#a8bbd0;font:13px/1.5 system-ui,sans-serif}' : ''}</style>${shellOnly ? `<script>document.documentElement.classList.add('di-shell-pending');setTimeout(()=>{if(document.documentElement.classList.contains('di-shell-pending')){const status=document.getElementById('di-shell-startup');if(status){status.textContent='Workbench is taking longer to load. ';const retry=document.createElement('button');retry.textContent='Retry';retry.onclick=()=>location.reload();status.append(retry)}}},15000);</script>` : ''}${clerkScripts}</head>
 <body>
+${shellOnly ? '<div id="di-shell-startup" role="status">Loading Workbench…</div>' : ''}
 <div class="app" data-project="${project}" data-revision="${revision}">
 <header class="top">
   <div class="brand"><div class="mark">DI</div><select id="project-select" class="project-select" aria-label="Project">${projectOptions}</select></div>
