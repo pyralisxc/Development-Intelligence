@@ -241,7 +241,7 @@ export function createDevelopmentIntelligenceServer() {
         const identity = await authenticateAccount(req, res); if (!identity) return;
         if (identity.tokenType !== 'session_token') { json(res, 403, { error: 'Use a browser account session' }); return; }
         const page = renderGraphViewer({ project: 'account', repositoryRevision: null }, undefined, undefined, [], false, undefined, 'Workbench', true, undefined, [], true);
-        res.writeHead(200, htmlHeaders()); res.end(page);
+        res.writeHead(200, { ...htmlHeaders(), 'x-frame-options': 'SAMEORIGIN' }); res.end(page);
       } catch (error) { json(res, (error as any)?.status ?? 500, { error: error instanceof Error ? error.message : String(error) }); }
       return;
     }
