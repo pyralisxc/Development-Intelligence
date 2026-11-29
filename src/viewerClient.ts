@@ -1929,26 +1929,47 @@ if (viewerElement('question-dock')) {
   };
   const resetLayout = () => {
     if (viewerConfig.shellOnly && layoutReady) { placements = {}; legacySizingPending = false; }
+    // At intermediate widths, three fixed columns leave too little room for
+    // the graph and its controls. Keep investigation alongside the graph on
+    // wide screens and below it when the workbench has less horizontal room.
+    const stackInspection = !compact && host.clientWidth > 720 && host.clientWidth < 1100;
     const documents = viewerConfig.shellOnly ? dockApi.panels.filter(panel => Boolean(graphIdForPanel(panel.id))) : [];
     if (documents.length) {
       // Reposition live documents rather than destroying their iframes and
       // abandoning their questions and graph state.
-      const anchor = documents[0]!;
+      const selectedId = dockApi.activePanel?.id;
+      const anchor = dockApi.getPanel(lastGraphPanelId) ?? documents[0]!;
       for (const panel of dockApi.panels.filter(item => item.id !== anchor.id && (item.id.startsWith('document:') || item.id.startsWith('file:')))) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
-      if (panes.home) { addPanel('home'); const home = dockApi.getPanel('home'); if (home && home.group !== anchor.group) home.api.moveTo({ group: anchor.group, position: 'center' }); }
-      if (panes.graphs) { addPanel('graphs'); const library = dockApi.getPanel('graphs'); if (library) library.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'left' }); }
+      const home = dockApi.getPanel('home');
+      if (home && home.group !== anchor.group) home.api.moveTo({ group: anchor.group, position: 'center' });
+      const library = dockApi.getPanel('graphs');
+      if (library) library.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'left' });
       const graphId = graphIdForPanel(lastGraphPanelId) || graphIdForPanel(anchor.id);
-      for (const kind of ['files', 'inspector', 'questions'] as const) { if (graphId) showSharedPane(graphId, kind, false); else ensureSharedPane(kind); }
+      for (const kind of ['files', 'inspector', 'questions'] as const) if (dockApi.getPanel('pane:' + kind) && graphId) showSharedPane(graphId, kind, false);
       const files = dockApi.getPanel('pane:files'), inspectorPanel = dockApi.getPanel('pane:inspector'), questions = dockApi.getPanel('pane:questions');
-      const library = dockApi.getPanel('graphs') ?? anchor;
-      if (files && files.group !== library.group) files.api.moveTo({ group: library.group, position: 'center' });
-      if (inspectorPanel) inspectorPanel.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'right' });
+      if (files && library && files.group !== library.group) files.api.moveTo({ group: library.group, position: 'center' });
+      else if (files && !library) files.api.moveTo({ group: anchor.group, position: compact ? 'center' : 'left' });
+      const investigation = inspectorPanel ?? questions;
+      if (investigation) investigation.api.moveTo({ group: anchor.group, position: compact ? 'center' : stackInspection ? 'bottom' : 'right' });
       if (questions && inspectorPanel && questions.group !== inspectorPanel.group) questions.api.moveTo({ group: inspectorPanel.group, position: 'center' });
-      if (!compact) { dockApi.getPanel('graphs')?.group.api.setSize({ width: 240 }); inspectorPanel?.group.api.setSize({ width: 280 }); }
-      anchor.api.setActive(); return;
+      if (!compact) { (library ?? files)?.group.api.setSize({ width: 240 }); investigation?.group.api.setSize(stackInspection ? { height: 240 } : { width: 280 }); }
+      (selectedId ? dockApi.getPanel(selectedId) : undefined)?.api.setActive();
+      if (!selectedId || !dockApi.getPanel(selectedId)) anchor.api.setActive();
+      return;
     }
     dockApi.clear();
-    if (viewerConfig.shellOnly) { ensureEmptyGraph(); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left'); for (const kind of ['files', 'inspector', 'questions'] as const) ensureSharedPane(kind); dockApi.getPanel('pane:graph')?.api.setActive(); }
+    if (viewerConfig.shellOnly) {
+      ensureEmptyGraph(); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left');
+      for (const kind of ['files', 'inspector', 'questions'] as const) ensureSharedPane(kind);
+      const graph = dockApi.getPanel('pane:graph'), inspectorPanel = dockApi.getPanel('pane:inspector');
+      if (stackInspection && graph && inspectorPanel) {
+        inspectorPanel.api.moveTo({ group: graph.group, position: 'bottom' });
+        const questions = dockApi.getPanel('pane:questions');
+        if (questions && questions.group !== inspectorPanel.group) questions.api.moveTo({ group: inspectorPanel.group, position: 'center' });
+        inspectorPanel.group.api.setSize({ height: 240 });
+      }
+      graph?.api.setActive();
+    }
     else { addPanel('graph'); addPanel('questions'); addPanel('inspector'); if (panes.graphs) { addPanel('graphs'); addPanel('files', 'within'); dockApi.getPanel('graphs')?.api.setActive(); } dockApi.getPanel('graph')?.api.setActive(); }
   };
   document.addEventListener('di-show-questions', () => addPanel('questions'));
