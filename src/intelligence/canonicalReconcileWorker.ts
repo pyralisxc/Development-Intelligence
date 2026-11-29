@@ -191,13 +191,7 @@ async function workerMain(input: WorkerInput | LocalGraphWorkerInput | PreviewGr
   if (input.kind === 'local') {
     const { buildLocalRevisionGraph, buildLocalWorkingGraph } = await import('./local.js');
     const { saveLocalSourceGraph } = await import('./localGraphStore.js');
-    let sourceStage: { reused: number; total: number } | undefined;
-    const progress = (value: GraphBuildProgress) => {
-      if (value.stage === 'analyzing-source' && value.completed === value.total && value.reused !== undefined && value.total !== undefined) {
-        sourceStage = { reused: value.reused, total: value.total };
-      }
-      parentPort?.postMessage({ type: 'progress', progress: value });
-    };
+    const progress = (value: GraphBuildProgress) => parentPort?.postMessage({ type: 'progress', progress: value });
     progress({ stage: 'resolving-revision' });
     const graph = input.ref
       ? await buildLocalRevisionGraph(input.root, input.ref, input.project, input.joern, progress)
@@ -207,8 +201,7 @@ async function workerMain(input: WorkerInput | LocalGraphWorkerInput | PreviewGr
     const { files: _files, ...coverage } = graph.coverage ?? {};
     parentPort?.postMessage({ ok: true, result: { project: graph.project, target: input.target ?? (input.ref ?? 'working'), graphId: graph.graphId,
       revision: graph.repositoryRevision, sourceState: graph.sourceState, sourceFingerprint: graph.sourceFingerprint,
-      nodes: graph.nodes.length, edges: graph.edges.length, coverage, producerCoverage: graph.producerCoverage, retained,
-      ...(sourceStage ? { sourceStage } : {}) } } satisfies LocalWorkerEnvelope);
+      nodes: graph.nodes.length, edges: graph.edges.length, coverage, producerCoverage: graph.producerCoverage, retained } } satisfies LocalWorkerEnvelope);
     return;
   }
   if (input.kind === 'preview') {

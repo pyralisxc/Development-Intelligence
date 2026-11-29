@@ -5,7 +5,11 @@ import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 /** The source-range subset used by DI's source reconciliation. */
 export interface ScipRange { line: number; start: number; end: number }
 export interface ScipOccurrence { symbol: string; roles: number; range: ScipRange | null; documentOccurrence: boolean }
-export interface ScipDocument { path: string; positionEncoding: number; occurrences: ScipOccurrence[] }
+export interface ScipSymbol {
+  symbol: string; kind: number; displayName: string;
+  relationships: Array<{ symbol: string; isReference: boolean; isImplementation: boolean; isTypeDefinition: boolean; isDefinition: boolean }>;
+}
+export interface ScipDocument { path: string; positionEncoding: number; occurrences: ScipOccurrence[]; symbols: ScipSymbol[] }
 export interface ScipIndex {
   producer: { name: string; version: string };
   documents: ScipDocument[];
@@ -55,6 +59,9 @@ export function decodeScipIndex(value: Uint8Array): ScipIndex {
       if (!document.relativePath) throw new Error('SCIP document path is missing');
       occurrenceCount += document.occurrences.length;
       documents.push({ path: document.relativePath, positionEncoding: document.positionEncoding,
+        symbols: document.symbols.map(symbol => ({ symbol: symbol.symbol, kind: symbol.kind, displayName: symbol.displayName,
+          relationships: symbol.relationships.map(item => ({ symbol: item.symbol, isReference: item.isReference,
+            isImplementation: item.isImplementation, isTypeDefinition: item.isTypeDefinition, isDefinition: item.isDefinition })) })),
         occurrences: document.occurrences.map(occurrence => ({
           symbol: occurrence.symbol, roles: occurrence.symbolRoles, range: sourceRange(occurrence),
           documentOccurrence: occurrence.range.length === 3 && occurrence.range.every(value => value === 0),

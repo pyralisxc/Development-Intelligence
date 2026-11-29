@@ -8,7 +8,6 @@ import { fromBinary, toBinary } from '@bufbuild/protobuf';
 import { DocumentSchema, SymbolInformationSchema } from '@scip-code/scip';
 import { BinaryReader, BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import type { EvidenceRecord, ExplicitValueConflict, GraphCoverage, GraphCoverageFile, GraphEdge, GraphNode, IntelligenceGraph, SourceDescriptor } from '../types.js';
-import type { RepositoryChangedFile } from '../source/git.js';
 import { runChecked } from '../util/process.js';
 import { stableHash } from '../util/hash.js';
 import { analyzeByTechnology, isOperationalConfigPath, supportsSourcePath } from './analyzers/index.js';
@@ -17,17 +16,17 @@ import { evidenceRecord, observation, resolution, semanticEntity, semanticRelati
 import { deriveNamingDivergences, deriveUnmatched, resolveCrossSource } from './resolver.js';
 import { resolveEvidenceSpine } from './spine.js';
 import { resolveFrameworkSpine } from './frameworkSpine.js';
-import { compilerTypeScriptReferences, compilerPrecisionWarning, TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
+import { compilerPrecisionWarning, TYPESCRIPT_COMPILER_LENS } from './typescriptCompilerLens.js';
+import { compilerProjectPlan, compilerProjectReferences } from './typescriptProjects.js';
 import { isCanonicalSourceFact, reconcileCanonicalSourceFact } from './graphKnowledge.js';
 import { graphFamilyMemberships, prepareGraphSubjects } from './graphFamilies.js';
 import { withPreparedProducerInputs, type GraphBuildProgress } from './producerInputs.js';
 import { positiveIntegerSetting } from './capacity.js';
-import { SourceStageCache } from './sourceStageCache.js';
 
 export const GRAPH_DIRECTORY = '.development-intelligence';
-export const ANALYZER_VERSION = '2.53.0-condition-and-python-call-facts';
+export const ANALYZER_VERSION = '2.54.0-project-aware-full-build';
 
-type LanguageProducerInput = { bytes: Uint8Array; fallbackError?: string } | { error: string } | null;
+type LanguageProducerInput = { bytes: Uint8Array; limitation?: string; installedVersion?: string } | { error: string } | null;
 
 /** Produce the index before allocating the full native graph so the producer
  * and graph builder do not hold their largest heaps at the same time. */
@@ -39,9 +38,11 @@ async function prepareLanguageProducer(root: string, files: Array<{ path: string
   try {
     const dirty = (await runChecked('git', ['-C', root, 'status', '--porcelain', '--untracked-files=no'])).stdout.trim();
     if (dirty && !workingTree) throw new Error('Language producer requires the selected Git checkout without tracked modifications');
-    const configs = files.filter(file => /(^|\/)(?:tsconfig|jsconfig)\.json$/iu.test(file.path))
+    const configs = files.filter(file => /(^|\/)(?:tsconfig|jsconfig)(?:\.[^/]*)?\.json$/iu.test(file.path))
       .map(file => path.join(root, file.path));
+    let limitation: string | undefined;
     if (!configs.length) {
+      limitation = 'No TypeScript project configuration was available; SCIP used inferred options';
       const generated = path.join(temp, 'tsconfig.json');
       await fs.writeFile(generated, JSON.stringify({ compilerOptions: {
         allowJs: true, checkJs: false, noEmit: true, target: 'ES2022', module: 'NodeNext', moduleResolution: 'NodeNext',
@@ -83,7 +84,6 @@ async function prepareLanguageProducer(root: string, files: Array<{ path: string
       }
     };
     await appendIndex(indexPath, false);
-    let fallbackError: string | undefined;
     const missing = files.map(file => file.path)
       .filter(file => /\.[cm]?[jt]sx?$/iu.test(file) && !indexed.has(file));
     if (missing.length) {
@@ -96,14 +96,69 @@ async function prepareLanguageProducer(root: string, files: Array<{ path: string
         await runChecked(process.execPath, [...scipNodeArgs, indexer, 'index', '--cwd', root, '--output', fallbackIndex,
           '--no-progress-bar', '--max-file-byte-size', '0', fallback]);
         await appendIndex(fallbackIndex, true);
+        limitation = [limitation, `${missing.length} source files were indexed with inferred options`].filter(Boolean).join('; ');
       } catch (error) {
         // The ordinary producer output remains useful; uncovered paths are
         // reported by reconciliation rather than disappearing from coverage.
-        fallbackError = error instanceof Error ? error.message : String(error);
+        limitation = [limitation, error instanceof Error ? error.message : String(error)].filter(Boolean).join('; ');
       }
     }
     const bytes = writer.finish();
-    return { bytes, ...(fallbackError ? { fallbackError } : {}) };
+    return { bytes, ...(limitation ? { limitation } : {}) };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+/** Run the maintained Pyright-based producer against this same source snapshot. */
+async function preparePythonProducer(root: string, files: Array<{ path: string }>, project: string, sourceVersion: string): Promise<LanguageProducerInput> {
+  if (!files.some(file => /\.py$/iu.test(file.path))) return null;
+  const scratch = path.resolve(process.env.DEVINT_SCRATCH_DIR ?? os.tmpdir());
+  await fs.mkdir(scratch, { recursive: true });
+  const temp = await fs.mkdtemp(path.join(scratch, 'di-scip-python-'));
+  try {
+    const indexer = createRequire(import.meta.url).resolve('@sourcegraph/scip-python');
+    const indexPath = path.join(temp, 'index.scip');
+    const environment = path.join(temp, 'environment.json');
+    // Do not accidentally identify the worker's ambient packages as the
+    // inspected repository's environment. Local source and bundled Python
+    // types remain indexable; external package context is reported as partial.
+    await fs.writeFile(environment, '[]');
+    await runChecked(process.execPath, [indexer, 'index', '--cwd', root, '--project-name', `di-${stableHash([project]).slice(0, 16)}`,
+      '--project-version', sourceVersion, '--output', indexPath, '--environment', environment, '--quiet'], { cwd: root });
+    return { bytes: await fs.readFile(indexPath), limitation: 'Python dependencies were not materialized for this source snapshot' };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  } finally {
+    await fs.rm(temp, { recursive: true, force: true });
+  }
+}
+
+/** Use the installed Roslyn/MSBuild indexer for an actual solution or project. */
+async function prepareDotnetProducer(root: string, files: Array<{ path: string }>): Promise<LanguageProducerInput> {
+  if (!files.some(file => /\.cs$/iu.test(file.path))) return null;
+  if (!files.some(file => /\.(?:sln|slnx|csproj|vbproj)$/iu.test(file.path))) {
+    return { error: 'No .NET solution or project was available to the Roslyn indexer' };
+  }
+  const scratch = path.resolve(process.env.DEVINT_SCRATCH_DIR ?? os.tmpdir());
+  await fs.mkdir(scratch, { recursive: true });
+  const temp = await fs.mkdtemp(path.join(scratch, 'di-scip-dotnet-'));
+  try {
+    const indexPath = path.join(temp, 'index.scip');
+    const command = process.env.DEVINT_SCIP_DOTNET?.trim() || 'scip-dotnet';
+    const env = { ...(process.env.DOTNET_ROOT ? { DOTNET_ROOT: process.env.DOTNET_ROOT } : {}),
+      ...(process.env.DOTNET_ROLL_FORWARD ? { DOTNET_ROLL_FORWARD: process.env.DOTNET_ROLL_FORWARD } : {}) };
+    const installedVersion = (await runChecked(command, ['--version'], { cwd: root, env })).stdout.trim();
+    // MSBuild and restore write obj/bin files. Give them their own copy so a
+    // producer cannot change the selected source snapshot during analysis.
+    const producerRoot = path.join(temp, 'source');
+    await fs.cp(root, producerRoot, { recursive: true, filter: source => path.basename(source) !== '.git' });
+    const output = await runChecked(command, ['index', '--working-directory', producerRoot, '--output', indexPath], { cwd: producerRoot, env, killTree: true });
+    const diagnostics = /(?:^|\n)\S+\s+(?:fail|warn):|\berror\s+(?:MSB|NU)\d+/iu.test(`${output.stdout}\n${output.stderr}`);
+    return { bytes: await fs.readFile(indexPath), ...(installedVersion ? { installedVersion } : {}),
+      ...(diagnostics ? { limitation: 'Roslyn or project restoration reported diagnostics during indexing' } : {}) };
   } catch (error) {
     return { error: error instanceof Error ? error.message : String(error) };
   } finally {
@@ -112,34 +167,36 @@ async function prepareLanguageProducer(root: string, files: Array<{ path: string
 }
 
 /** Reconcile producer facts into the same graph used by ordinary queries. */
-async function addLanguageProducerFacts(root: string, graph: IntelligenceGraph, producer: LanguageProducerInput): Promise<IntelligenceGraph> {
+async function addLanguageProducerFacts(root: string, graph: IntelligenceGraph, producer: LanguageProducerInput,
+  language: 'typescript' | 'python' | 'csharp'): Promise<IntelligenceGraph> {
   if (!producer) return graph;
-  if ('error' in producer) return { ...graph, producerCoverage: [{ producer: 'scip-typescript', state: 'failed', reason: producer.error }] };
+  const producerName = language === 'csharp' ? 'scip-dotnet' : `scip-${language}`;
+  if ('error' in producer) return { ...graph, producerCoverage: [...(graph.producerCoverage ?? []), { producer: producerName, state: 'failed', reason: producer.error }] };
   try {
     const { projectLocalScipEvidence } = await import('./scipEvidence.js');
     const result = await projectLocalScipEvidence({ root, graph, indexBytes: producer.bytes,
-      producerRanOnCheckout: true, legacyPositionEncoding: 'utf16' });
+      producerRanOnCheckout: true, legacyPositionEncoding: 'utf16', language });
     const nodes = result.graph.nodes;
     // Native edges were already reconciled and SCIP owns distinct strategy
     // identities and deduplicates its own emissions. Sort without creating a
     // second graph-sized map; graph integrity still checks every identity.
     const edges = result.graph.edges.sort((a, b) => a.id.localeCompare(b.id));
     return { ...graph, nodes, edges,
-      graphId: graph.sourceState ? `worktree-${graph.sourceFingerprint}-${stableHash([graph.sourceState.headRevision, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}` : `repo-${graph.repositoryRevision}-${stableHash([graph.sourceFingerprint, ANALYZER_VERSION, result.index.contentSha256]).slice(0, 10)}`,
-      producerCoverage: [{ producer: result.index.producer.name,
-        state: result.counts.sourceDocumentsSkipped || result.counts.sourceDocumentsNotIndexed || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition ? 'partial' : 'complete',
+      graphId: graph.sourceState ? `worktree-${graph.sourceFingerprint}-${stableHash([graph.graphId, result.index.contentSha256]).slice(0, 10)}` : `repo-${graph.repositoryRevision}-${stableHash([graph.graphId, result.index.contentSha256]).slice(0, 10)}`,
+      producerCoverage: [...(graph.producerCoverage ?? []), { producer: result.index.producer.name,
+        state: producer.limitation || result.counts.sourceDocumentsSkipped || result.counts.sourceDocumentsNotIndexed || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition ? 'partial' : 'complete',
         version: result.index.producer.version, indexSha256: result.index.sha256,
         documents: result.index.documents, matchedDocuments: result.counts.sourceDocumentsMatched,
         skippedDocuments: result.counts.sourceDocumentsSkipped, unindexedSourcePaths: result.unindexedSourcePaths,
         definitions: result.counts.definitionsMatched,
         references: result.counts.referencedSymbolsMatched,
-        ...(result.counts.sourceDocumentsNotIndexed || result.counts.sourceDocumentsSkipped || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition
-          ? { reason: `${result.counts.sourceDocumentsNotIndexed} source files were not indexed; ${result.counts.sourceDocumentsSkipped} index documents were skipped; ${result.counts.unresolvedOrUnsafeOccurrences} occurrences could not be reconciled; ${result.counts.referencesWithoutIndexedDefinition} references retain symbols without definition locations (${result.counts.externalReferences} indexed external references)${producer.fallbackError ? `; remaining-source producer: ${producer.fallbackError}` : ''}` } : {}),
+        ...(producer.installedVersion || producer.limitation || result.counts.sourceDocumentsNotIndexed || result.counts.sourceDocumentsSkipped || result.counts.unresolvedOrUnsafeOccurrences || result.counts.referencesWithoutIndexedDefinition
+          ? { reason: `${result.counts.sourceDocumentsNotIndexed} source files were not indexed; ${result.counts.sourceDocumentsSkipped} index documents were skipped; ${result.counts.unresolvedOrUnsafeOccurrences} occurrences could not be reconciled; ${result.counts.referencesWithoutIndexedDefinition} references retain symbols without definition locations (${result.counts.externalReferences} indexed external references)${producer.installedVersion ? `; installed tool ${producer.installedVersion}` : ''}${producer.limitation ? `; producer limitation: ${producer.limitation}` : ''}` } : {}),
       }],
     };
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return { ...graph, producerCoverage: [{ producer: 'scip-typescript', state: 'failed', reason }] };
+    return { ...graph, producerCoverage: [...(graph.producerCoverage ?? []), { producer: producerName, state: 'failed', reason }] };
   }
 }
 
@@ -170,16 +227,9 @@ interface ModuleBinding {
   bindingNode: GraphNode;
 }
 
-interface ReexportBinding {
-  imported: string;
-  targetFile: string;
-}
-
 interface ModuleInfo {
   sourceFile: ts.SourceFile;
   imports: Map<string, ModuleBinding>;
-  reexports: Map<string, ReexportBinding>;
-  exportAll: string[];
   importedSpecifiers: string[];
 }
 
@@ -331,10 +381,15 @@ function dedupeEdges(edges: GraphEdge[]): GraphEdge[] {
       byId.set(edge.id, edge);
       continue;
     }
+    const evidence = [...new Set([...(current.evidence ?? []), ...(edge.evidence ?? [])])].sort();
+    const layers = [current, edge].flatMap(source => (source.evidenceLayers ?? []).map(layer => ({ ...layer,
+      evidenceIndexes: layer.evidenceIndexes.map(index => evidence.indexOf(source.evidence[index]!)).filter(index => index >= 0),
+    })));
     byId.set(edge.id, {
       ...current,
-      evidence: [...new Set([...(current.evidence ?? []), ...(edge.evidence ?? [])])].sort(),
+      evidence,
       evidenceIds: [...new Set([...(current.evidenceIds ?? []), ...(edge.evidenceIds ?? [])])].sort(),
+      ...(layers.length ? { evidenceLayers: [...new Map(layers.map(layer => [JSON.stringify(layer), layer])).values()] } : {}),
       checkpoint: Boolean(current.checkpoint || edge.checkpoint),
     });
   }
@@ -529,15 +584,6 @@ interface PolyglotSymbolValue {
   baseTypes?: string[];
 }
 
-interface CSharpReferenceValue {
-  language: 'csharp';
-  referenceKind: 'call' | 'constructor';
-  targetName: string;
-  qualifier?: string | null;
-  arity?: number | null;
-  ownerQualifiedName?: string | null;
-}
-
 interface PolyglotImportValue {
   language: 'csharp' | 'java' | 'python' | 'go' | 'rust';
   module: string;
@@ -552,14 +598,6 @@ function polyglotSymbolValue(value: unknown): value is PolyglotSymbolValue {
   const candidate = value as Record<string, unknown>;
   return ['csharp', 'java', 'python', 'go', 'rust'].includes(String(candidate.language))
     && (candidate.qualifiedName === undefined || typeof candidate.qualifiedName === 'string');
-}
-
-function csharpReferenceValue(value: unknown): value is CSharpReferenceValue {
-  if (!value || typeof value !== 'object') return false;
-  const candidate = value as Record<string, unknown>;
-  return candidate.language === 'csharp'
-    && ['call', 'constructor'].includes(String(candidate.referenceKind))
-    && typeof candidate.targetName === 'string';
 }
 
 function polyglotImportValue(value: unknown): value is PolyglotImportValue {
@@ -898,268 +936,6 @@ function resolvePolyglotModules(input: {
   }
 }
 
-/** Connect Go source expressions to same-package declarations as candidates.
- * Go's syntax alone does not rule out shadowing, conversions, build tags or
- * dynamic receiver behavior; the compiler can strengthen these edges later. */
-function resolveGoCallCandidates(input: { nodes: GraphNode[]; edges: GraphEdge[] }): void {
-  const byId = new Map(input.nodes.map(node => [node.id, node]));
-  const parent = new Map<string, string>();
-  for (const edge of input.edges) if (edge.kind === 'contains' && edge.from && edge.to && edge.status === 'resolved') parent.set(edge.to, edge.from);
-  const symbolIndex = new Map<string, GraphNode[]>();
-  const key = (node: GraphNode, packageName: string, kind: string, name: string, receiver = '') =>
-    [path.posix.dirname(node.sourceId.slice('repo:'.length)), packageName, kind, receiver, name].join('\0');
-  for (const node of input.nodes) {
-    if (!node.sourceId.startsWith('repo:') || !node.name || !['function', 'method'].includes(node.kind)
-      || !node.value || typeof node.value !== 'object') continue;
-    const value = node.value as { language?: string; qualifiedName?: string; receiverType?: string };
-    if (value.language !== 'go' || !value.qualifiedName) continue;
-    const packageName = value.qualifiedName.split('.')[0]!;
-    const indexKey = key(node, packageName, node.kind, node.name, value.receiverType ?? '');
-    const group = symbolIndex.get(indexKey) ?? []; group.push(node); symbolIndex.set(indexKey, group);
-  }
-  for (const reference of input.nodes) {
-    if (reference.kind !== 'call-reference' || !reference.sourceId.startsWith('repo:') || !reference.name
-      || !reference.value || typeof reference.value !== 'object') continue;
-    const value = reference.value as { language?: string; functionId?: string; expressionKind?: string; qualifier?: string | null };
-    if (value.language !== 'go' || !value.functionId) continue;
-    const owner = byId.get(value.functionId);
-    if (!owner?.value || typeof owner.value !== 'object') continue;
-    const ownerValue = owner.value as { qualifiedName?: string };
-    const packageName = ownerValue.qualifiedName?.split('.')[0];
-    if (!packageName) continue;
-    let candidates: GraphNode[] = [];
-    if (value.expressionKind === 'identifier') candidates = symbolIndex.get(key(reference, packageName, 'function', reference.name)) ?? [];
-    else if (value.expressionKind === 'selector_expression' && value.qualifier) {
-      let lexical: GraphNode | undefined = owner;
-      const visited = new Set<string>();
-      while (lexical && !visited.has(lexical.id)) {
-        visited.add(lexical.id);
-        const receiver = lexical.value as { receiverName?: string; receiverType?: string } | null;
-        if (receiver?.receiverName === value.qualifier && receiver.receiverType) {
-          candidates = symbolIndex.get(key(reference, packageName, 'method', reference.name, receiver.receiverType)) ?? [];
-          break;
-        }
-        lexical = byId.get(parent.get(lexical.id) ?? '');
-      }
-    }
-    for (const target of candidates) {
-      const evidence = [reference.locator, target.locator, 'Same-package lexical match; Go target binding, shadowing and build constraints remain unresolved'];
-      input.edges.push(resolution({ from: reference.id, to: target.id, kind: 'resolves_to', strategy: 'go-lexical-candidate',
-        confidence: null, status: 'candidate', evidence, layer: 'structural', checkpoint: false }));
-      input.edges.push(resolution({ from: owner.id, to: target.id, kind: 'calls', strategy: 'go-lexical-candidate',
-        confidence: null, status: 'candidate', evidence, layer: 'structural', checkpoint: false }));
-    }
-  }
-}
-
-function resolveCSharpReferences(input: {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-}): void {
-  const typesByShort = new Map<string, GraphNode[]>();
-  const typesByQualified = new Map<string, GraphNode[]>();
-  const membersByOwner = new Map<string, GraphNode[]>();
-  const namespaceImportsByFile = new Map<string, string[]>();
-  const aliasesByFile = new Map<string, Map<string, GraphNode>>();
-
-  for (const node of input.nodes) {
-    if (!node.sourceId.startsWith('repo:') || !polyglotSymbolValue(node.value) || node.value.language !== 'csharp') continue;
-    const value = node.value as PolyglotSymbolValue;
-    if (!value.qualifiedName) continue;
-
-    if (node.name && ['class', 'interface', 'struct', 'record'].includes(node.kind)) {
-      const short = typesByShort.get(node.name) ?? [];
-      short.push(node);
-      typesByShort.set(node.name, short);
-
-      const exact = typesByQualified.get(value.qualifiedName) ?? [];
-      exact.push(node);
-      typesByQualified.set(value.qualifiedName, exact);
-    }
-
-    if (['method', 'constructor', 'property', 'field'].includes(node.kind)) {
-      const owner = value.qualifiedName.split('.').slice(0, -1).join('.');
-      const members = membersByOwner.get(owner) ?? [];
-      members.push(node);
-      membersByOwner.set(owner, members);
-    }
-  }
-
-  for (const binding of input.nodes.filter(node => node.kind === 'import-binding' && polyglotImportValue(node.value))) {
-    const value = binding.value as PolyglotImportValue;
-    if (value.language !== 'csharp' || !binding.sourceId.startsWith('repo:')) continue;
-    const file = binding.sourceId.slice('repo:'.length);
-
-    if (value.mode === 'namespace') {
-      const namespaces = namespaceImportsByFile.get(file) ?? [];
-      namespaces.push(value.module);
-      namespaceImportsByFile.set(file, [...new Set(namespaces)].sort());
-    } else if (value.mode === 'symbol') {
-      const resolved = input.edges.find(edge => edge.from === binding.id && edge.kind === 'resolves_to' && edge.status === 'resolved' && edge.to);
-      const target = resolved?.to ? input.nodes.find(node => node.id === resolved.to) : null;
-      if (target) {
-        const aliases = aliasesByFile.get(file) ?? new Map<string, GraphNode>();
-        aliases.set(value.local, target);
-        aliasesByFile.set(file, aliases);
-      }
-    }
-  }
-
-  const normalizeType = (raw: string): string => raw.replace(/^global::/u, '').replace(/<.*>$/u, '').trim();
-
-  const typeCandidates = (file: string, raw: string, ownerQualifiedName?: string | null): GraphNode[] => {
-    const normalized = normalizeType(raw);
-
-    const alias = aliasesByFile.get(file)?.get(normalized);
-    if (alias) return [alias];
-
-    const exact = typesByQualified.get(normalized) ?? [];
-    if (exact.length) return exact;
-    if (normalized.includes('.')) return [];
-
-    const ownerType = ownerQualifiedName?.split('.').slice(0, -1).join('.') ?? '';
-    const ownerNamespace = ownerType ? ownerType.split('.').slice(0, -1).join('.') : '';
-    const local = ownerNamespace ? typesByQualified.get(`${ownerNamespace}.${normalized}`) ?? [] : [];
-    if (local.length) return local;
-
-    const imported = (namespaceImportsByFile.get(file) ?? [])
-      .flatMap(namespace => typesByQualified.get(`${namespace}.${normalized}`) ?? []);
-    if (imported.length) return imported;
-
-    return typesByShort.get(normalized) ?? [];
-  };
-
-  const arityOf = (node: GraphNode): number | null => {
-    const value = node.value as PolyglotSymbolValue;
-    if (!value.signature) return null;
-    const body = /^\((.*)\)$/u.exec(value.signature)?.[1] ?? '';
-    return body ? body.split(',').length : 0;
-  };
-
-  for (const type of input.nodes.filter(node =>
-    node.sourceId.startsWith('repo:')
-    && ['class', 'struct', 'record'].includes(node.kind)
-    && polyglotSymbolValue(node.value)
-    && node.value.language === 'csharp'
-  )) {
-    const value = type.value as PolyglotSymbolValue;
-    const file = type.sourceId.slice('repo:'.length);
-
-    for (const base of value.baseTypes ?? []) {
-      const candidates = typeCandidates(file, base, value.qualifiedName)
-        .filter(candidate => candidate.kind === 'interface');
-
-      if (candidates.length === 1) {
-        input.edges.push(resolution({
-          from: candidates[0]!.id,
-          to: type.id,
-          kind: 'implemented-by',
-          strategy: 'csharp-base-type',
-          confidence: 1,
-          status: 'resolved',
-          evidence: [type.locator, `base type ${base}`],
-          layer: 'structural',
-          checkpoint: false,
-        }));
-      }
-    }
-  }
-
-  for (const reference of input.nodes.filter(node =>
-    ['call-reference', 'constructor-reference'].includes(node.kind)
-    && csharpReferenceValue(node.value)
-  )) {
-    if (!reference.sourceId.startsWith('repo:')) continue;
-
-    const file = reference.sourceId.slice('repo:'.length);
-    const value = reference.value as CSharpReferenceValue;
-    const owner = input.edges.find(edge =>
-      edge.to === reference.id
-      && edge.kind === 'invokes'
-      && edge.status === 'resolved'
-      && edge.from
-    )?.from ?? null;
-
-    let candidates: GraphNode[] = [];
-
-    if (value.referenceKind === 'constructor') {
-      const types = typeCandidates(file, value.targetName, value.ownerQualifiedName);
-      if (types.length === 1) {
-        const typeValue = types[0]!.value as PolyglotSymbolValue;
-        const constructors = (membersByOwner.get(typeValue.qualifiedName ?? '') ?? [])
-          .filter(member => member.kind === 'constructor');
-        const arityMatched = value.arity == null
-          ? constructors
-          : constructors.filter(member => arityOf(member) === value.arity);
-
-        candidates = arityMatched.length
-          ? arityMatched
-          : constructors.length
-            ? constructors
-            : [types[0]!];
-      }
-    } else if (value.qualifier !== 'base') {
-      const ownerType = value.ownerQualifiedName?.split('.').slice(0, -1).join('.') ?? null;
-      const qualifier = value.qualifier && value.qualifier !== 'this' ? value.qualifier : null;
-      const types = qualifier
-        ? typeCandidates(file, qualifier, value.ownerQualifiedName)
-        : ownerType
-          ? typesByQualified.get(ownerType) ?? []
-          : [];
-
-      if (types.length === 1) {
-        const typeValue = types[0]!.value as PolyglotSymbolValue;
-        const members = (membersByOwner.get(typeValue.qualifiedName ?? '') ?? [])
-          .filter(member => member.kind === 'method' && member.name === value.targetName);
-
-        candidates = value.arity == null
-          ? members
-          : members.filter(member => arityOf(member) === value.arity);
-      }
-    }
-
-    if (candidates.length === 1) {
-      input.edges.push(resolution({
-        from: reference.id,
-        to: candidates[0]!.id,
-        kind: 'resolves_to',
-        strategy: 'csharp-static-binding',
-        confidence: 1,
-        status: 'resolved',
-        evidence: [reference.locator],
-        layer: 'structural',
-        checkpoint: false,
-      }));
-
-      if (owner && owner !== candidates[0]!.id) {
-        input.edges.push(resolution({
-          from: owner,
-          to: candidates[0]!.id,
-          kind: value.referenceKind === 'constructor' ? 'constructs' : 'calls',
-          strategy: 'csharp-static-binding',
-          confidence: 1,
-          status: 'resolved',
-          evidence: [reference.locator],
-          layer: 'structural',
-          checkpoint: false,
-        }));
-      }
-    } else if (candidates.length > 1) {
-      input.edges.push(resolution({
-        from: reference.id,
-        to: null,
-        kind: 'resolves_to',
-        strategy: 'csharp-static-binding',
-        confidence: null,
-        status: 'unresolved',
-        evidence: [reference.locator, `ambiguous C# reference has ${candidates.length} matching declarations`],
-        layer: 'structural',
-        checkpoint: false,
-      }));
-    }
-  }
-}
-
 function resolveUnityReverseUsage(input: {
   nodes: GraphNode[];
   edges: GraphEdge[];
@@ -1245,8 +1021,8 @@ async function crossFileTypeScriptGraph(
   graphNodes: GraphNode[],
   graphEdges: GraphEdge[],
   fileNodes: Map<string, GraphNode>,
+  projectOptions: ReadonlyMap<string, readonly ts.CompilerOptions[]>,
 ): Promise<{ nodes: GraphNode[]; edges: GraphEdge[]; moduleInfos: Map<string, ModuleInfo> }> {
-  const options = loadCompilerOptions(root);
   const symbolsByFile = new Map<string, Map<string, GraphNode[]>>();
   const graphNodeById = new Map(graphNodes.map(node => [node.id, node]));
   for (const node of graphNodes) {
@@ -1264,9 +1040,12 @@ async function crossFileTypeScriptGraph(
   const addedEdges: GraphEdge[] = [];
 
   const resolveTargetFile = (fromFile: string, specifier: string): string | null => {
-    const resolved = ts.resolveModuleName(specifier, path.join(root, fromFile), options, ts.sys).resolvedModule?.resolvedFileName;
-    if (!resolved) return null;
-    const relative = repositoryPath(root, resolved);
+    const options = projectOptions.get(fromFile) ?? [loadCompilerOptions(root)];
+    const results = options.map(option => ts.resolveModuleName(specifier, path.join(root, fromFile), option, ts.sys).resolvedModule?.resolvedFileName);
+    if (results.some(result => !result)) return null;
+    const unique = [...new Set(results.map(result => path.resolve(result!)))];
+    if (unique.length !== 1) return null;
+    const relative = repositoryPath(root, unique[0]!);
     if (!relative) return null;
     if (fileNodes.has(relative)) return relative;
     if (relative.endsWith('.d.ts')) {
@@ -1279,8 +1058,6 @@ async function crossFileTypeScriptGraph(
   for (const [relative, text] of sourceTexts) {
     const sourceFile = ts.createSourceFile(relative, text, ts.ScriptTarget.Latest, true, scriptKindFor(relative));
     const imports = new Map<string, ModuleBinding>();
-    const reexports = new Map<string, ReexportBinding>();
-    const exportAll: string[] = [];
     const importedSpecifiers: string[] = [];
     const lineOf = (node: ts.Node) => sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
     const fromFile = fileNodes.get(relative);
@@ -1343,11 +1120,7 @@ async function crossFileTypeScriptGraph(
           layer: 'structural',
           checkpoint: false,
         }));
-        if (statement.exportClause && ts.isNamedExports(statement.exportClause)) {
-          for (const element of statement.exportClause.elements) reexports.set(element.name.text, { imported: element.propertyName?.text ?? element.name.text, targetFile });
-        } else if (!statement.exportClause) {
-          exportAll.push(targetFile);
-        }
+
       }
     }
 
@@ -1372,27 +1145,8 @@ async function crossFileTypeScriptGraph(
       ts.forEachChild(node, visitDynamicImports);
     };
     visitDynamicImports(sourceFile);
-    moduleInfos.set(relative, { sourceFile, imports, reexports, exportAll, importedSpecifiers });
+    moduleInfos.set(relative, { sourceFile, imports, importedSpecifiers });
   }
-
-  const resolveExportedSymbol = (file: string, name: string, seen = new Set<string>()): GraphNode | null => {
-    const key = `${file}#${name}`;
-    if (seen.has(key)) return null;
-    seen.add(key);
-    const direct = symbolsByFile.get(file)?.get(name) ?? [];
-    if (direct.length === 1) return direct[0]!;
-    const info = moduleInfos.get(file);
-    const reexport = info?.reexports.get(name);
-    if (reexport) {
-      const resolved = resolveExportedSymbol(reexport.targetFile, reexport.imported, seen);
-      if (resolved) return resolved;
-    }
-    for (const target of info?.exportAll ?? []) {
-      const resolved = resolveExportedSymbol(target, name, new Set(seen));
-      if (resolved) return resolved;
-    }
-    return null;
-  };
 
   const bindingNameContains = (name: ts.BindingName, value: string): boolean => ts.isIdentifier(name)
     ? name.text === value
@@ -1437,20 +1191,26 @@ async function crossFileTypeScriptGraph(
     return false;
   };
 
+  // Use the actual compiler's binding for the precise call occurrence. A
+  // same-name export or a hand-written shadowing check is not a binding.
+  const compilerTargets = new Map<string, Set<string>>();
+  for (const edge of graphEdges) {
+    if (edge.kind !== 'resolves_to' || edge.strategy !== TYPESCRIPT_COMPILER_LENS || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
+    const targets = compilerTargets.get(edge.from) ?? new Set<string>(); targets.add(edge.to); compilerTargets.set(edge.from, targets);
+  }
+  const sitesBySpan = new Map<string, GraphNode>();
+  for (const item of graphNodes) {
+    if (item.kind !== 'call-reference' || !item.sourceId.startsWith('repo:') || !item.value || typeof item.value !== 'object') continue;
+    const value = item.value as { language?: string; sourceOffset?: number; sourceEnd?: number };
+    if (value.language === 'typescript' && typeof value.sourceOffset === 'number' && typeof value.sourceEnd === 'number')
+      sitesBySpan.set([item.sourceId.slice(5), value.sourceOffset, value.sourceEnd].join('\0'), item);
+  }
   const importedCallTarget = (info: ModuleInfo, expression: ts.LeftHandSideExpression): GraphNode | null => {
-    if (ts.isIdentifier(expression)) {
-      const binding = info.imports.get(expression.text);
-      return binding?.targetFile && binding.imported !== '*' && !isShadowed(expression, expression.text, info.sourceFile)
-        ? resolveExportedSymbol(binding.targetFile, binding.imported)
-        : null;
-    }
-    if (ts.isPropertyAccessExpression(expression) && ts.isIdentifier(expression.expression)) {
-      const binding = info.imports.get(expression.expression.text);
-      return binding?.targetFile && binding.imported === '*' && !isShadowed(expression.expression, expression.expression.text, info.sourceFile)
-        ? resolveExportedSymbol(binding.targetFile, expression.name.text)
-        : null;
-    }
-    return null;
+    const call = expression.parent;
+    if (!ts.isCallExpression(call) || call.expression !== expression) return null;
+    const site = sitesBySpan.get([info.sourceFile.fileName, call.getStart(info.sourceFile), call.getEnd()].join('\0'));
+    const targets = site ? compilerTargets.get(site.id) : undefined;
+    return targets?.size === 1 ? graphNodeById.get([...targets][0]!) ?? null : null;
   };
 
   const staticPropertyName = (property: ts.ObjectLiteralElementLike): string | null => {
@@ -1488,18 +1248,8 @@ async function crossFileTypeScriptGraph(
   };
 
   const resolvedCallsByOwnerAndEvidence = new Map<string, GraphNode[]>();
-  const compilerBoundSites = new Set(graphEdges.filter(edge => edge.kind === 'resolves_to'
-    && edge.strategy === TYPESCRIPT_COMPILER_LENS && edge.status === 'resolved' && edge.from && edge.to)
-    .map(edge => `${edge.from}\0${edge.to}`));
-  const callSites = new Map<string, GraphNode>();
-  for (const node of graphNodeById.values()) {
-    if (node.kind !== 'call-reference' || !node.sourceId.startsWith('repo:') || !node.value || typeof node.value !== 'object') continue;
-    const value = node.value as { language?: string; sourceOffset?: number; sourceEnd?: number; functionId?: string };
-    if (value.language === 'typescript' && typeof value.sourceOffset === 'number' && typeof value.sourceEnd === 'number' && value.functionId)
-      callSites.set(`${node.sourceId}\0${value.functionId}\0${value.sourceOffset}\0${value.sourceEnd}`, node);
-  }
   for (const edge of graphEdges) {
-    if (edge.kind !== 'calls' || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
+    if (edge.kind !== 'calls' || edge.strategy !== TYPESCRIPT_COMPILER_LENS || edge.status !== 'resolved' || !edge.from || !edge.to) continue;
     const target = graphNodeById.get(edge.to);
     if (!target) continue;
     for (const evidence of edge.evidence ?? []) {
@@ -1897,22 +1647,6 @@ async function crossFileTypeScriptGraph(
 
   for (const [relative, info] of moduleInfos) {
     const fromFile = fileNodes.get(relative);
-    for (const binding of info.imports.values()) {
-      if (!binding.targetFile || binding.imported === '*') continue;
-      const target = resolveExportedSymbol(binding.targetFile, binding.imported);
-      if (target) addedEdges.push(resolution({
-        from: binding.bindingNode.id,
-        to: target.id,
-        kind: 'resolves_to',
-        strategy: 'module-resolution',
-        confidence: 1,
-        status: 'resolved',
-        evidence: [`${relative}:${binding.line}`],
-        layer: 'structural',
-        checkpoint: false,
-      }));
-    }
-
     const sourceFile = info.sourceFile;
     const lineOf = (node: ts.Node) => sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
     const owners: GraphNode[] = [];
@@ -1988,25 +1722,6 @@ async function crossFileTypeScriptGraph(
           }
         }
         if (target) {
-          const site = caller ? callSites.get(`repo:${relative}\0${caller.id}\0${node.getStart(sourceFile)}\0${node.getEnd()}`) : undefined;
-          const compilerBound = Boolean(site && compilerBoundSites.has(`${site.id}\0${target.id}`));
-          if (site && importedTarget && !compilerBound) addedEdges.push(resolution({
-            from: site.id, to: target.id, kind: 'resolves_to', strategy: 'call-target-binding',
-            confidence: 1, status: 'resolved', evidence: [site.locator],
-            layer: 'structural', checkpoint: false,
-          }));
-          if (importedTarget && caller && caller.id !== target.id && !compilerBound) addedEdges.push(resolution({
-            from: caller.id,
-            to: target.id,
-            kind: 'calls',
-            strategy: 'module-resolution',
-            confidence: 1,
-            status: 'resolved',
-            evidence: [`${relative}:${lineOf(node)}`],
-            layer: 'structural',
-            checkpoint: false,
-          }));
-
           const wrapper = functionLikeFor(target);
           if (caller) {
             for (const [argumentIndex, object] of node.arguments.entries()) {
@@ -2267,9 +1982,10 @@ async function deriveCrossFileAndFrameworkFacts(input: {
   edges: GraphEdge[];
   evidence: EvidenceRecord[];
   fileNodes: Map<string, GraphNode>;
+  projectOptions: ReadonlyMap<string, readonly ts.CompilerOptions[]>;
 }): Promise<void> {
   const crossFile = await crossFileTypeScriptGraph(input.root, input.sourceTexts,
-    input.nodes, input.edges, input.fileNodes);
+    input.nodes, input.edges, input.fileNodes, input.projectOptions);
   input.nodes.push(...crossFile.nodes);
   input.edges.push(...crossFile.edges);
   addFrameworkSemantics({
@@ -2308,369 +2024,6 @@ function ensureSemanticTargets(nodes: GraphNode[], edges: GraphEdge[]): GraphNod
 }
 
 
-const INCREMENTAL_GLOBAL_STRATEGIES = new Set([
-  'exact-value',
-  'exact-name',
-  'identifier-match',
-  'framework-route',
-  'framework-route-method',
-  'sql-rpc-name',
-  'sql-qualified-name',
-  'sql-short-name',
-  'sql-name',
-  'component-prop',
-]);
-const LOCAL_INCREMENTAL_EXTENSIONS = new Set(['.json', '.md', '.mdx', '.html', '.htm', '.css', '.sql']);
-
-export interface RepositoryGraphAdvanceResult {
-  graph: IntelligenceGraph | null;
-  strategy: 'incremental' | 'fallback';
-  reason?: string;
-  changedFiles: number;
-  affectedFiles: number;
-}
-
-function graphPathFromFileNode(id: string | null): string | null {
-  return id?.startsWith('file:') ? id.slice('file:'.length) : null;
-}
-
-function isGraphMetadataPath(relative: string): boolean {
-  return relative === GRAPH_DIRECTORY || relative.startsWith(`${GRAPH_DIRECTORY}/`);
-}
-
-function incrementalFrontier(previous: IntelligenceGraph, changes: RepositoryChangedFile[], maxFiles: number): { paths: Set<string>; reason?: string } {
-  const paths = new Set<string>();
-  for (const change of changes) {
-    if (isGraphMetadataPath(change.path) && (!change.previousPath || isGraphMetadataPath(change.previousPath))) continue;
-    paths.add(change.path);
-    if (change.previousPath) paths.add(change.previousPath);
-  }
-  const codeSeeds = new Set([...paths].filter(relative => CODE_EXTENSIONS.has(path.extname(relative).toLowerCase())));
-  if (!codeSeeds.size) return { paths };
-
-  const adjacency = new Map<string, Set<string>>();
-  const connect = (left: string, right: string): void => {
-    const leftSet = adjacency.get(left) ?? new Set<string>();
-    leftSet.add(right);
-    adjacency.set(left, leftSet);
-    const rightSet = adjacency.get(right) ?? new Set<string>();
-    rightSet.add(left);
-    adjacency.set(right, rightSet);
-  };
-  for (const edge of previous.edges) {
-    if (edge.kind !== 'imports' || edge.status !== 'resolved') continue;
-    const from = graphPathFromFileNode(edge.from);
-    const to = graphPathFromFileNode(edge.to);
-    if (from && to) connect(from, to);
-  }
-
-  const queue = [...codeSeeds];
-  while (queue.length) {
-    const current = queue.shift()!;
-    for (const neighbor of adjacency.get(current) ?? []) {
-      if (paths.has(neighbor)) continue;
-      paths.add(neighbor);
-      queue.push(neighbor);
-      if (paths.size > maxFiles) return { paths, reason: `dependency frontier exceeded ${maxFiles} files` };
-    }
-  }
-  return { paths };
-}
-
-function coverageFromFiles(tracked: TrackedFile[], eligible: TrackedFile[], files: GraphCoverageFile[]): GraphCoverage {
-  const completeFiles = files.filter(file => file.status === 'complete').length;
-  const partialFiles = files.filter(file => file.status === 'partial').length;
-  const failedFiles = files.filter(file => file.status === 'failed').length;
-  const skippedFiles = files.filter(file => file.status === 'skipped').length;
-  const unsupportedFiles = files.filter(file => file.status === 'unsupported').length;
-  return {
-    trackedFiles: tracked.length,
-    eligibleFiles: eligible.length,
-    analyzedFiles: completeFiles + partialFiles,
-    completeFiles,
-    partialFiles,
-    unsupportedFiles,
-    skippedFiles,
-    failedFiles,
-    skippedOversizedFiles: files.filter(file => file.status === 'skipped' && /exceeds .* bytes/u.test(file.reason ?? '')).length,
-    skippedNonRegularFiles: files.filter(file => file.status === 'skipped' && /non-regular|escapes repository root/u.test(file.reason ?? '')).length,
-    skippedFileLimitFiles: files.filter(file => file.status === 'skipped' && /^file limit /u.test(file.reason ?? '')).length,
-    files: [...files].sort((a, b) => a.path.localeCompare(b.path)),
-  };
-}
-
-function pruneIncrementalGraph(previous: IntelligenceGraph, affectedPaths: Set<string>): {
-  nodes: GraphNode[];
-  edges: GraphEdge[];
-  evidence: EvidenceRecord[];
-  fileNodes: Map<string, GraphNode>;
-} {
-  const affectedSources = new Set([...affectedPaths].map(relative => `repo:${relative}`));
-  const removedEvidenceIds = new Set(previous.evidence.filter(item => affectedSources.has(item.sourceId)).map(item => item.id));
-  const evidence = previous.evidence.filter(item => !removedEvidenceIds.has(item.id));
-  const evidenceById = new Map(evidence.map(item => [item.id, item]));
-  const removedNodeIds = new Set<string>();
-  const nodes: GraphNode[] = [];
-
-  for (const node of previous.nodes) {
-    if (node.sourceId === 'semantic-reference') {
-      removedNodeIds.add(node.id);
-      continue;
-    }
-    const remainingEvidenceIds = (node.evidenceIds ?? []).filter(id => !removedEvidenceIds.has(id));
-    if (affectedSources.has(node.sourceId)) {
-      if (!remainingEvidenceIds.length) {
-        removedNodeIds.add(node.id);
-        continue;
-      }
-      const replacementSource = evidenceById.get(remainingEvidenceIds[0]!)?.sourceId;
-      nodes.push({
-        ...node,
-        ...(replacementSource ? { sourceId: replacementSource } : {}),
-        evidenceIds: remainingEvidenceIds,
-      });
-      continue;
-    }
-    nodes.push(node.evidenceIds ? { ...node, evidenceIds: remainingEvidenceIds } : node);
-  }
-
-  const pathNeedles = [...affectedPaths];
-  const edges: GraphEdge[] = [];
-  for (const edge of previous.edges) {
-    if (INCREMENTAL_GLOBAL_STRATEGIES.has(edge.strategy)) continue;
-    if ((edge.from && removedNodeIds.has(edge.from)) || (edge.to && removedNodeIds.has(edge.to))) continue;
-    const originalEvidenceIds = edge.evidenceIds ?? [];
-    const remainingEvidenceIds = originalEvidenceIds.filter(id => !removedEvidenceIds.has(id));
-    if (originalEvidenceIds.length && !remainingEvidenceIds.length) continue;
-    if ((edge.evidence ?? []).some(value => pathNeedles.some(relative => value.includes(relative)))) continue;
-    edges.push(edge.evidenceIds ? { ...edge, evidenceIds: remainingEvidenceIds } : edge);
-  }
-
-  const fileNodes = new Map<string, GraphNode>();
-  for (const node of nodes) {
-    if (node.kind === 'file' && node.sourceId.startsWith('repo:')) fileNodes.set(node.sourceId.slice('repo:'.length), node);
-  }
-  return { nodes, edges, evidence, fileNodes };
-}
-
-export async function advanceRepositoryGraph(input: {
-  previous: IntelligenceGraph;
-  project: string;
-  repository: string;
-  revision: string;
-  root: string;
-  changedFiles: RepositoryChangedFile[];
-  role?: 'A' | 'W' | 'B';
-}): Promise<RepositoryGraphAdvanceResult> {
-  const maxChanged = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_CHANGED_FILES ?? Number.MAX_SAFE_INTEGER);
-  const maxFrontier = Number(process.env.DEVINT_CANONICAL_INCREMENTAL_MAX_FRONTIER_FILES ?? Number.MAX_SAFE_INTEGER);
-  if (!Number.isSafeInteger(maxChanged) || maxChanged < 1 || !Number.isSafeInteger(maxFrontier) || maxFrontier < 1) {
-    throw new Error('Incremental graph limits must be positive safe integers');
-  }
-  const sourceChanges = input.changedFiles.filter(change =>
-    !isGraphMetadataPath(change.path) || Boolean(change.previousPath && !isGraphMetadataPath(change.previousPath)));
-  if (sourceChanges.length > maxChanged) {
-    return { graph: null, strategy: 'fallback', reason: `changed-file count exceeded ${maxChanged}`, changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
-  }
-  if (input.previous.schemaVersion !== 2 || input.previous.analyzerVersion !== ANALYZER_VERSION) {
-    return { graph: null, strategy: 'fallback', reason: 'previous canonical graph analyzer/schema is incompatible', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
-  }
-  if (input.previous.producerCoverage?.length) {
-    return { graph: null, strategy: 'fallback', reason: 'language producer facts require refresh for the new revision', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
-  }
-  if (!input.previous.coverage || input.previous.coverage.partialFiles || input.previous.coverage.failedFiles || input.previous.coverage.skippedFiles) {
-    return { graph: null, strategy: 'fallback', reason: 'previous canonical graph coverage is incomplete', changedFiles: sourceChanges.length, affectedFiles: sourceChanges.length };
-  }
-
-  const frontier = incrementalFrontier(input.previous, sourceChanges, maxFrontier);
-  if (frontier.reason) return { graph: null, strategy: 'fallback', reason: frontier.reason, changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-
-  const compilerSensitive = [...frontier.paths].some(relative =>
-    CODE_EXTENSIONS.has(path.extname(relative).toLowerCase())
-    || /(^|\/)(?:tsconfig(?:\.[^/]*)?\.json|jsconfig(?:\.[^/]*)?\.json|package\.json)$/iu.test(relative));
-  for (const relative of frontier.paths) {
-    const ext = path.extname(relative).toLowerCase();
-    if (POLYGLOT_EXTENSIONS.has(ext) || UNITY_SERIALIZED_EXTENSIONS.has(ext) || UNITY_JSON_EXTENSIONS.has(ext)) {
-      return { graph: null, strategy: 'fallback', reason: `incremental frontier contains globally coupled ${ext || '(none)'} source`, changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-    }
-    if (ext && !CODE_EXTENSIONS.has(ext) && !LOCAL_INCREMENTAL_EXTENSIONS.has(ext) && supportsSourcePath(relative)) {
-      return { graph: null, strategy: 'fallback', reason: `incremental frontier contains unsupported incremental extension ${ext}`, changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-    }
-  }
-
-  const createdAt = new Date().toISOString();
-  const tracked = await trackedFiles(input.root);
-  const eligible = tracked.filter(file => supportsSourcePath(file.path));
-  if (eligible.length > MAX_FILES) {
-    return { graph: null, strategy: 'fallback', reason: `current eligible file count exceeds graph limit ${MAX_FILES}`, changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-  }
-  const trackedByPath = new Map(tracked.map(file => [file.path, file]));
-  const pruned = pruneIncrementalGraph(input.previous, frontier.paths);
-  let nodes = pruned.nodes;
-  let edges = pruned.edges;
-  let evidence = pruned.evidence;
-  const fileNodes = pruned.fileNodes;
-  const sourceTexts = new Map<string, string>();
-  const refreshedCoverage: GraphCoverageFile[] = [];
-  const warnings: string[] = [];
-
-  for (const relative of [...frontier.paths].sort()) {
-    const trackedFile = trackedByPath.get(relative);
-    if (!trackedFile) continue;
-    const ext = path.extname(relative).toLowerCase();
-    if (!supportsSourcePath(relative)) {
-      refreshedCoverage.push({ path: relative, status: 'unsupported', reason: `unsupported extension ${ext || '(none)'}` });
-      continue;
-    }
-    const root = path.resolve(input.root);
-    const absolute = path.resolve(root, relative);
-    if (absolute !== root && !absolute.startsWith(`${root}${path.sep}`)) {
-      refreshedCoverage.push({ path: relative, status: 'skipped', reason: 'path escapes repository root' });
-      continue;
-    }
-    let stat;
-    try {
-      stat = await fs.lstat(absolute);
-    } catch (error) {
-      refreshedCoverage.push({ path: relative, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
-      continue;
-    }
-    if (!stat.isFile() || stat.isSymbolicLink()) {
-      refreshedCoverage.push({ path: relative, status: 'skipped', reason: 'non-regular file or symlink' });
-      continue;
-    }
-    if (stat.size > MAX_FILE_BYTES) {
-      refreshedCoverage.push({ path: relative, status: 'skipped', reason: `file exceeds ${MAX_FILE_BYTES} bytes` });
-      continue;
-    }
-
-    const fileSource: SourceDescriptor = {
-      id: `repo:${relative}`,
-      kind: 'repository-file',
-      locator: relative,
-      revision: input.revision,
-      observedAt: createdAt,
-      available: true,
-    };
-    const file = fileNode(fileSource, relative);
-    fileNodes.set(relative, file);
-    let textValue: string;
-    try {
-      textValue = await fs.readFile(absolute, 'utf8');
-    } catch (error) {
-      refreshedCoverage.push({ path: relative, status: 'failed', reason: error instanceof Error ? error.message : String(error) });
-      continue;
-    }
-    if (CODE_EXTENSIONS.has(ext)) sourceTexts.set(relative, textValue);
-    const result = analyzeByTechnology({ source: fileSource, text: textValue, locatorBase: relative });
-    nodes.push(file, ...result.observations);
-    edges.push(...result.resolutions, ...result.observations.filter(node => node.layer !== 'semantic').map(node => containsEdge(file, node, relative)));
-    evidence.push(...(result.evidence ?? []));
-    const analyzerFailure = result.resolutions.find(edge => edge.kind === 'analysis' && edge.status === 'unresolved' && !edge.from && !edge.to);
-    if (analyzerFailure) refreshedCoverage.push({ path: relative, status: 'failed', reason: analyzerFailure.evidence.join('; ') || 'analyzer failure' });
-    else if (result.coverage?.status === 'partial') refreshedCoverage.push({ path: relative, status: 'partial', reason: result.coverage.reason ?? 'analyzer reported partial coverage' });
-    else refreshedCoverage.push({ path: relative, status: 'complete' });
-  }
-
-  if (refreshedCoverage.some(file => ['failed', 'partial', 'skipped'].includes(file.status))) {
-    return { graph: null, strategy: 'fallback', reason: 'incremental frontier did not retain complete coverage', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-  }
-
-  if (compilerSensitive) {
-    // The TypeChecker observes the entire TS project, not only the changed
-    // frontier. Replace prior compiler-only proof and reconstruct its exact
-    // current relationships while retaining the ordinary incremental graph.
-    edges = edges.filter(edge => edge.strategy !== TYPESCRIPT_COMPILER_LENS);
-    nodes = nodes.filter(node => !(node.value && typeof node.value === 'object'
-      && (node.value as { producer?: string }).producer === TYPESCRIPT_COMPILER_LENS));
-    const allTypescript = new Map<string, string>();
-    const trackedCode = tracked.filter(file => CODE_EXTENSIONS.has(path.extname(file.path).toLowerCase())
-      && file.mode !== '120000' && file.mode !== '160000');
-    for (const file of trackedCode) {
-      const absolute = path.join(input.root, file.path);
-      try {
-        const stat = await fs.lstat(absolute);
-        if (!stat.isFile() || stat.isSymbolicLink() || stat.size > MAX_FILE_BYTES) continue;
-        allTypescript.set(file.path, await fs.readFile(absolute, 'utf8'));
-      } catch {
-        return { graph: null, strategy: 'fallback', reason: 'compiler source refresh could not read tracked input',
-          changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-      }
-    }
-    const compiler = compilerTypeScriptReferences({
-      root: input.root, sourceTexts: allTypescript, nodes, fileNodes, options: loadCompilerOptions(input.root),
-    });
-    for (const node of compiler.nodes) nodes.push(node);
-    for (const edge of compiler.edges) edges.push(edge);
-    const warning = compilerPrecisionWarning(compiler);
-    if (warning) warnings.push(warning);
-  }
-
-  if (sourceTexts.size) {
-    await deriveCrossFileAndFrameworkFacts({
-      root: input.root, sourceTexts, nodes, edges, evidence, fileNodes,
-    });
-  }
-
-  nodes.push(...ensureSemanticTargets(nodes, edges));
-  const merged = mergeNodes(nodes);
-  nodes = merged.nodes;
-  evidence = mergeEvidence(evidence);
-  edges = edges.filter(edge => !INCREMENTAL_GLOBAL_STRATEGIES.has(edge.strategy));
-  edges = resolveFrameworkSpine(nodes, edges);
-  edges = dedupeEdges(resolveEvidenceSpine(nodes, resolveCrossSource(nodes, edges)));
-
-  const currentTrackedPaths = new Set(tracked.map(file => file.path));
-  const coverageFiles = [
-    ...(input.previous.coverage?.files ?? []).filter(file => currentTrackedPaths.has(file.path) && !frontier.paths.has(file.path)),
-    ...refreshedCoverage,
-  ];
-  for (const file of tracked) {
-    const ext = path.extname(file.path).toLowerCase();
-    if (!supportsSourcePath(file.path) && !coverageFiles.some(item => item.path === file.path)) {
-      coverageFiles.push({ path: file.path, status: 'unsupported', reason: `unsupported extension ${ext || '(none)'}` });
-    }
-  }
-  const coverage = coverageFromFiles(tracked, eligible, coverageFiles);
-  if (coverage.partialFiles || coverage.failedFiles || coverage.skippedFiles || coverage.analyzedFiles !== coverage.eligibleFiles) {
-    return { graph: null, strategy: 'fallback', reason: 'recomposed incremental coverage is incomplete', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-  }
-
-  const fingerprint = await sourceFingerprint(input.root);
-  const fingerprints = graphFingerprints(nodes, edges, evidence);
-  const repositorySource: SourceDescriptor = {
-    id: 'repository',
-    kind: 'repository',
-    locator: input.repository,
-    revision: input.revision,
-    observedAt: createdAt,
-    available: true,
-    ...(warnings.length ? { warnings } : {}),
-  };
-  const graph: IntelligenceGraph = {
-    schemaVersion: 2,
-    analyzerVersion: ANALYZER_VERSION,
-    graphId: `repo-${input.revision}-${stableHash([fingerprint, ANALYZER_VERSION]).slice(0, 10)}`,
-    project: input.project,
-    role: input.role ?? 'W',
-    createdAt,
-    repositoryRevision: input.revision,
-    sourceFingerprint: fingerprint,
-    topologyFingerprint: fingerprints.topologyFingerprint,
-    evidenceFingerprint: fingerprints.evidenceFingerprint,
-    sources: [repositorySource],
-    evidence,
-    nodes,
-    edges,
-    namingDivergences: deriveNamingDivergences(nodes, edges),
-    explicitValueConflicts: merged.conflicts,
-    unmatchedNodeIds: deriveUnmatched(nodes, edges),
-    unavailableSourceIds: [],
-    coverage,
-  };
-  return { graph: prepareGraphSubjects(graph), strategy: 'incremental', changedFiles: sourceChanges.length, affectedFiles: frontier.paths.size };
-}
-
 export async function buildRepositoryGraph(input: {
   project: string;
   repository: string;
@@ -2679,7 +2032,6 @@ export async function buildRepositoryGraph(input: {
   role?: 'A' | 'W' | 'B';
   workingTree?: boolean;
   disposableCheckout?: boolean;
-  sourceStageCacheRoot?: string;
   progress?: (value: GraphBuildProgress) => void;
   joern?: { bytes: Uint8Array; version: string; projectPrefix?: string };
 }): Promise<IntelligenceGraph> {
@@ -2700,15 +2052,18 @@ async function buildPreparedRepositoryGraph(input: {
   root: string;
   role?: 'A' | 'W' | 'B';
   workingTree?: boolean;
-  sourceStageCacheRoot?: string;
   progress?: (value: GraphBuildProgress) => void;
   joern?: { bytes: Uint8Array; version: string; projectPrefix?: string };
 }): Promise<IntelligenceGraph> {
   const createdAt = new Date().toISOString();
   const tracked = input.workingTree ? await workingFiles(input.root) : await trackedFiles(input.root);
   const beforeFingerprint = input.workingTree ? await sourceFingerprint(input.root, true) : null;
-  input.progress?.({ stage: 'language-producer' });
+  if (tracked.some(file => /\.[cm]?[jt]sx?$/iu.test(file.path))) input.progress?.({ stage: 'indexing-typescript' });
   const languageProducer = await prepareLanguageProducer(input.root, tracked, input.workingTree);
+  if (tracked.some(file => /\.py$/iu.test(file.path))) input.progress?.({ stage: 'indexing-python' });
+  const pythonProducer = await preparePythonProducer(input.root, tracked, input.project, beforeFingerprint ?? input.revision);
+  if (tracked.some(file => /\.cs$/iu.test(file.path))) input.progress?.({ stage: 'indexing-csharp' });
+  const dotnetProducer = await prepareDotnetProducer(input.root, tracked);
   const eligible = tracked.filter(file => supportsSourcePath(file.path));
   const selected = [...eligible]
     .sort((left, right) => {
@@ -2738,11 +2093,9 @@ async function buildPreparedRepositoryGraph(input: {
   const trackedPaths = new Set(tracked.map(file => file.path));
   input.progress?.({ stage: 'analyzing-source', completed: 0, total: selected.length });
   let analyzedProgress = 0;
-  let reusedSourceFiles = 0;
-  const sourceStageCache = await SourceStageCache.open(input.sourceStageCacheRoot, input.project, input.repository);
 
   for (const trackedFile of selected) {
-    if (analyzedProgress && analyzedProgress % 32 === 0) input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length, ...(sourceStageCache ? { reused: reusedSourceFiles } : {}) });
+    if (analyzedProgress && analyzedProgress % 32 === 0) input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length });
     analyzedProgress++;
     const root = path.resolve(input.root);
     const absolute = path.resolve(root, trackedFile.path);
@@ -2791,11 +2144,8 @@ async function buildPreparedRepositoryGraph(input: {
     }
     if (CODE_EXTENSIONS.has(path.extname(trackedFile.path).toLowerCase())) sourceTexts.set(trackedFile.path, text);
     const contentSha256 = createHash('sha256').update(text).digest('hex');
-    const cachedSource = await sourceStageCache?.read(trackedFile.path, contentSha256);
-    if (cachedSource) reusedSourceFiles++;
-    const result = cachedSource ?? analyzeByTechnology({ source: fileSource, text, locatorBase: trackedFile.path });
+    const result = analyzeByTechnology({ source: fileSource, text, locatorBase: trackedFile.path });
     const analyzerFailure = result.resolutions.find(edge => edge.kind === 'analysis' && edge.status === 'unresolved' && !edge.from && !edge.to);
-    if (!cachedSource && !analyzerFailure) await sourceStageCache?.write(trackedFile.path, contentSha256, result);
     nodes.push(file, ...result.observations);
     edges.push(...result.resolutions, ...result.observations.filter(node => node.layer !== 'semantic').map(node => containsEdge(file, node, trackedFile.path)));
     evidence.push(...(result.evidence ?? []));
@@ -2811,7 +2161,7 @@ async function buildPreparedRepositoryGraph(input: {
     }
   }
 
-  input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length, ...(sourceStageCache ? { reused: reusedSourceFiles } : {}) });
+  input.progress?.({ stage: 'analyzing-source', completed: analyzedProgress, total: selected.length });
   if (skippedOversizedFiles > 0) warnings.push(`Skipped ${skippedOversizedFiles} tracked files larger than ${MAX_FILE_BYTES} bytes.`);
   if (failedFiles > 0) warnings.push(`${failedFiles} eligible tracked files failed analysis; negative/exhaustive claims must be qualified.`);
   const repositorySource: SourceDescriptor = {
@@ -2829,13 +2179,20 @@ async function buildPreparedRepositoryGraph(input: {
   // compiler edges; its own symbols and occurrences then participate in the
   // same final graph reconciliation.
   input.progress?.({ stage: 'analyzing-compiler-and-frameworks' });
-  const compiler = compilerTypeScriptReferences({
-    root: input.root, sourceTexts, nodes, fileNodes, options: loadCompilerOptions(input.root),
-  });
+  const fallbackOptions: ts.CompilerOptions = { allowJs: true, jsx: ts.JsxEmit.Preserve,
+    module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler, noEmit: true };
+  const configPaths = tracked.map(file => file.path).filter(file => /(?:^|\/)(?:tsconfig|jsconfig)(?:\.[^/]*)?\.json$/iu.test(file));
+  const plan = compilerProjectPlan(input.root, sourceTexts.keys(), configPaths, fallbackOptions);
+  const projectOptions = new Map<string, ts.CompilerOptions[]>();
+  for (const group of plan.groups) for (const file of group.files) {
+    const options = projectOptions.get(file) ?? []; options.push(group.options); projectOptions.set(file, options);
+  }
+  const compiler = compilerProjectReferences({ root: input.root, sourceTexts, nodes, fileNodes,
+    configPaths, fallback: fallbackOptions, plan });
   nodes.push(...compiler.nodes);
   edges.push(...compiler.edges);
   await deriveCrossFileAndFrameworkFacts({
-    root: input.root, sourceTexts, nodes, edges, evidence, fileNodes,
+    root: input.root, sourceTexts, nodes, edges, evidence, fileNodes, projectOptions,
   });
   const compilerWarning = compilerPrecisionWarning(compiler);
   if (compilerWarning) {
@@ -2887,12 +2244,17 @@ async function buildPreparedRepositoryGraph(input: {
     unmatchedNodeIds: [],
     unavailableSourceIds: [],
     coverage,
+    ...(compiler.state === 'not-applicable' ? {} : { producerCoverage: [{ producer: 'typescript', version: ts.version,
+      state: compiler.state === 'unavailable' ? 'failed' as const : compiler.coverage?.completeForEligibleSources ? 'complete' as const : 'partial' as const,
+      reason: `Projects: ${plan.groups.map(group => `${group.config ?? 'inferred'} (${group.files.length} files)`).join(', ')}${compiler.reason ? `; ${compiler.reason}` : ''}` }] }),
   };
   // The remaining producers and resolvers use captured graph facts, not source
   // text. Release the texts before reconciling potentially large SCIP output.
   sourceTexts.clear();
   input.progress?.({ stage: 'reconciling-producers' });
-  let produced = await addLanguageProducerFacts(input.root, graph, languageProducer);
+  let produced = await addLanguageProducerFacts(input.root, graph, languageProducer, 'typescript');
+  produced = await addLanguageProducerFacts(input.root, produced, pythonProducer, 'python');
+  produced = await addLanguageProducerFacts(input.root, produced, dotnetProducer, 'csharp');
   if (input.joern) {
     const { projectJoernDataflowBytes } = await import('./joernDataflow.js');
     const projection = await projectJoernDataflowBytes({ root: input.root, graph: produced, bytes: input.joern.bytes, producerVersion: input.joern.version, ...(input.joern.projectPrefix ? { projectPrefix: input.joern.projectPrefix } : {}) });
@@ -2918,8 +2280,6 @@ async function buildPreparedRepositoryGraph(input: {
     createdAt, trackedPaths, nodes, edges, evidence, fileNodes,
   });
   resolvePolyglotModules({ nodes, edges, fileNodes });
-  resolveGoCallCandidates({ nodes, edges });
-  resolveCSharpReferences({ nodes, edges });
   resolveUnityReverseUsage({ nodes, edges, fileNodes });
   nodes.push(...ensureSemanticTargets(nodes, edges));
   const reconciled = mergeNodes(nodes);
@@ -2938,6 +2298,5 @@ async function buildPreparedRepositoryGraph(input: {
   // Families are graph understanding derived from reconciled relationships;
   // storage indexes the already-prepared memberships of this graph.
   graphFamilyMemberships(prepared);
-  await sourceStageCache?.prune(trackedPaths);
   return prepared;
 }

@@ -16,7 +16,7 @@ export interface PreparedProducerInputs {
     reason?: string;
   } | null;
 }
-export type GraphBuildProgress = { stage: string; completed?: number; total?: number; reused?: number };
+export type GraphBuildProgress = { stage: string; completed?: number; total?: number };
 
 /** Build producers from a disposable snapshot rather than an ambient checkout.
  * Both local working files and immutable revisions use this sequence. */
@@ -78,10 +78,10 @@ export async function withPreparedProducerInputs<T>(input: {
       try {
         await runChecked(process.execPath, [path.join(npmRoot, 'bin', 'npm-cli.js'), 'ci', '--include=dev', '--include=optional', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund', '--loglevel=error'], {
           cwd: root, ...installTimeout, killTree: true,
-          env: { npm_config_cache: path.join(scratch, 'di-npm-cache', projectAccessScopeKey()), npm_config_os: 'linux', npm_config_cpu: 'x64' },
+          env: { npm_config_cache: path.join(scratch, 'di-npm-cache', projectAccessScopeKey()) },
         });
         dependencyProducer = { producer: 'npm-lockfile', state: 'complete', version: npm.version, indexSha256: digest,
-          reason: `${lockFile}; npm ci without install scripts; dependency target linux/x64` };
+          reason: `${lockFile}; npm ci without install scripts; runtime ${process.platform}/${process.arch}` };
       } catch {
         // Source parsing remains useful when a registry or dependency is not
         // available. Do not retain partially installed modules as complete.
