@@ -1660,6 +1660,7 @@ export async function queryWorkbenchRequest(input: {
     const tokens = enabled ? requestedActionTokens(language.tokens, inferred).filter(token => language.termGroups.some(group => group.includes(token.lemma))) : [];
     lexicalHints.set(question, Object.fromEntries(tokens.map(token => [token.lemma, []])));
   }
+  let includeWeakerSubjects = false;
   const filterInput = (question: string, effectiveScope?: string): GraphFilterInput => ({ text: question,
         ...(Object.keys(lexicalHints.get(question) ?? {}).length ? { lexicalHints: lexicalHints.get(question)! } : {}),
         ...(effectiveScope ? { scope: effectiveScope } : {}),
@@ -1676,17 +1677,20 @@ export async function queryWorkbenchRequest(input: {
         ...(input.conditionTruth !== undefined ? { conditionTruth: input.conditionTruth } : {}),
         ...(input.effectKinds?.length ? { effectKinds: input.effectKinds } : {}),
         ...(input.depth !== undefined ? { depth: input.depth } : {}),
+        ...(includeWeakerSubjects ? { includeWeakerSubjects: true } : {}),
   });
 
-  type PreparedQuestion = { input: GraphFilterInput; plan: ReturnType<typeof planGraphSubjects>; sequence: { maxPasses: number; passes: Array<{ number: number; method: string; matchedSubjects: number; matchingActions: number }>; stopReason: string } };
+  type PreparedQuestion = { input: GraphFilterInput; plan: ReturnType<typeof planGraphSubjects>; sequence: { maxPasses: number; passes: Array<{ number: number; method: string; matchedSubjects: number; matchingActions: number; targetRefinementCandidates: number }>; stopReason: string } };
   let indexedPrepared: PreparedQuestion | undefined;
   const prepareQuestion = async (graph: IntelligenceGraph, question: string, scope?: string, aliasesOnly = false): Promise<PreparedQuestion> => {
     const language = interpretations.get(question)!;
     let filter = filterInput(question, scope);
     let plan = planGraphSubjects(graph, filter, language);
     const pass = (number: number, method: string) => ({ number, method, matchedSubjects: plan.subjects.length,
-      matchingActions: [...plan.actionFacts.values()].reduce((total, facts) => total + facts.length, 0) });
-    const passes = [pass(1, 'literal')];
+      matchingActions: [...plan.actionFacts.values()].reduce((total, facts) => total + facts.length, 0),
+      targetRefinementCandidates: plan.targetRefinementCandidates });
+    const methods = Object.values(filter.lexicalHints ?? {}).some(hints => hints.length)
+      ? ['literal', 'related-action'] : ['literal'];
     const actions = Object.keys(filter.lexicalHints ?? {});
     const nounGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)) ? [index] : []);
     const modifierGroups = language.termGroups.flatMap((group, index) => language.tokens.some(token => token.partOfSpeech === 'ADJ' && group.includes(token.lemma)) ? [index] : []);
@@ -1694,20 +1698,20 @@ export async function queryWorkbenchRequest(input: {
     const grounded = () => [...plan.actionFacts].some(([owner, facts]) => selected.has(owner) && facts.some(fact =>
       nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
     const canExpand = !aliasesOnly && plan.selection === 'terms' && actions.length > 0 && !language.negated && !grounded();
-    let stopReason = aliasesOnly ? 'exact-name' : grounded() ? 'matching-action-context' : canExpand ? 'pass-limit' : 'no-further-expansion';
-    if (canExpand && maxPasses > 1) {
+    let stopReason = aliasesOnly ? 'exact-name' : grounded() ? 'matching-action-context' : 'no-further-expansion';
+    if (canExpand) {
       const hints = Object.fromEntries(await Promise.all(actions.map(async action => [action, await lexicalActionHints(action)] as const)));
       if (Object.values(hints).some(items => items.length)) {
         lexicalHints.set(question, hints); filter = filterInput(question, scope);
         plan = planGraphSubjects(graph, filter, language);
-        passes.push(pass(2, 'related-action'));
+        if (!methods.includes('related-action')) methods.push('related-action');
         const secondSelected = new Set(plan.subjects.map(node => node.id));
         const matched = [...plan.actionFacts].some(([owner, facts]) => secondSelected.has(owner) && facts.some(fact =>
           nounGroups.some(index => fact.objectGroups.includes(index)) && modifierGroups.every(index => fact.objectGroups.includes(index))));
         stopReason = matched ? 'matching-action-context' : 'no-further-expansion';
       } else stopReason = 'no-further-expansion';
     }
-    return { input: filter, plan, sequence: { maxPasses, passes, stopReason } };
+    return { input: filter, plan, sequence: { maxPasses, passes: [pass(1, methods.join('+'))], stopReason } };
   };
 
   const run = async (graph: IntelligenceGraph): Promise<Record<string, unknown>> => {
@@ -1988,12 +1992,14 @@ export async function queryWorkbenchRequest(input: {
       const matchedSourceFacts = new Map<string, { owner: any; fact: any }>();
       for (const family of result.sourceFamilies ?? []) for (const fact of family.facts ?? [])
         matchedSourceFacts.set(fact.id, { owner: family, fact });
+      const presentedGroups: any[] = [];
       const scopedAnswer = !result.interpretation.negated && result.interpretation.selection === 'terms' && result.subjects.length
         ? (Array.isArray(result.connectedGroups)
-          ? `${!hasMatchedActions && searchingForAction ? 'No source call has yet matched the requested action and target terms together. The following are connected candidates.\n\n' : ''}${hasMatchedActions ? '' : connectedCallSummary}Connected source paths (${answerGroups.length} shown of ${result.connectedGroupTotal}; ${result.subjectTotal} matching subjects):\n\n`
+          ? `${!hasMatchedActions && searchingForAction ? 'No source call has yet matched the requested action and target terms together. The following are connected candidates.\n\n' : ''}${hasMatchedActions ? '' : connectedCallSummary}Connected source paths (${result.subjectTotal} matching subjects; ${hasMatchedActions ? `${result.connectedGroupTotal} candidate paths` : `${answerGroups.length} shown of ${result.connectedGroupTotal} candidate paths`}):\n\n`
             + answerGroups.map((group: any) => {
               const focusedIds = Array.isArray(group.ranking?.actionPathEdgeIds) ? new Set<string>(group.ranking.actionPathEdgeIds) : null;
               const visibleLinks = focusedIds ? group.links.filter((edge: any) => focusedIds.has(edge.id)) : group.links;
+              const hasNewPath = visibleLinks.some((edge: any) => !presentedPathEdges.has(edge.id));
               const pathNodes = focusedIds ? new Set<string>([group.anchorId, ...(group.ranking?.actionFacts ?? []).map((match: any) => match.subjectId), ...visibleLinks.flatMap((edge: any) => [edge.from, edge.to])]) : null;
               const members: any[] = [...group.subjects, ...(group.linkNodes ?? [])].filter((node: any) => !pathNodes || pathNodes.has(node.id));
               const byMember = new Map<string, any>(members.map((item: any) => [item.id, item]));
@@ -2063,16 +2069,21 @@ export async function queryWorkbenchRequest(input: {
                 const declaredMeaning = typeof description === 'string' ? (description.trim().split(/(?<=[.!?])\s+|[,;:]/u)[0] ?? '') : '';
                 return [`• ${detail.owner.subjectName ?? match.subjectId} (${detail.fact.locator}): ${line.text}${conditions.length ? ` when ${conditions.join(' and ')}` : ''}${contexts.length ? ` within ${contexts.join(' > ')}` : ''}${detail.fact.requirementsComplete ? '' : ' (additional control requirements not yet derived)'}${match.language ? ` [${match.language.relation === 'literal' ? `declared action: ${match.language.requested}` : `language candidate: ${match.language.requested} → ${match.language.word}`}; declared API ${declaration?.locator ?? match.language.declarationId}${declaredMeaning ? `: ${declaredMeaning}` : ''}]` : ''}`];
               });
+              // Another group may describe the same action and the same path.
+              // Its original records remain available in the complete result.
+              if (hasMatchedActions && presentedGroups.length && !actionLines.length && !hasNewPath) return '';
+              presentedGroups.push(group);
               const pathLabel = group.sourceCategory === 'test-source' ? 'Test source' : 'Source';
               const relevance = hasMatchedActions ? ((group.ranking?.actionFacts ?? []).length ? ' (matching source call)' : ' (other connected candidate)') : '';
               return `${pathLabel} path${relevance}:\n${lines.join('\n')}${actionLines.length ? `\nMatching source calls:\n${actionLines.join('\n')}` : ''}\n${anchor ? [anchor].map((item: any) => {
-                const includeSource = !actionLines.length;
+                // Repeated action paths remain context; do not append unrelated facts.
+                const includeSource = !hasMatchedActions;
                 const previous = describedSubjects.get(item.id);
                 if (previous === true || (previous === false && !includeSource)) return `• ${item.name ?? item.id} (${item.locator}; described above)`;
                 describedSubjects.set(item.id, includeSource);
                 return `• ${describeFamily(item, groupIds, includeSource)}`;
               }).join('\n') : ''}`;
-            }).join('\n\n')
+            }).filter(Boolean).join('\n\n')
           : `Relevant source subjects (${result.subjects.length} shown of ${result.subjectTotal}): ${result.subjects.map((item: any) => describeFamily(item)).join(' | ')}`)
           + `${hasMatchedActions && answerGroups.length < displayGroups.length ? '\n\nOther connected candidates remain in the investigation details' : ''}. Paths follow source relationships; a subject can appear in multiple paths, and candidate links identify possible handoffs. Inspect source and connection details for full records.`
         : '';
@@ -2093,11 +2104,38 @@ export async function queryWorkbenchRequest(input: {
         ? `\n\nSelection is incomplete: the strongest displayed subject matches ${lexicalCoverage.bestDisplayedSubject} of ${lexicalCoverage.termGroups} question-term groups. These sources may not answer the full question; refine the subject or inspect more results.` : '';
       const excludedNote = lexicalCoverage?.excludedWeakerMatches
         ? `\n\n${lexicalCoverage.excludedWeakerMatches} subjects matched fewer question concepts and were excluded from this selection; refine the question or scope to inspect them.` : '';
-      const passNote = prepared.sequence.stopReason === 'pass-limit' ? `\n\nInvestigation stopped at the configured limit of ${maxPasses} pass${maxPasses === 1 ? '' : 'es'}; additional related-word search was available.` : '';
+      const presentedSubjects = new Set<string>(presentedGroups.flatMap(group => [
+        ...(group.subjects ?? []).map((node: any) => node.id),
+        ...(group.linkNodes ?? []).map((node: any) => node.id),
+        ...(group.ranking?.actionFacts ?? []).map((match: any) => match.subjectId),
+      ]));
+      // Follow bindings outward from the action facts shown in the answer.
+      // The result retains the full binding graph for deeper investigation.
+      const bindingRoots = new Set<string>(presentedGroups.flatMap(group =>
+        (group.ranking?.actionFacts ?? []).filter(groundedAction).map((match: any) => match.factId)));
+      const bindingEdgesBySource = new Map<string, any[]>();
+      for (const edge of result.bindingGraph?.edges ?? []) {
+        const edges = bindingEdgesBySource.get(edge.from) ?? [];
+        edges.push(edge); bindingEdgesBySource.set(edge.from, edges);
+      }
+      const bindingNodeIds = new Set(bindingRoots), bindingEdgeIds = new Set<string>(), pendingBindings = [...bindingRoots];
+      for (let at = 0; at < pendingBindings.length; at++) for (const edge of bindingEdgesBySource.get(pendingBindings[at]!) ?? []) {
+        bindingEdgeIds.add(edge.id);
+        if (edge.to && !bindingNodeIds.has(edge.to)) { bindingNodeIds.add(edge.to); pendingBindings.push(edge.to); }
+      }
+      const selection = hasMatchedActions ? { ...result, connectedGroups: presentedGroups,
+        sourceFamilies: (result.sourceFamilies ?? []).filter((family: any) => presentedSubjects.has(family.subjectId)),
+        bindingGraph: result.bindingGraph ? {
+          nodes: result.bindingGraph.nodes.filter((node: any) => bindingNodeIds.has(node.id)),
+          edges: result.bindingGraph.edges.filter((edge: any) => bindingEdgeIds.has(edge.id)),
+        } : result.bindingGraph,
+      } : result;
       items.push({ index, question, status: 'ok', intent: 'graph-filter', subject, sequence: prepared.sequence,
         ...(inheritedScope ? { inheritedSubject: inheritedScope } : {}),
-        answer: `${answer}${selectionNote}${excludedNote}${passNote}${sourceAnalysis ? `\n\nCurrent DI source-analysis capabilities (selected graph analyzer: ${graph.analyzerVersion}; see graph coverage for this build): ${sourceAnalysis}.` : ''}` ,
-        routing: { tool: 'graph-filter', selection: result.interpretation.selection }, investigation: questionSelection(graph, result), result });
+        ...(searchingForAction && result.interpretation.selection === 'terms'
+          ? { assessment: { actionRequested: true, actionAndTargetMatched: presentedActionFacts.size > 0 } } : {}),
+        answer: `${answer}${selectionNote}${excludedNote}${sourceAnalysis ? `\n\nCurrent DI source-analysis capabilities (selected graph analyzer: ${graph.analyzerVersion}; see graph coverage for this build): ${sourceAnalysis}.` : ''}` ,
+        routing: { tool: 'graph-filter', selection: result.interpretation.selection }, investigation: questionSelection(graph, selection), result });
     }
     const request = { mode, graphId: graph.graphId, revision: graph.repositoryRevision, ...(graph.sourceState ? { sourceState: graph.sourceState } : {}),
       questionCount: questions.length, originalText: originalText || null,
@@ -2127,13 +2165,57 @@ export async function queryWorkbenchRequest(input: {
   return { project: input.project, graphId: graph.graphId, revision: graph.repositoryRevision, request, items };
   };
 
+  // A pass includes subject selection, graph navigation and answer composition.
+  // When action-and-target grounding is missing, a subsequent pass may inspect
+  // weaker lexical subjects that the initial selection excluded. The original
+  // interpretation, constraints and evidence rules remain unchanged.
+  const investigate = async (attempt: () => Promise<Record<string, unknown> | null>): Promise<Record<string, unknown> | null> => {
+    includeWeakerSubjects = false;
+    const initial = await attempt();
+    if (!initial || input.sourceId) return initial;
+    type AttemptItem = Record<string, any>;
+    const firstItems: AttemptItem[] = Array.isArray(initial.items) ? initial.items as AttemptItem[] : [initial];
+    const canRefine = (item: AttemptItem) => item.status === 'ok'
+      && item.assessment?.actionRequested === true && item.assessment?.actionAndTargetMatched === false
+      && item.result?.interpretation?.selection === 'terms'
+      && !item.result?.interpretation?.negated
+      && Number(item.sequence?.passes?.[0]?.targetRefinementCandidates ?? 0) > 0
+      && Object.keys(lexicalHints.get(item.question) ?? {}).length > 0;
+    const needsWiderSubjects = firstItems.some(canRefine);
+    let second: Record<string, unknown> | null = null;
+    if (needsWiderSubjects && maxPasses > 1) {
+      includeWeakerSubjects = true;
+      second = await attempt();
+    }
+    const secondItems: AttemptItem[] = second ? (Array.isArray(second.items) ? second.items as AttemptItem[] : [second]) : [];
+    const finish = (first: AttemptItem, position: number): AttemptItem => {
+      if (!first.sequence) return first;
+      if (!canRefine(first)) return first.assessment?.actionRequested && !first.assessment.actionAndTargetMatched
+        ? { ...first, sequence: { ...first.sequence, stopReason: 'no-grounded-answer' } } : first;
+      const refined = secondItems[position];
+      const firstPass = first.sequence.passes?.[0];
+      const secondPass = refined?.sequence?.passes?.[0];
+      const improved = refined?.status === 'ok' && refined.assessment?.actionAndTargetMatched === true
+        && first.assessment?.actionAndTargetMatched === false;
+      const chosen = improved ? refined : first;
+      const passes = [firstPass, ...(secondPass ? [{ ...secondPass, number: 2, method: `weaker-subjects+${secondPass.method}` }] : [])].filter(Boolean);
+      const stopReason = improved ? 'matching-action-context' : !second && maxPasses === 1
+        ? 'pass-limit' : 'no-further-expansion';
+      const note = stopReason === 'pass-limit' ? '\n\nInvestigation stopped at the configured limit of 1 pass; weaker matching subjects are available for another attempt.' : '';
+      return { ...chosen, answer: `${chosen.answer ?? ''}${note}`, sequence: { maxPasses, passes, stopReason } };
+    };
+    return Array.isArray(initial.items)
+      ? { ...initial, items: firstItems.map(finish) }
+      : finish(firstItems[0]!, 0);
+  };
+
   if (!input.sourceId && !input.rankBy && !input.semanticDepth && questions.length === 1 && questions.every(Boolean)) {
     const analyzed = questions.map(text => ({ text, terms: interpretations.get(text)!.terms }));
     const repositoryWords = new Set(['project', 'repository', 'repo', 'codebase']);
     const needsRepository = analyzed.some(item => item.terms.length && item.terms.every(term => repositoryWords.has(term)));
     if (!needsRepository) {
       let candidateSource: IntelligenceGraph | undefined;
-      const result = await withIndexedLocalGraph(input.project, { ref: input.ref, graphId: input.graphId }, async envelope => {
+      const result = await withIndexedLocalGraph(input.project, { ref: input.ref, graphId: input.graphId }, async envelope => investigate(async () => {
         candidateSource = envelope;
         const plannedInput = filterInput(questions[0]!, input.scope);
         let prepared: PreparedQuestion | undefined;
@@ -2161,14 +2243,15 @@ export async function queryWorkbenchRequest(input: {
           ...(input.comparisonKinds?.length ? { comparisonKinds: input.comparisonKinds } : {}),
         });
         return graph ? await run(graph) : null;
-      }, run);
+      }), async graph => investigate(async () => run(graph)));
       if (result) return { ...result, observability: { instanceId: runtimeInstanceId, graphAccess: null, generationColdBuild: null,
         queryArtifacts: null, analysisMs: null, elapsedBeforeSerializationMs: Date.now() - requestStarted,
         mode: 'local-selection', serializationMs: null } };
       if (candidateSource) {
         const { graph, access } = await graphContext(input.project, { ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
         const analysisStarted = Date.now();
-        const answer = await run(graph);
+        const answer = await investigate(async () => run(graph));
+        if (!answer) throw new Error('Graph investigation did not return a result');
         return { ...answer, observability: { instanceId: runtimeInstanceId, graphAccess: access?.accessTiming ?? null,
           generationColdBuild: access?.buildTiming ?? null, queryArtifacts: access?.queryArtifacts ?? null,
           analysisMs: Date.now() - analysisStarted, elapsedBeforeSerializationMs: Date.now() - requestStarted,
@@ -2178,7 +2261,8 @@ export async function queryWorkbenchRequest(input: {
   }
   const { graph, access } = await graphContext(input.project, { ...(input.ref ? { ref: input.ref } : {}), ...(input.graphId ? { graphId: input.graphId } : {}) });
   const analysisStarted = Date.now();
-  const answer = await run(graph);
+  const answer = await investigate(async () => run(graph));
+  if (!answer) throw new Error('Graph investigation did not return a result');
   return { ...answer, observability: { instanceId: runtimeInstanceId, graphAccess: access?.accessTiming ?? null,
     generationColdBuild: access?.buildTiming ?? null, queryArtifacts: access?.queryArtifacts ?? null,
     analysisMs: Date.now() - analysisStarted, elapsedBeforeSerializationMs: Date.now() - requestStarted,

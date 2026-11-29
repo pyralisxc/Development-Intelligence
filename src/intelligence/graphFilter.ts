@@ -28,6 +28,8 @@ export interface GraphFilterInput {
   conditionTruth?: boolean;
   effectKinds?: string[];
   depth?: number;
+  /** Include weaker lexical candidates when an earlier complete investigation did not resolve the question. */
+  includeWeakerSubjects?: boolean;
 }
 
 interface LanguageToken {
@@ -181,7 +183,7 @@ function containsName(question: string, name: string, caseSensitive = false): bo
 export const GRAPH_SUBJECT_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'type', 'declaration', 'file', 'route', 'api', 'feature', 'capability', 'surface', 'ui-element', 'dom-interaction', 'interaction-handler', 'provider', 'mcp-tool', 'tool-registration', 'rpc-call', 'http-call', 'sql-function', 'sql-procedure', 'call-reference', 'variable-reference', 'parameter', 'argument', 'source-binding']);
 
 type ActionFactMatch = { subjectId: string; factId: string; line: number | null; actionGroups: number[]; objectGroups: number[]; language?: { requested: string; word: string; relation: 'literal' | 'synonym' | 'hypernym'; sense?: string | number; relatedSense?: string | number; siteId: string; declarationId: string; sourceEdgeId: string; signatureEdgeId: string } };
-type SubjectSelection = { actionFacts: Map<string, ActionFactMatch[]>; subjects: GraphNode[]; excludedWeakerMatches: number; matchedTermGroups: Map<string, number>; matchedGroupIndexes: Map<string, number[]>; matchedNameGroups: Map<string, number>; fullyDescribedSubjects: Set<string>; selection: 'repository' | 'scope' | 'exact-name' | 'terms' | 'none' };
+type SubjectSelection = { targetRefinementCandidates: number; actionFacts: Map<string, ActionFactMatch[]>; subjects: GraphNode[]; excludedWeakerMatches: number; matchedTermGroups: Map<string, number>; matchedGroupIndexes: Map<string, number[]>; matchedNameGroups: Map<string, number>; fullyDescribedSubjects: Set<string>; selection: 'repository' | 'scope' | 'exact-name' | 'terms' | 'none' };
 const plannedSelections = new WeakMap<IntelligenceGraph, Map<string, SubjectSelection>>();
 
 function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, language: ReturnType<typeof interpretGraphLanguage>, byId: Map<string, GraphNode>, familyOf: (node: GraphNode) => GraphFamilyMembership[], includesTerm: (value: string, term: string) => boolean, preferTestSources: boolean, kinds: Set<string>): SubjectSelection {
@@ -209,6 +211,7 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
   }
   let subjects: GraphNode[] = [];
   let excludedWeakerMatches = 0;
+  let targetRefinementCandidates = 0;
   const matchedTermGroups = new Map<string, number>();
   const matchedGroupIndexes = new Map<string, number[]>();
   const matchedNameGroups = new Map<string, number>();
@@ -499,7 +502,12 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
         if (concepts.size >= minimum) { callbackOwners.add(membership.id); connectedCallbacks.add(item.node.id); }
       }
       const constrained = intersected.length > 0 || connectedCallbacks.size > 0;
-      const selected = constrained ? scored.filter(item => item.groups >= minimum || callbackOwners.has(item.node.id) || connectedCallbacks.has(item.node.id)) : scored;
+      const targetGroup = language.termGroups.findLastIndex(group => language.tokens.some(token =>
+        ['NOUN', 'PROPN'].includes(token.partOfSpeech) && group.includes(token.lemma)));
+      const baseline = (item: typeof scored[number]) => item.groups >= minimum || callbackOwners.has(item.node.id) || connectedCallbacks.has(item.node.id);
+      const targetCandidate = (item: typeof scored[number]) => targetGroup >= 0 && (matchedGroupIndexes.get(item.node.id) ?? []).includes(targetGroup);
+      targetRefinementCandidates = constrained ? scored.filter(item => !baseline(item) && targetCandidate(item)).length : 0;
+      const selected = constrained ? scored.filter(item => baseline(item) || (input.includeWeakerSubjects && targetCandidate(item))) : scored;
       excludedWeakerMatches = constrained ? scored.length - selected.length : 0;
       subjects = selected.map(item => item.node);
       selection = 'terms';
@@ -508,7 +516,7 @@ function selectSubjects(graph: IntelligenceGraph, input: GraphFilterInput, langu
       selection = 'scope';
     }
   }
-  return { subjects, excludedWeakerMatches, matchedTermGroups, matchedGroupIndexes, matchedNameGroups, fullyDescribedSubjects, actionFacts, selection };
+  return { subjects, excludedWeakerMatches, targetRefinementCandidates, matchedTermGroups, matchedGroupIndexes, matchedNameGroups, fullyDescribedSubjects, actionFacts, selection };
 }
 
 /** Use the same subject selection for planning and graph filtering. */
@@ -738,7 +746,7 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
       actionPathEdgeIds.add(edge.id);
       if (!backwards.has(edge.from)) { backwards.add(edge.from); pending.push(edge.from); }
     }
-    return { groups: groups.size, callbacks, actionFacts: pathMatches, actions: actions.size, objects: objects.size, modifiers,
+    return { groups: groups.size, groupIndexes: [...groups], callbacks, actionFacts: pathMatches, actions: actions.size, objects: objects.size, modifiers,
       actionPathEdgeIds: targets.length ? [...actionPathEdgeIds] : null };
   };
   const lexicalMatchCache = new WeakMap<object, ReturnType<typeof lexicalMatches>>();
@@ -747,7 +755,7 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
     if (!match) { match = lexicalMatches(group); lexicalMatchCache.set(group, match); }
     return match;
   };
-  const connectedGroups = connectedComponents.flatMap(component => {
+  const candidatePaths = connectedComponents.flatMap(component => {
     if (!component.links.length) return [{ ...component, anchorId: component.subjects[0]!.id }];
     const members = new Map(component.subjects.map(node => [node.id, node]));
     const outgoing = new Map<string, typeof graph.edges>();
@@ -790,7 +798,32 @@ export function filterGraph(graph: IntelligenceGraph, input: GraphFilterInput, i
     for (const node of component.subjects) if (!represented.has(node.id)) paths.push({ subjects: [node], links: [], linkNodes: [],
       sourceCategory: component.sourceCategory, rank: ranked.get(node.id)!, anchorId: node.id });
     return paths;
-  }).sort((a, b) => {
+  });
+  // A path rooted at a caller can already contain the complete path rooted at
+  // its callee. Present the maximal path once when it preserves the same
+  // subjects, relationships and action evidence; the underlying graph remains
+  // unchanged and independently selectable.
+  const pathsBySubject = new Map<string, typeof candidatePaths>();
+  for (const path of candidatePaths) for (const subject of path.subjects) {
+    const paths = pathsBySubject.get(subject.id) ?? [];
+    paths.push(path); pathsBySubject.set(subject.id, paths);
+  }
+  const edgeSets = new Map(candidatePaths.map(path => [path, new Set(path.links.map(edge => edge.id))]));
+  const subjectSets = new Map(candidatePaths.map(path => [path, new Set(path.subjects.map(node => node.id))]));
+  const order = new Map(candidatePaths.map((path, index) => [path, index]));
+  const connectedGroups = candidatePaths.filter(path => !(pathsBySubject.get(path.anchorId) ?? []).some(parent => {
+    if (parent === path || parent.sourceCategory !== path.sourceCategory || parent.links.length < path.links.length) return false;
+    if (parent.links.length === path.links.length && order.get(parent)! >= order.get(path)!) return false;
+    const parentEdges = edgeSets.get(parent)!, parentSubjects = subjectSets.get(parent)!;
+    if (!path.links.every(edge => parentEdges.has(edge.id)) || !path.subjects.every(node => parentSubjects.has(node.id))) return false;
+    if (fullyDescribedSubjects.has(path.anchorId) && !fullyDescribedSubjects.has(parent.anchorId)) return false;
+    if ((matchedNameGroups.get(path.anchorId) ?? 0) > (matchedNameGroups.get(parent.anchorId) ?? 0)) return false;
+    const childMatch = lexicalMatch(path), parentMatch = lexicalMatch(parent);
+    const parentGroups = new Set(parentMatch.groupIndexes);
+    if (childMatch.groupIndexes.some(index => !parentGroups.has(index))) return false;
+    const parentFacts = new Set(parentMatch.actionFacts.map(fact => JSON.stringify(fact)));
+    return childMatch.actionFacts.every(fact => parentFacts.has(JSON.stringify(fact)));
+  })).sort((a, b) => {
     const sourceOrder = Number(a.sourceCategory === 'test-source') - Number(b.sourceCategory === 'test-source');
     // Rank the number of matched concepts before name-only matches. At equal
     // concept coverage, a captured path provides more context than an isolated
