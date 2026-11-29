@@ -1060,7 +1060,12 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
         graphHistory.length = 0; activeInvestigation = result.investigation ?? null; investigationVisible = true; graphSelected = ''; selectedGraphNodes.clear(); selectedGraphEdges.clear();
         if (section === 'explore' && exploreMode === 'graph') void renderExploreResult(sectionEpoch);
       }
-      const answer = String(result.answer ?? '');
+      const fullAnswer = String(result.answer ?? '');
+      const capabilitiesMarker = '\n\nCurrent DI source-analysis capabilities';
+      const capabilitiesAt = fullAnswer.indexOf(capabilitiesMarker);
+      const capabilitiesEnd = capabilitiesAt < 0 ? -1 : fullAnswer.indexOf('\n\n', capabilitiesAt + capabilitiesMarker.length);
+      const answer = capabilitiesAt < 0 ? fullAnswer : fullAnswer.slice(0, capabilitiesAt) + (capabilitiesEnd < 0 ? '' : fullAnswer.slice(capabilitiesEnd));
+      const capabilities = capabilitiesAt < 0 ? '' : fullAnswer.slice(capabilitiesAt + 2, capabilitiesEnd < 0 ? undefined : capabilitiesEnd);
       const longAnswer = answer.length > 2200;
       const incomplete = /Selection is incomplete/i.test(answer);
       // The shared answer already contains source paths in graph order. Give
@@ -1084,6 +1089,7 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
       } else {
         answerView = longAnswer ? `<p class="muted">The full result is long. Expand it to read all of the source paths and limitations.</p><details><summary>Read full result</summary><div class="answer">${esc(answer)}</div></details>` : `<div class="answer">${esc(answer)}</div>`;
       }
+      if (capabilities) answerView += `<details><summary>Source analysis capabilities</summary><div class="answer">${esc(capabilities)}</div></details>`;
       const passSummary = result.sequence ? `<p class="muted">Investigation: ${result.sequence.passes.length} of ${result.sequence.maxPasses} allowed passes · ${esc(String(result.sequence.stopReason).replaceAll('-', ' '))}</p>` : '';
       target.innerHTML = `<div class="card"><h3>${result.intent === 'graph-filter' ? 'Related source evidence' : esc(result.intent ?? 'Result')}</h3>${passSummary}${incomplete ? '<p class="status-warn">The selection is incomplete and may not answer the full question. Refine the scope or inspect the evidence below.</p>' : ''}${answerView}${renderQueryResult(result.result)}${page ? `<div class="actions">${page.offset > 0 ? '<button id="query-previous" type="button">Previous</button>' : ''}${page.nextOffset !== null ? '<button id="query-next" type="button">Next</button>' : ''}</div>` : ''}</div>`;
       if (result.investigation && (section !== 'explore' || !followResult)) {
@@ -1612,8 +1618,8 @@ if (viewerElement('question-dock')) {
     .di-dockview #graphs-panel,.di-dockview #activity-panel,.di-dockview #workbench-home,.di-dockview #graph-setup{width:100%;height:100%;min-width:0;min-height:0;overflow:auto;box-sizing:border-box;padding:16px;background:#101824;color:#dbe7f6}
     .di-dockview #graphs-panel h2,.di-dockview #activity-panel h2{font-size:15px;margin:0 0 12px}.di-dockview #graphs-panel button,.di-dockview #activity-panel button,.di-dockview #workbench-home button,.di-dockview #graph-setup button,.di-graph-actions button{background:#14243a;color:#dbe7f6;border:1px solid #334963;border-radius:5px;padding:6px 9px;cursor:pointer}
     .di-dockview #graphs-panel [data-graph-settings],.di-dockview #graphs-panel [data-build-graph]{display:none}
-    .di-graph-actions{display:flex;gap:6px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid #26364d}.di-graph-actions button[aria-pressed="true"]{border-color:#75d6f5;background:#1b3850}
-    .di-dockview .graph-item,.di-dockview .activity-entry{padding:10px 0;border-bottom:1px solid #33445a}.di-dockview .graph-meta,.di-dockview .build-state{display:grid;gap:3px;margin-top:6px;font-size:12px;color:#a8bbd0;overflow-wrap:anywhere}.di-dockview .home-summary,.di-dockview .home-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+    .di-graph-actions{display:flex;gap:6px;flex-wrap:wrap;padding:8px 10px;border-bottom:1px solid #26364d}.di-graph-actions button[aria-pressed="true"]{border-color:#75d6f5;background:#1b3850}.di-graph-manage{position:relative}.di-graph-manage summary{cursor:pointer;padding:5px 8px;border:1px solid #334963;border-radius:5px;background:#14243a}.di-graph-manage-menu{position:absolute;z-index:20;top:100%;left:0;display:grid;gap:5px;min-width:160px;padding:7px;background:#101b29;border:1px solid #334963;border-radius:5px;box-shadow:0 8px 24px #0008}
+    .di-dockview .graph-more{display:inline-block;position:relative;vertical-align:middle}.di-dockview .graph-more summary{cursor:pointer;padding:6px 9px;color:#dbe7f6;border:1px solid #334963;border-radius:5px;background:#14243a}.di-dockview .graph-more button{display:block;margin-top:4px}.di-dockview .graph-item,.di-dockview .activity-entry{padding:10px 0;border-bottom:1px solid #33445a}.di-dockview .graph-meta,.di-dockview .build-state{display:grid;gap:3px;margin-top:6px;font-size:12px;color:#a8bbd0;overflow-wrap:anywhere}.di-dockview .home-summary,.di-dockview .home-actions{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
 
     .di-dockview .workspace #content:has(.graph-shell){display:flex;flex-direction:column;overflow:hidden}
     .di-dockview .investigation-layout:has(.graph-shell){flex:1;min-height:0;align-items:stretch}
@@ -1635,10 +1641,14 @@ if (viewerElement('question-dock')) {
       control.dataset.graphView = target; control.setAttribute('aria-pressed', String(section === target));
       control.onclick = () => void activateSection(target); actions.append(control);
     }
+    const manage = document.createElement('details'); manage.className = 'di-graph-manage';
+    const manageLabel = document.createElement('summary'); manageLabel.textContent = 'Snapshot & settings';
+    const manageMenu = document.createElement('div'); manageMenu.className = 'di-graph-manage-menu';
+    manage.append(manageLabel, manageMenu); actions.append(manage);
     for (const [label, attribute] of [['Settings', 'data-graph-settings'], ['Build snapshot', 'data-build-graph']] as const) {
       const control = document.createElement('button'); control.type = 'button'; control.textContent = label;
-      control.onclick = () => { try { const list = parent.document.getElementById('graphs') ?? viewerElement('graphs'); const matching = Array.from(list?.querySelectorAll<HTMLButtonElement>(`[${attribute}]`) ?? []).find(item => item.getAttribute(attribute) === viewerConfig.accountGraphId); matching?.click(); } catch { /* The account shell owns graph settings and build actions. */ } };
-      actions.append(control);
+      control.onclick = () => { manage.open = false; try { const list = parent.document.getElementById('graphs') ?? viewerElement('graphs'); const matching = Array.from(list?.querySelectorAll<HTMLButtonElement>(`[${attribute}]`) ?? []).find(item => item.getAttribute(attribute) === viewerConfig.accountGraphId); matching?.click(); } catch { /* The account shell owns graph settings and build actions. */ } };
+      manageMenu.append(control);
     }
     graphPane.prepend(actions);
   }
