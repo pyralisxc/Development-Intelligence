@@ -45,7 +45,7 @@ export async function authenticateAccount(req: IncomingMessage, res: ServerRespo
       const session = headers.get('cookie')?.split(';').map(part => part.trim()).find(part => part.startsWith('__session='))?.slice('__session='.length);
       if (session) {
         try { await verifyToken(session, { secretKey, authorizedParties: [base.origin] }); console.warn('account-auth-verification', { outcome: 'verified' }); }
-        catch (error) { console.warn('account-auth-verification', { outcome: 'failed', name: error instanceof Error ? error.name : typeof error, code: error && typeof error === 'object' && 'code' in error ? String(error.code) : null }); }
+        catch (error) { const message = error instanceof Error ? error.message : ''; const cause = error instanceof Error ? error.cause as { code?: string } | undefined : undefined; console.warn('account-auth-verification', { outcome: 'failed', name: error instanceof Error ? error.name : typeof error, messageKind: message === 'fetch failed' ? 'fetch-failed' : message.includes('Invalid URL') ? 'invalid-url' : message.includes('Cannot read properties') ? 'missing-property' : 'other', causeCode: ['ENOTFOUND', 'EAI_AGAIN', 'ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT'].includes(cause?.code ?? '') ? cause?.code : null }); }
       } else console.warn('account-auth-verification', { outcome: 'no-session-cookie' });
     }
     console.warn('account-auth-rejected', { reason: state.reason });
