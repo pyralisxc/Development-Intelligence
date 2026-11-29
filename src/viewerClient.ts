@@ -1660,7 +1660,7 @@ if (viewerElement('question-dock')) {
         sharedHosts.set(kind, { styles, surface });
         const key = 'pane:' + (sharedOwners.get(kind) ?? '') + ':' + kind;
         styles.textContent = sharedPaneStyles.get(key) ?? '';
-        const pane = sharedPanes.get(key); if (pane) surface.append(pane);
+        const pane = sharedPanes.get(key); if (pane) surface.append(pane); else showEmptyPane(kind, surface);
       }, dispose: () => { for (const child of Array.from(surface.children)) parkedPanels.append(child); for (const [kind, current] of sharedHosts) if (current.surface === surface) sharedHosts.delete(kind); } };
     }
     if (name === 'graph-document') {
@@ -1753,11 +1753,40 @@ if (viewerElement('question-dock')) {
       else panel.group.api.setSize({ width: savedSize ?? (id === 'graphs' ? 240 : id === 'source' ? sourceWidth : 280) });
     });
   };
+  type SharedKind = 'files' | 'inspector' | 'questions';
+  const sharedLabel = (kind: SharedKind) => kind === 'files' ? 'File Tree' : kind === 'inspector' ? 'Inspector' : 'Questions';
+  function showEmptyPane(kind: string, surface: HTMLElement) {
+    const message = document.createElement('p');
+    message.textContent = kind === 'files' ? 'Open a graph to browse its files.' : kind === 'inspector' ? 'Open a graph and select an item to inspect it.' : 'Open a graph to ask questions.';
+    message.style.cssText = 'margin:16px;color:#a8b8ca;font:13px/1.5 system-ui,sans-serif';
+    surface.replaceChildren(message);
+  }
+  const clearSharedPanes = () => {
+    for (const kind of ['files', 'inspector', 'questions'] as const) {
+      sharedOwners.delete(kind);
+      const current = sharedHosts.get(kind);
+      if (current) {
+        for (const child of Array.from(current.surface.children)) if ([...sharedPanes.values()].includes(child as HTMLElement)) parkedPanels.append(child);
+        current.styles.textContent = ''; showEmptyPane(kind, current.surface);
+      }
+      dockApi.getPanel('pane:' + kind)?.api.setTitle(sharedLabel(kind));
+    }
+  };
+  const ensureSharedPane = (kind: SharedKind, activate = false) => {
+    const id = 'pane:' + kind, existing = dockApi.getPanel(id);
+    if (existing) { if (activate) existing.api.setActive(); return; }
+    const library = dockApi.getPanel('graphs'), inspectorPanel = dockApi.getPanel('pane:inspector');
+    const anchor = (kind === 'files' && library ? library : kind === 'questions' && inspectorPanel ? inspectorPanel : dockApi.getPanel('home')) ?? dockApi.panels[0];
+    const direction = compact || (kind === 'files' && library) || (kind === 'questions' && inspectorPanel) ? 'within' : kind === 'questions' ? 'below' : kind === 'inspector' ? 'right' : 'left';
+    dockApi.addPanel({ id, component: 'shared-graph-pane', title: sharedLabel(kind), renderer: 'always', params: { kind }, ...(direction === 'right' ? { initialWidth: 280 } : direction === 'below' ? { initialHeight: 220 } : {}), ...(anchor ? { position: { referencePanel: anchor.id, direction } } : {}) });
+    restorePlacement(id);
+    if (activate) dockApi.getPanel(id)?.api.setActive();
+  };
   const showSharedPane = (graphId: string, kind: 'files' | 'inspector' | 'questions', activate = true) => {
     const key = 'pane:' + graphId + ':' + kind, id = 'pane:' + kind, pane = sharedPanes.get(key), graph = dockApi.getPanel('document:' + graphId);
     if (!pane || !graph) return;
     const graphName = graph.title || 'Graph';
-    const label = kind === 'files' ? 'File Tree' : kind === 'inspector' ? 'Inspector' : 'Questions';
+    const label = sharedLabel(kind);
     sharedOwners.set(kind, graphId);
     const current = sharedHosts.get(kind);
     if (current && !current.surface.contains(pane)) {
@@ -1771,14 +1800,9 @@ if (viewerElement('question-dock')) {
       frame?.contentWindow?.postMessage({ type: 'di-load-shared-files' }, location.origin);
     }
     if (existing) { if (activate) existing.api.setActive(); return; }
-    const library = dockApi.getPanel('graphs');
-    const inspectorPanel = dockApi.getPanel('pane:inspector');
-    const anchor = (kind === 'files' && library ? library : kind === 'questions' && inspectorPanel ? inspectorPanel : graph);
-    const direction = compact || (kind === 'files' && library) || (kind === 'questions' && inspectorPanel) ? 'within' : kind === 'questions' ? 'below' : kind === 'inspector' ? 'right' : 'left';
     if (!placements[id] && placements[key]) placements[id] = placements[key]!;
-    const panel = dockApi.addPanel({ id, component: 'shared-graph-pane', title: label + ' · ' + graphName, renderer: 'always', params: { kind }, ...(direction === 'right' ? { initialWidth: 280 } : direction === 'below' ? { initialHeight: 220 } : {}), position: { referencePanel: anchor.id, direction } });
-    restorePlacement(id);
-    if (activate) panel.api.setActive();
+    ensureSharedPane(kind, activate);
+    dockApi.getPanel(id)?.api.setTitle(label + ' · ' + graphName);
   };
   const repairLegacyGraphSize = (graphId: string) => {
     if (!legacySizingPending || changingCompact || !sharedPanes.has('pane:' + graphId + ':files')) return;
@@ -1822,7 +1846,7 @@ if (viewerElement('question-dock')) {
       dockApi.getPanel('activity')?.api.close(); anchor.api.setActive(); return;
     }
     dockApi.clear();
-    if (viewerConfig.shellOnly && panes.home) { addPanel('home'); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left'); dockApi.getPanel('home')?.api.setActive(); }
+    if (viewerConfig.shellOnly && panes.home) { addPanel('home'); if (panes.graphs) addPanel('graphs', compact ? 'within' : 'left'); for (const kind of ['files', 'inspector', 'questions'] as const) ensureSharedPane(kind); dockApi.getPanel('home')?.api.setActive(); }
     else { addPanel('graph'); addPanel('questions'); addPanel('inspector'); if (panes.graphs) { addPanel('graphs'); addPanel('files', 'within'); dockApi.getPanel('graphs')?.api.setActive(); } dockApi.getPanel('graph')?.api.setActive(); }
   };
   document.addEventListener('di-show-questions', () => addPanel('questions'));
@@ -1836,7 +1860,7 @@ if (viewerElement('question-dock')) {
   }
   if (viewerConfig.shellOnly) for (const [label, id] of [['File Tree', 'files'], ['Inspector', 'inspector'], ['Questions', 'questions']] as const) {
     const button = document.createElement('button'); button.type = 'button'; button.textContent = label;
-    button.onclick = () => { const active = dockApi.activePanel?.id ?? ''; const owner = active.startsWith('document:') ? active : fileOwners.get(active) ?? lastGraphPanelId; if (owner.startsWith('document:')) showSharedPane(owner.slice(9), id); layoutControls.open = false; }; layoutMenu.append(button);
+    button.onclick = () => { const active = dockApi.activePanel?.id ?? ''; const owner = active.startsWith('document:') ? active : fileOwners.get(active) ?? lastGraphPanelId; if (owner.startsWith('document:')) showSharedPane(owner.slice(9), id); else ensureSharedPane(id, true); layoutControls.open = false; }; layoutMenu.append(button);
   }
   const moveMenu = document.createElement('details');
   moveMenu.innerHTML = '<summary>Arrange tabs</summary><div class="di-move-controls"><label>Tab<select aria-label="Tab to move"></select></label><label>Relative to<select aria-label="Destination tab"></select></label><label>Position<select aria-label="Position"><option value="left">Left</option><option value="right">Right</option><option value="top">Above</option><option value="bottom">Below</option><option value="center">In the same panel</option></select></label><button type="button" data-action="move">Move</button><button type="button" data-action="close">Close selected tab</button><span role="status"></span></div>';
@@ -1917,6 +1941,11 @@ if (viewerElement('question-dock')) {
       panel.api.setActive(); return;
     }
     if (event.source !== parent) return;
+    if (viewerConfig.shellOnly && event.data?.type === 'di-clear-project') {
+      lastGraphPanelId = ''; clearSharedPanes();
+      for (const panel of [...dockApi.panels]) if (panel.id.startsWith('document:') || panel.id.startsWith('file:')) panel.api.close();
+      addPanel('graphs'); return;
+    }
     if (viewerConfig.shellOnly && event.data?.type === 'di-close-graph-document' && typeof event.data.graphId === 'string') {
       dockApi.getPanel('document:' + event.data.graphId)?.api.close(); return;
     }
@@ -1984,7 +2013,7 @@ if (viewerElement('question-dock')) {
       const anchor = dockApi.getPanel('home') ?? dockApi.panels[0];
       if (anchor) for (const panel of [...dockApi.panels]) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
     }
-    requestAnimationFrame(() => { layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); if (viewerConfig.shellOnly && legacySizingPending) saveLayout(); });
+    requestAnimationFrame(() => { if (viewerConfig.shellOnly) for (const kind of ['files', 'inspector', 'questions'] as const) ensureSharedPane(kind); layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); if (viewerConfig.shellOnly && legacySizingPending) saveLayout(); });
   });
   compactMedia.addEventListener('change', event => {
     ++resizeVersion;
@@ -2068,7 +2097,7 @@ if (viewerElement('question-dock')) {
       } else {
         const loading = dockApi.panels.find(item => item.id.startsWith('document:'));
         lastGraphPanelId = loading?.id ?? '';
-        if (!loading) { sharedPanelsInitialized = false; for (const kind of ['files', 'inspector', 'questions'] as const) dockApi.getPanel('pane:' + kind)?.api.close(); }
+        if (!loading) { sharedPanelsInitialized = false; clearSharedPanes(); dockApi.getPanel('graphs')?.api.setActive(); }
       }
     }
     if (dockApi.getPanel(panel.id) || !panes[panel.id]) return;
@@ -2087,6 +2116,9 @@ if (viewerElement('question-dock')) {
           for (const kind of ['files', 'inspector', 'questions'] as const) if (!sharedPanelsInitialized || dockApi.getPanel('pane:' + kind)) showSharedPane(graphId, kind, false);
           sharedPanelsInitialized = true;
           if (event.panel && dockApi.activePanel !== event.panel) event.panel.api.setActive();
+        } else {
+          // Never show the previous graph's data while this document loads.
+          clearSharedPanes();
         }
       } finally { synchronizingGraph = false; }
       repairLegacyGraphSize(graphId);
