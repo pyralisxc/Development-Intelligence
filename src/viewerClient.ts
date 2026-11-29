@@ -1427,10 +1427,47 @@ if (viewerElement('question-dock')) {
   const compactMedia = window.matchMedia('(max-width: 720px)');
   let compact = compactMedia.matches;
   let wideGroups: { ids: string[]; active: string | undefined; x: number; y: number; width: number; height: number }[] = [];
+  type Placement = { peers: string[]; anchors: { id: string; position: 'left' | 'right' | 'top' | 'bottom' }[]; width: number; height: number };
+  let placements: Record<string, Placement> = {};
   const layouts: { compact?: ReturnType<DockviewApi['toJSON']>; wide?: ReturnType<DockviewApi['toJSON']>; shell?: ReturnType<DockviewApi['toJSON']> } = {};
   let graphLayouts: Record<string, unknown> = {};
   const layoutKey = () => viewerConfig.shellOnly ? 'shell' : compact ? 'compact' : 'wide';
   let layoutGraphIdentity = '';
+  // Persist placement identities only. In particular, do not serialize a
+  // panel's component parameters or its live investigation state.
+  const rememberPlacements = () => {
+    if (!viewerConfig.shellOnly || !layoutReady || compact) return;
+    const groups = dockApi.groups.map(group => {
+      const rect = group.model.tabsListElement.getBoundingClientRect();
+      return { group, ids: group.panels.map(panel => panel.id), x: rect.x + group.width / 2, y: rect.y + group.height / 2 };
+    });
+    const open = new Set(dockApi.panels.map(panel => panel.id));
+    for (const current of groups) {
+      const anchors = groups.filter(other => other !== current).sort((a, b) => Math.hypot(current.x - a.x, current.y - a.y) - Math.hypot(current.x - b.x, current.y - b.y)).flatMap(other => {
+        const dx = current.x - other.x, dy = current.y - other.y;
+        const position: Placement['anchors'][number]['position'] = Math.abs(dx) >= Math.abs(dy) ? dx < 0 ? 'left' : 'right' : dy < 0 ? 'top' : 'bottom';
+        return other.ids.map(id => ({ id, position }));
+      });
+      for (const id of current.ids) {
+        const absent = (placements[id]?.peers ?? []).filter(peer => !open.has(peer));
+        placements[id] = { peers: [...new Set([...current.ids.filter(peer => peer !== id), ...absent])], anchors, width: current.group.width, height: current.group.height };
+      }
+    }
+  };
+  const restorePlacement = (id: string) => {
+    if (!viewerConfig.shellOnly || compact) return;
+    const placement = placements[id], panel = dockApi.getPanel(id);
+    if (!placement || !panel) return;
+    const peer = placement.peers.map(peerId => dockApi.getPanel(peerId)).find(Boolean);
+    if (peer) {
+      if (panel.group !== peer.group) panel.api.moveTo({ group: peer.group, position: 'center' });
+      return;
+    }
+    const anchor = placement.anchors.map(item => ({ panel: dockApi.getPanel(item.id), position: item.position })).find(item => item.panel && item.panel.id !== id);
+    if (!anchor?.panel) return;
+    panel.api.moveTo({ group: anchor.panel.group, position: anchor.position });
+    if (Number.isFinite(placement.width) && Number.isFinite(placement.height)) panel.group.api.setSize({ width: placement.width, height: placement.height });
+  };
   const persistentLayout = (layout: ReturnType<DockviewApi['toJSON']>) => {
     if (!viewerConfig.shellOnly) return layout;
     const copy = structuredClone(layout) as any;
@@ -1459,7 +1496,7 @@ if (viewerElement('question-dock')) {
     if (layoutValue) layouts[layoutKey()] = layoutValue;
     else delete layouts[layoutKey()];
     if (!viewerConfig.shellOnly) layoutGraphIdentity = viewerConfig.accountGraphId || viewerConfig.graphId || '';
-    const layout = { layouts, graphIdentity: layoutGraphIdentity, ...(viewerConfig.shellOnly ? { graphLayouts } : {}) };
+    const layout = { layouts, graphIdentity: layoutGraphIdentity, ...(viewerConfig.shellOnly ? { graphLayouts, placements } : {}) };
     const next = JSON.stringify(layout); if (next === lastLayout) return; lastLayout = next;
     parent.postMessage(viewerConfig.graphDocument ? { type: 'di-graph-layout', graphId: viewerConfig.accountGraphId, layout } : { type: 'di-layout', layout }, location.origin);
   };
@@ -1646,6 +1683,7 @@ if (viewerElement('question-dock')) {
     const anchor = sameKind ?? (kind === 'files' && library ? library : graph);
     const direction = compact || sameKind || (kind === 'files' && library) ? 'within' : kind === 'questions' ? 'below' : kind === 'inspector' ? 'right' : 'left';
     const panel = dockApi.addPanel({ id: key, component: 'shared-graph-pane', title: label + ' · ' + graphName, renderer: 'always', params: { key }, position: { referencePanel: anchor.id, direction } });
+    restorePlacement(key);
     if (kind === 'files') {
       const frame = Array.from(host.querySelectorAll<HTMLIFrameElement>('iframe.di-graph-document')).find(item => item.dataset.documentPanel === 'document:' + graphId);
       frame?.contentWindow?.postMessage({ type: 'di-load-shared-files' }, location.origin);
@@ -1653,6 +1691,7 @@ if (viewerElement('question-dock')) {
     if (activate) panel.api.setActive();
   };
   const resetLayout = () => {
+    if (viewerConfig.shellOnly && layoutReady) placements = {};
     const documents = viewerConfig.shellOnly ? dockApi.panels.filter(panel => panel.id.startsWith('document:')) : [];
     if (documents.length) {
       // Reposition live documents rather than destroying their iframes and
@@ -1744,9 +1783,12 @@ if (viewerElement('question-dock')) {
   };
   layoutMenu.append(moveMenu);
   shell.prepend(layoutControls);
+  // A tab can be closed immediately after a move, before the debounced save.
+  // Capture its last placement while the tab still exists.
+  dockApi.onWillMutateLayout(event => { if (event.kind === 'remove') rememberPlacements(); });
   dockApi.onDidLayoutChange(() => {
     if (layoutReady && compactMedia.matches === compact) layouts[layoutKey()] = dockApi.toJSON();
-    window.clearTimeout(layoutTimer); layoutTimer = window.setTimeout(saveLayout, 700);
+    window.clearTimeout(layoutTimer); layoutTimer = window.setTimeout(() => { rememberPlacements(); saveLayout(); }, 700);
   });
   window.addEventListener('message', event => {
     if (event.origin !== location.origin) return;
@@ -1779,6 +1821,7 @@ if (viewerElement('question-dock')) {
       if (existing) { existing.api.setActive(); return; }
       const anchor = dockApi.getPanel('document:' + config.accountGraphId);
       const panel = dockApi.addPanel({ id, component: 'source-file', title: `${file.split('/').pop() || file} · ${graphId.slice(0, 8)}`, renderer: 'always', params: { file, graphId, revision: typeof revision === 'string' ? revision : undefined, accountGraphId: config.accountGraphId, snapshotGraphId: config.graphId }, ...(anchor ? { position: { referencePanel: anchor.id, direction: 'within' } } : {}) });
+      restorePlacement(id);
       panel.api.setActive(); return;
     }
     if (viewerConfig.shellOnly && event.data?.type === 'di-graph-layout') {
@@ -1801,12 +1844,21 @@ if (viewerElement('question-dock')) {
       const anchor = dockApi.getPanel('home') ?? dockApi.panels.find(item => item.id.startsWith('document:'));
       const panel = dockApi.addPanel({ id, component: built ? 'graph-document' : 'graph-setup-document', title: name, renderer: 'always', params: { graphId, name, summary, destination }, ...(anchor ? { position: { referencePanel: anchor.id, direction: 'within' } } : {}) });
       documentKinds.set(id, Boolean(built));
+      restorePlacement(id);
       panel.api.setActive(); return;
     }
     if (event.data?.type === 'di-open-panel') { if (panes[event.data.id] && (!viewerConfig.shellOnly || ['home', 'graphs', 'activity', 'setup'].includes(event.data.id))) { addPanel(event.data.id); if (event.data.id === 'setup') dockApi.getPanel('setup')?.api.setTitle(panes.setup?.dataset.title || 'Graph'); } return; }
     if (event.data?.type !== 'di-layout') return;
     const savedLayouts = event.data.layout?.layouts;
     if (viewerConfig.shellOnly && event.data.layout?.graphLayouts && typeof event.data.layout.graphLayouts === 'object') graphLayouts = event.data.layout.graphLayouts;
+    if (viewerConfig.shellOnly && event.data.layout?.placements && typeof event.data.layout.placements === 'object') {
+      placements = {};
+      for (const [id, value] of Object.entries(event.data.layout.placements)) {
+        const item = value as Placement;
+        if (!item || !Array.isArray(item.peers) || !Array.isArray(item.anchors)) continue;
+        placements[id] = { peers: item.peers.filter(peer => typeof peer === 'string'), anchors: item.anchors.filter(anchor => anchor && typeof anchor.id === 'string' && ['left', 'right', 'top', 'bottom'].includes(anchor.position)), width: item.width, height: item.height };
+      }
+    }
     layoutGraphIdentity = typeof event.data.layout?.graphIdentity === 'string' ? event.data.layout.graphIdentity : '';
     const differentGraph = !viewerConfig.shellOnly && layoutGraphIdentity !== (viewerConfig.accountGraphId || viewerConfig.graphId || '');
     if (savedLayouts && typeof savedLayouts === 'object') { layouts.compact = savedLayouts.compact; layouts.wide = savedLayouts.wide; layouts.shell = savedLayouts.shell; }
@@ -1829,6 +1881,10 @@ if (viewerElement('question-dock')) {
     if (!viewerConfig.shellOnly && !dockApi.getPanel('graph')) addPanel('graph');
     if (viewerConfig.graphName && !viewerConfig.graphDocument) dockApi.getPanel('graph')?.api.setTitle(viewerConfig.graphName);
     if (panes.graphs && !dockApi.getPanel('graphs')) addPanel('graphs');
+    if (viewerConfig.shellOnly && compact) {
+      const anchor = dockApi.getPanel('home') ?? dockApi.panels[0];
+      if (anchor) for (const panel of [...dockApi.panels]) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
+    }
     requestAnimationFrame(() => { layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); });
   });
   compactMedia.addEventListener('change', event => {
@@ -1854,6 +1910,14 @@ if (viewerElement('question-dock')) {
         }
         for (const saved of wideGroups) if (saved.active) dockApi.getPanel(saved.active)?.api.setActive();
         wideGroups = [];
+      } else if (anchor && !event.matches) {
+        // A session can start narrow, without an in-memory wide layout to
+        // expand. Reconstruct the saved wide placements only for open tabs.
+        compact = false;
+        layoutReady = false;
+        resetLayout();
+        layoutReady = true;
+        for (const panel of [...dockApi.panels]) if (panel.id.startsWith('document:') || panel.id.startsWith('pane:') || panel.id.startsWith('file:')) restorePlacement(panel.id);
       }
       compact = event.matches;
       if (selected) dockApi.getPanel(selected)?.api.setActive();
