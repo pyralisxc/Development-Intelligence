@@ -136,6 +136,10 @@ let selectedGraphEdges = new Set<string>();
 
 function followInvestigation(selection: any): void {
   if (!selection?.graph?.graphId || !Array.isArray(selection.nodes) || !Array.isArray(selection.edges)) return;
+  if (viewerConfig.accountGraphId && selection.graph.graphId !== viewerConfig.graphId) {
+    inspectorProgress.textContent = 'This selection belongs to the compared snapshot. Inspect its evidence here, or open that graph from Graph Library to explore it as the primary.';
+    return;
+  }
   ++graphIntentSequence;
   graphHistory.length = 0;
   activeInvestigation = selection; investigationVisible = true; selectedGraphNodes.clear(); selectedGraphEdges.clear(); graphSelected = ''; graphDirectionFilter = '';
@@ -173,6 +177,45 @@ const sectionCopy: Record<Section, { title: string; description: string }> = {
 
 function esc(value: unknown): string {
   return String(value ?? '').replace(/[&<>"']/g, char => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[char]!);
+}
+
+/** Resolve account graph names only through snapshots available to this query service. */
+function accountComparisonTargets(targets: Array<{ name: string; graphId: string }>, baseId: string, headId: string): void {
+  const rows = Array.from(document.querySelectorAll<HTMLElement>('#graphs [data-graph-id]'));
+  const primary = targets.find(item => item.graphId === viewerConfig.graphId);
+  const baseInput = document.getElementById(baseId)!;
+  const base = document.createElement('select'); base.id = baseId; base.setAttribute('aria-label', 'Primary graph');
+  const baseOption = new Option(`${viewerConfig.graphName || 'Graph'} (primary) · ${String(viewerConfig.revision || viewerConfig.graphId).slice(0, 12)}`, primary?.name ?? '');
+  baseOption.dataset.graphId = viewerConfig.graphId ?? ''; base.add(baseOption); base.disabled = true; baseInput.replaceWith(base);
+  const headInput = document.getElementById(headId)!;
+  const head = document.createElement('select'); head.id = headId; head.setAttribute('aria-label', 'Compare with saved graph');
+  head.add(new Option('Choose a saved graph', ''));
+  for (const row of rows) {
+    const snapshotId = row.dataset.snapshotGraphId;
+    if (!snapshotId || row.dataset.graphId === viewerConfig.accountGraphId) continue;
+    const match = targets.find(item => item.graphId === snapshotId);
+    if (!match) continue;
+    const option = new Option(`${row.dataset.graphName || 'Graph'} · ${snapshotId.slice(0, 12)}`, match.name);
+    option.dataset.graphId = snapshotId; head.add(option);
+  }
+  headInput.replaceWith(head);
+  if (!primary) throw new Error('The primary snapshot is not available to this query computer. Reopen the graph or choose a computer that can read it.');
+}
+
+function expectedComparisonIds(baseId: string, headId: string): { baseGraphId: string; headGraphId: string } {
+  const base = document.getElementById(baseId) as HTMLSelectElement;
+  const head = document.getElementById(headId) as HTMLSelectElement;
+  const baseGraphId = base.selectedOptions[0]?.dataset.graphId ?? '';
+  const headGraphId = head.selectedOptions[0]?.dataset.graphId ?? '';
+  if (!base.value || !head.value || !baseGraphId || !headGraphId) throw new Error('Choose an available saved graph to compare with the primary.');
+  return { baseGraphId, headGraphId };
+}
+
+function graphContextLabel(graphId: string | undefined): string {
+  if (!graphId) return 'Graph identity unavailable';
+  if (graphId === viewerConfig.graphId) return `${viewerConfig.graphName || 'Graph'} (primary) · ${graphId.slice(0, 12)}`;
+  const row = Array.from(document.querySelectorAll<HTMLElement>('#graphs [data-graph-id]')).find(item => item.dataset.snapshotGraphId === graphId);
+  return `${row?.dataset.graphName || 'Comparison snapshot'} · ${graphId.slice(0, 12)}`;
 }
 
 function withContext(params: URLSearchParams): URLSearchParams {
@@ -385,7 +428,7 @@ function renderInspector(): void {
   }
   const data = selectedInspection;
   const entity = data.entity;
-  inspectorContext.textContent = entity.kind ?? '';
+  inspectorContext.textContent = viewerConfig.accountGraphId ? `${entity.kind ?? 'Selection'} · ${graphContextLabel(data.graphId)}` : entity.kind ?? '';
   setInspectorTabs();
   if (inspectorTab === 'summary') {
     const families = (data.families ?? []).filter((family: any) => family.subject && family.id !== entity.id);
@@ -411,9 +454,9 @@ function renderInspector(): void {
     const code = data.code;
     if (!code?.lines?.length) { inspectorBody.innerHTML = empty('No single code location', 'This entity does not map cleanly to one exact source snippet. Use Explore or Query to find related implementation.'); return; }
     inspectorBody.innerHTML = `<div class="quick-note">${esc(code.file)} · revision ${esc(code.revision)}</div><div class="raw">${code.lines.map((line: any) => `<div class="code-line">${esc(String(line.line).padStart(4, ' '))}  ${esc(line.text)}</div>`).join('')}</div>`;
-    if (viewerConfig.accountGraphId && data.graphId === viewerConfig.graphId) {
+    if (viewerConfig.accountGraphId && typeof data.graphId === 'string') {
       const open = document.createElement('button'); open.type = 'button'; open.textContent = 'Open full file';
-      open.onclick = () => document.dispatchEvent(new CustomEvent('di-open-source-file', { detail: { file: code.file } }));
+      open.onclick = () => document.dispatchEvent(new CustomEvent('di-open-source-file', { detail: { file: code.file, graphId: data.graphId, revision: code.revision } }));
       inspectorBody.prepend(open);
     }
     return;
@@ -452,7 +495,7 @@ async function openRelationship(edge: ProjectionEdge, from: string, to: string, 
   try {
     const data = await getJson('/workbench/data', new URLSearchParams({ action: 'relationship', edge: edge.id, ...(graphId ? { graphId } : {}) }), update) as any;
     if (sequence !== inspectionSequence) return;
-    update(''); inspectorContext.textContent = 'Relationship'; inspectorTabs.innerHTML = '';
+    update(''); inspectorContext.textContent = viewerConfig.accountGraphId ? `Relationship · ${graphContextLabel(data.graphId ?? graphId)}` : 'Relationship'; inspectorTabs.innerHTML = '';
     const record = data.edge ?? edge;
     inspectorBody.innerHTML = `<div class="inspector-title">${esc(from)} → ${esc(to)}</div><div class="inspector-sub">${esc(record.kind)} · ${esc(record.status)}</div>${record.strategy ? `<div class="quick-note">Source: ${esc(record.strategy)}</div>` : ''}<h3>Evidence</h3>${(data.evidence ?? []).map((item: any) => `<div class="evidence-item"><strong>${esc(item.message ?? item.kind ?? 'evidence')}</strong><br><span class="muted">${esc(item.locator ?? item.sourceId ?? '')}</span></div>`).join('')}${(record.evidence ?? []).map((item: string) => `<div class="quick-note">${esc(item)}</div>`).join('') || (!(data.evidence ?? []).length ? '<p>No attached evidence records.</p>' : '')}<details><summary class="muted">Technical record</summary><pre class="raw">${esc(JSON.stringify(record, null, 2))}</pre></details>`;
   } catch (error) {
@@ -1075,8 +1118,10 @@ async function renderParity(epoch: number): Promise<void> {
       const headRef = (document.getElementById('parity-head') as HTMLInputElement).value;
       const scope = (document.getElementById('parity-scope') as HTMLInputElement).value.trim();
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
-      const result = await getJson('/workbench/data', new URLSearchParams({ action: 'interaction-parity', baseRef, headRef, ...(viewerConfig.accountGraphId ? { ref: headRef } : {}), ...(scope ? { scope } : {}), offset: String(parityOffset), limit: '10', detail: 'summary' }));
+      const expected = viewerConfig.accountGraphId ? expectedComparisonIds('parity-base', 'parity-head') : undefined;
+      const result = await getJson('/workbench/data', new URLSearchParams({ action: 'interaction-parity', baseRef, headRef, ...(viewerConfig.accountGraphId ? { ref: headRef, ...expected } : {}), ...(scope ? { scope } : {}), offset: String(parityOffset), limit: '10', detail: 'summary' }));
       if (!sectionIsCurrent(epoch, 'parity')) return;
+      if (expected && (result.base?.graphId !== expected.baseGraphId || result.head?.graphId !== expected.headGraphId)) throw new Error('A selected snapshot changed during comparison. Reopen the graphs and try again.');
       target.innerHTML = `<p>${esc(result.note)}</p><p class="muted">${esc(result.potentiallyAffected)} with potentially affected paths · ${esc(result.page.total)} interaction identities · showing ${esc(result.page.total ? result.page.offset + 1 : 0)}–${esc(Math.min(result.page.offset + result.page.limit, result.page.total))}</p><div class="list">${result.items.map((item: any, index: number) => `<div class="row"><span class="badge">${esc(item.status)}</span><div class="row-main"><strong>${esc(item.after?.name ?? item.before?.name ?? item.after?.[0]?.name ?? item.before?.[0]?.name ?? 'Ambiguous interaction')}</strong><small>${esc(item.after?.locator ?? item.before?.locator ?? item.after?.[0]?.locator ?? item.before?.[0]?.locator ?? item.reason ?? '')}${item.path ? ` · ${esc(item.path.addedFacts)} added and ${esc(item.path.removedFacts)} removed path facts · ${esc(item.path.afterUnresolved)} unresolved` : ''}</small>${item.path && (item.path.addedFacts || item.path.removedFacts) ? `<button type="button" data-parity-facts="${index}">View changed graph facts</button><div data-parity-detail="${index}"></div>` : ''}</div>${(Array.isArray(item.before) ? item.before.length : item.before) ? `<button type="button" data-parity-item="${index}" data-parity-side="0">Base graph</button>` : ''}${(Array.isArray(item.after) ? item.after.length : item.after) ? `<button type="button" data-parity-item="${index}" data-parity-side="1">Compared graph</button>` : ''}</div>`).join('')}</div><div><button type="button" id="parity-previous" ${result.page.offset === 0 ? 'disabled' : ''}>Previous</button><button type="button" id="parity-next" ${result.page.nextOffset == null ? 'disabled' : ''}>Next</button></div>`;
       const details = new Map<string, Promise<any>>();
       const loadDetail = (index: number, detail: 'facts' | 'base' | 'head') => {
@@ -1106,7 +1151,7 @@ async function renderParity(epoch: number): Promise<void> {
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
     if (!sectionIsCurrent(epoch, 'parity')) return;
-    for (const id of ['parity-base', 'parity-head']) { const input = document.getElementById(id) as HTMLInputElement; const select = document.createElement('select'); select.id = id; select.setAttribute('aria-label', id === 'parity-base' ? 'Base graph' : 'Compared graph'); select.add(new Option('Choose a saved graph', '')); for (const target of targets.targets ?? []) select.add(new Option(target.name, target.name)); input.replaceWith(select); }
+    accountComparisonTargets(targets.targets ?? [], 'parity-base', 'parity-head');
   } else void compare();
   const run = async () => {
     const textarea = document.getElementById('parity-contract') as HTMLTextAreaElement;
@@ -1164,7 +1209,7 @@ async function renderSources(epoch: number): Promise<void> {
 async function renderChanges(epoch: number): Promise<void> {
   setHead();
   const defaultHead = viewerConfig.accountGraphId ? '' : viewerConfig.ref || (viewerConfig.local ? 'working-tree' : 'HEAD');
-  content.innerHTML = `<div class="card"><h3>Graph comparison</h3><h2>Compare repository states</h2><p>${viewerConfig.accountGraphId ? 'Choose two saved graphs available to this query service.' : viewerConfig.local ? 'Compare the retained main, preview and working graphs, or choose two targets below.' : 'Leave the base empty to compare the default source revision with the selected revision. Historical comparisons replay both exact revisions through the same current analyzer.'}</p>${viewerConfig.local ? '<button class="primary" id="compare-three" type="button">Compare main, preview and working</button>' : ''}<div class="query-box" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;margin-top:13px"><input id="change-base" aria-label="Base revision selector" placeholder="Base: commit:&lt;sha&gt; or pr:75/head" style="border:1px solid #30435e;background:#0d1624;color:#fff;border-radius:10px;padding:9px 11px"><input id="change-head" aria-label="Head revision selector" value="${esc(defaultHead)}" placeholder="Head: HEAD or pr:243/head" style="border:1px solid #30435e;background:#0d1624;color:#fff;border-radius:10px;padding:9px 11px"><button class="primary" id="compare-revisions" type="button">Compare two</button></div>${viewerConfig.local || viewerConfig.accountGraphId ? '<label>Results per page <input id="change-limit" type="number" min="1" max="500" value="10"></label>' : ''}${viewerConfig.accountGraphId ? '' : '<p class="muted">Selectors: commit:&lt;full-sha&gt;, branch:&lt;name&gt;, tag:&lt;name&gt;, pr:&lt;number&gt;/head, /base, or /result.</p>'}</div><div id="change-result" class="query-result"></div>`;
+  content.innerHTML = `<div class="card"><h3>Graph comparison</h3><h2>Compare repository states</h2><p>${viewerConfig.accountGraphId ? 'Choose a saved graph from this project to compare with the primary.' : viewerConfig.local ? 'Compare the retained main, preview and working graphs, or choose two targets below.' : 'Leave the base empty to compare the default source revision with the selected revision. Historical comparisons replay both exact revisions through the same current analyzer.'}</p>${viewerConfig.local ? '<button class="primary" id="compare-three" type="button">Compare main, preview and working</button>' : ''}<div class="query-box" style="grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto;margin-top:13px"><input id="change-base" aria-label="Base revision selector" placeholder="Base: commit:&lt;sha&gt; or pr:75/head" style="border:1px solid #30435e;background:#0d1624;color:#fff;border-radius:10px;padding:9px 11px"><input id="change-head" aria-label="Head revision selector" value="${esc(defaultHead)}" placeholder="Head: HEAD or pr:243/head" style="border:1px solid #30435e;background:#0d1624;color:#fff;border-radius:10px;padding:9px 11px"><button class="primary" id="compare-revisions" type="button">Compare two</button></div>${viewerConfig.local || viewerConfig.accountGraphId ? '<label>Results per page <input id="change-limit" type="number" min="1" max="500" value="10"></label>' : ''}${viewerConfig.accountGraphId ? '' : '<p class="muted">Selectors: commit:&lt;full-sha&gt;, branch:&lt;name&gt;, tag:&lt;name&gt;, pr:&lt;number&gt;/head, /base, or /result.</p>'}</div><div id="change-result" class="query-result"></div>`;
   let offset = 0;
   let detailPageSize = 10;
   let requestNumber = 0;
@@ -1178,8 +1223,10 @@ async function renderChanges(epoch: number): Promise<void> {
     target.innerHTML = empty('Loading change intelligence', viewerConfig.accountGraphId || viewerConfig.local ? 'Comparing the selected saved graphs…' : baseRef ? 'Resolving and comparing immutable historical revisions…' : 'Comparing the default and selected source states…');
     try {
       if (viewerConfig.accountGraphId && (!baseRef || !headRef)) throw new Error('Choose two saved graphs');
+      const expected = viewerConfig.accountGraphId ? expectedComparisonIds('change-base', 'change-head') : undefined;
       const data = await getJson('/workbench/data', new URLSearchParams({ action: 'changes', ...(baseRef ? { baseRef } : {}), ...(headRef ? { headRef, ...(viewerConfig.accountGraphId ? { ref: headRef } : {}) } : {}), ...(viewerConfig.local || viewerConfig.accountGraphId ? { offset: String(offset), limit: String(detailPageSize) } : {}) }));
       if (!sectionIsCurrent(epoch, 'changes') || request !== requestNumber) return;
+      if (expected && (data.detail?.base?.graphId !== expected.baseGraphId || data.detail?.head?.graphId !== expected.headGraphId)) throw new Error('A selected snapshot changed during comparison. Reopen the graphs and try again.');
       const counts = data.counts ?? {};
       const baseIdentity = data.detail?.base?.identity;
       const headIdentity = data.detail?.head?.identity;
@@ -1223,8 +1270,8 @@ async function renderChanges(epoch: number): Promise<void> {
   if (viewerConfig.accountGraphId) {
     const targets = await getJson('/workbench/data', new URLSearchParams({ action: 'graph-targets' }));
     if (!sectionIsCurrent(epoch, 'changes')) return;
-    for (const id of ['change-base', 'change-head']) { const input = document.getElementById(id) as HTMLInputElement; const select = document.createElement('select'); select.id = id; select.setAttribute('aria-label', id === 'change-base' ? 'Base graph' : 'Compared graph'); select.add(new Option('Choose a saved graph', '')); for (const target of targets.targets ?? []) select.add(new Option(target.name, target.name)); input.replaceWith(select); }
-    const target = document.getElementById('change-result'); if (target) target.textContent = 'Choose two saved graphs available to this query service.';
+    accountComparisonTargets(targets.targets ?? [], 'change-base', 'change-head');
+    const target = document.getElementById('change-result'); if (target) target.textContent = 'Choose a saved graph from this project to compare with the primary.';
   } else if (viewerConfig.local) await runAll(); else await run();
 }
 
@@ -1447,13 +1494,15 @@ if (document.getElementById('question-dock')) {
         element,
         init: ({ params }) => {
           const file = typeof params.file === 'string' ? params.file : '';
+          const graphId = typeof params.graphId === 'string' ? params.graphId : viewerConfig.graphId;
+          const revision = typeof params.revision === 'string' ? params.revision : undefined;
           if (!file) { status.textContent = 'Source file is unavailable.'; return; }
           const load = async () => {
             status.textContent = 'Loading ' + file + '…';
             try {
-              const result = await getJson('/workbench/source', new URLSearchParams({ file }), message => { if (!disposed) status.textContent = `${file}: ${message}`; });
+              const result = await getJson('/workbench/source', new URLSearchParams({ file, ...(graphId ? { graphId } : {}) }), message => { if (!disposed) status.textContent = `${file}: ${message}`; });
               if (disposed) return;
-              if (result.file !== file || (viewerConfig.graphId && result.graphId !== viewerConfig.graphId) || (viewerConfig.revision && result.revision !== viewerConfig.revision)) throw new Error('Source identity does not match the selected file and graph. Reopen the graph and try again.');
+              if (result.file !== file || (graphId && result.graphId !== graphId) || (revision && result.revision !== revision)) throw new Error('Source identity does not match the selected file and graph. Reopen the graph and try again.');
               status.textContent = `${result.file} · ${result.revision ? 'revision ' + result.revision : 'working source snapshot'} · Read only`;
               editor?.destroy(); editorHost.replaceChildren();
               editor = new EditorView({ parent: editorHost, state: EditorState.create({ doc: result.content, extensions: [basicSetup, oneDark, fileLanguage(file), EditorState.readOnly.of(true), EditorView.editable.of(false)] }) });
@@ -1579,16 +1628,17 @@ if (document.getElementById('question-dock')) {
   }); });
   const showGraph = () => { addPanel('graph'); window.dispatchEvent(new Event('resize')); };
   for (const button of navButtons) button.addEventListener('click', showGraph);
-  const openFile = async (file: string) => {
-    const id = 'file:' + encodeURIComponent(file), existing = dockApi.getPanel(id);
+  const openFile = async (file: string, graphId = viewerConfig.graphId, revision?: string) => {
+    if (!revision && graphId === viewerConfig.graphId) revision = viewerConfig.revision ?? undefined;
+    const id = 'file:' + encodeURIComponent(graphId ?? '') + ':' + encodeURIComponent(file), existing = dockApi.getPanel(id);
     if (existing) { existing.api.setActive(); return; }
     addPanel('graph');
-    const panel = dockApi.addPanel({ id, component: 'source-file', params: { file }, title: file.split('/').pop() ?? file, renderer: 'always', position: { referencePanel: 'graph', direction: 'within' } });
+    const panel = dockApi.addPanel({ id, component: 'source-file', params: { file, graphId, revision }, title: `${file.split('/').pop() ?? file} · ${String(graphId ?? 'source').slice(0, 8)}`, renderer: 'always', position: { referencePanel: 'graph', direction: 'within' } });
     panel.api.setActive();
   };
   document.addEventListener('di-open-source-file', event => {
-    const file = (event as CustomEvent<{ file?: unknown }>).detail?.file;
-    if (typeof file === 'string' && file) void openFile(file);
+    const detail = (event as CustomEvent<{ file?: unknown; graphId?: unknown; revision?: unknown }>).detail;
+    if (typeof detail?.file === 'string' && detail.file && typeof detail.graphId === 'string') void openFile(detail.file, detail.graphId, typeof detail.revision === 'string' ? detail.revision : undefined);
   });
   let loaded = false, filesLoading = false;
   const loadFiles = async () => {
