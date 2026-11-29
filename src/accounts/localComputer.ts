@@ -78,8 +78,10 @@ export async function linkComputer(home: string, workbench: string, openVerifica
       res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('This sign-in request is not valid.'); return;
     }
     const code = incoming.searchParams.get('code');
-    if (!code || incoming.searchParams.has('error')) {
-      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('Sign-in did not complete. Return to DI and try again.'); rejectCode(new Error('Computer sign-in was declined or did not complete')); return;
+    const rawError = incoming.searchParams.get('error');
+    const oauthError = rawError && /^[a-z_]{1,60}$/u.test(rawError) ? rawError : null;
+    if (!code || rawError) {
+      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('Sign-in did not complete. Return to DI and try again.'); rejectCode(new Error(oauthError ? `Computer sign-in did not complete (${oauthError})` : 'Computer sign-in did not complete')); return;
     }
     if (callbackResponse) { res.writeHead(409); res.end('This sign-in is already being completed.'); return; }
     callbackResponse = res;
