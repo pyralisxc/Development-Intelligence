@@ -1469,11 +1469,13 @@ if (viewerElement('question-dock')) {
   const sharedOwners = new Map<string, string>();
   let sharedPanelsInitialized = false;
   let lastGraphPanelId = '';
+  let legacySizingPending = false;
   const compactMedia = window.matchMedia('(max-width: 720px)');
   let compact = compactMedia.matches;
   let wideGroups: { ids: string[]; active: string | undefined; x: number; y: number; width: number; height: number }[] = [];
   let lastWideGroups: typeof wideGroups = [];
   let resizeVersion = 0;
+  let changingCompact = false;
   const afterWideResize = (apply: () => void) => {
     let frames = 0; const version = resizeVersion;
     const wait = () => {
@@ -1523,12 +1525,20 @@ if (viewerElement('question-dock')) {
     const anchor = placement.anchors.map(item => ({ panel: dockApi.getPanel(currentId(item.id)), position: item.position })).find(item => item.panel && item.panel.id !== id);
     if (!anchor?.panel) return;
     panel.api.moveTo({ group: anchor.panel.group, position: anchor.position });
-    if (Number.isFinite(placement.width) && Number.isFinite(placement.height)) panel.group.api.setSize({ width: placement.width, height: placement.height });
+    const group = panel.group;
+    afterWideResize(() => {
+      if (dockApi.getPanel(id) !== panel || panel.group !== group) return;
+      if ((anchor.position === 'left' || anchor.position === 'right') && Number.isFinite(placement.width) && placement.width >= 100) group.api.setSize({ width: placement.width });
+      if ((anchor.position === 'top' || anchor.position === 'bottom') && Number.isFinite(placement.height) && placement.height >= 100) group.api.setSize({ height: placement.height });
+    });
   };
   const persistentLayout = (layout: ReturnType<DockviewApi['toJSON']>) => {
     if (!viewerConfig.shellOnly) return layout;
     const copy = structuredClone(layout) as any;
-    const removed = new Set(Object.keys(copy.panels ?? {}).filter(id => id.startsWith('document:') || id.startsWith('file:') || id.startsWith('pane:')));
+    // A shell can restore only its durable, graph-independent panels. Older
+    // viewers saved graph/inspector/questions as standalone panels; those
+    // placeholders do not own the current graph document or shared panes.
+    const removed = new Set(Object.keys(copy.panels ?? {}).filter(id => !['home', 'graphs', 'activity'].includes(id)));
     for (const id of removed) delete copy.panels[id];
     const prune = (node: any): any => {
       if (!node) return null;
@@ -1553,7 +1563,7 @@ if (viewerElement('question-dock')) {
     if (layoutValue) layouts[layoutKey()] = layoutValue;
     else delete layouts[layoutKey()];
     if (!viewerConfig.shellOnly) layoutGraphIdentity = viewerConfig.accountGraphId || viewerConfig.graphId || '';
-    const layout = { layouts, graphIdentity: layoutGraphIdentity, ...(viewerConfig.shellOnly ? { placements } : {}) };
+    const layout = { layouts, graphIdentity: layoutGraphIdentity, ...(viewerConfig.shellOnly ? { placements, ...(legacySizingPending ? { legacySizingPending: true } : {}) } : {}) };
     const next = JSON.stringify(layout); if (next === lastLayout) return; lastLayout = next;
     parent.postMessage({ type: 'di-layout', layout }, location.origin);
   };
@@ -1770,8 +1780,29 @@ if (viewerElement('question-dock')) {
     restorePlacement(id);
     if (activate) panel.api.setActive();
   };
+  const repairLegacyGraphSize = (graphId: string) => {
+    if (!legacySizingPending || changingCompact || !sharedPanes.has('pane:' + graphId + ':files')) return;
+    afterWideResize(() => {
+      const graph = dockApi.getPanel('document:' + graphId);
+      if (!legacySizingPending || !graph || lastGraphPanelId !== graph.id) return;
+      // Only repair an unusably narrow graph after migrating obsolete
+      // placeholders. Normal user-arranged sizes remain untouched.
+      const threshold = Math.min(400, host.clientWidth * .35);
+      if (graph.group.width < threshold) {
+        const library = dockApi.getPanel('graphs'), inspectorPanel = dockApi.getPanel('pane:inspector');
+        const inspectorWidth = inspectorPanel?.group.width ?? 0;
+        if (library && library.group !== graph.group && library.group.width > host.clientWidth * .35) library.group.api.setSize({ width: Math.min(320, Math.max(240, Math.round(host.clientWidth * .22))) });
+        if (graph.group.width < threshold) graph.group.api.setSize({ width: Math.max(400, Math.round(host.clientWidth * .45)) });
+        if (inspectorPanel && inspectorPanel.group !== graph.group && inspectorPanel.group !== library?.group) {
+          if (inspectorWidth >= 220 && Math.abs(inspectorPanel.group.width - inspectorWidth) > 2) inspectorPanel.group.api.setSize({ width: inspectorWidth });
+          else if (inspectorPanel.group.width < 220) inspectorPanel.group.api.setSize({ width: 260 });
+        }
+      }
+      legacySizingPending = false; rememberPlacements(); saveLayout();
+    });
+  };
   const resetLayout = () => {
-    if (viewerConfig.shellOnly && layoutReady) placements = {};
+    if (viewerConfig.shellOnly && layoutReady) { placements = {}; legacySizingPending = false; }
     const documents = viewerConfig.shellOnly ? dockApi.panels.filter(panel => panel.id.startsWith('document:')) : [];
     if (documents.length) {
       // Reposition live documents rather than destroying their iframes and
@@ -1860,6 +1891,7 @@ if (viewerElement('question-dock')) {
         for (const kind of ['files', 'inspector', 'questions'] as const) if (!sharedPanelsInitialized || dockApi.getPanel('pane:' + kind)) showSharedPane(graphId, kind, false);
         sharedPanelsInitialized = true;
         if (active === 'document:' + graphId) dockApi.getPanel(active)?.api.setActive();
+        repairLegacyGraphSize(graphId);
       }
       return;
     }
@@ -1903,6 +1935,10 @@ if (viewerElement('question-dock')) {
     if (event.data?.type === 'di-open-panel') { if (panes[event.data.id] && (!viewerConfig.shellOnly || ['home', 'graphs', 'activity', 'setup'].includes(event.data.id))) { addPanel(event.data.id); if (event.data.id === 'setup') dockApi.getPanel('setup')?.api.setTitle(panes.setup?.dataset.title || 'Graph'); } return; }
     if (event.data?.type !== 'di-layout') return;
     const savedLayouts = event.data.layout?.layouts;
+    if (viewerConfig.shellOnly) {
+      const oldPanels = savedLayouts?.shell?.panels;
+      legacySizingPending = event.data.layout?.legacySizingPending === true || Boolean(oldPanels && ['graph', 'inspector', 'questions', 'files', 'source'].some(id => Object.hasOwn(oldPanels, id)));
+    }
     if (viewerConfig.shellOnly && event.data.layout?.placements && typeof event.data.layout.placements === 'object') {
       placements = {};
       for (const [id, value] of Object.entries(event.data.layout.placements)) {
@@ -1914,14 +1950,25 @@ if (viewerElement('question-dock')) {
     layoutGraphIdentity = typeof event.data.layout?.graphIdentity === 'string' ? event.data.layout.graphIdentity : '';
     const differentGraph = !viewerConfig.shellOnly && layoutGraphIdentity !== (viewerConfig.accountGraphId || viewerConfig.graphId || '');
     if (savedLayouts && typeof savedLayouts === 'object') { layouts.compact = savedLayouts.compact; layouts.wide = savedLayouts.wide; layouts.shell = savedLayouts.shell; }
+    if (viewerConfig.shellOnly && layouts.shell) {
+      try { const clean = persistentLayout(layouts.shell); if (clean) layouts.shell = clean; else delete layouts.shell; }
+      catch { delete layouts.shell; }
+    }
     const saved = layouts[layoutKey()];
     if (saved && !JSON.stringify(saved).includes('graph-document') && !JSON.stringify(saved).includes('graph-setup-document')) { try { dockApi.fromJSON(saved); } catch { resetLayout(); } }
     else if (!savedLayouts && event.data.layout && typeof event.data.layout === 'object' && ('inspectorSide' in event.data.layout || 'questionPosition' in event.data.layout)) {
       const legacy = event.data.layout;
-      dockApi.clear(); addPanel('graph');
-      addPanel('questions', legacy.questionPosition === 'top' ? 'above' : 'below', legacy.questionHeight);
-      if (legacy.inspectorOpen !== false) addPanel('inspector', legacy.inspectorSide === 'left' ? 'left' : 'right', legacy.inspectorWidth);
-      dockApi.getPanel('graph')?.api.setActive();
+      if (viewerConfig.shellOnly) {
+        const width = Number.isFinite(legacy.inspectorWidth) ? legacy.inspectorWidth : 280;
+        const height = Number.isFinite(legacy.questionHeight) ? legacy.questionHeight : 220;
+        placements['pane:inspector'] = { peers: [], anchors: [{ id: 'home', position: legacy.inspectorSide === 'left' ? 'left' : 'right' }], width, height };
+        placements['pane:questions'] = { peers: [], anchors: [{ id: 'home', position: legacy.questionPosition === 'top' ? 'top' : 'bottom' }], width: 280, height };
+      } else {
+        dockApi.clear(); addPanel('graph');
+        addPanel('questions', legacy.questionPosition === 'top' ? 'above' : 'below', legacy.questionHeight);
+        if (legacy.inspectorOpen !== false) addPanel('inspector', legacy.inspectorSide === 'left' ? 'left' : 'right', legacy.inspectorWidth);
+        dockApi.getPanel('graph')?.api.setActive();
+      }
     }
     if (differentGraph) for (const panel of [...dockApi.panels]) if (panel.id.startsWith('file:')) panel.api.close();
     // Older layouts had one empty Source container with a second, private tab bar.
@@ -1937,10 +1984,11 @@ if (viewerElement('question-dock')) {
       const anchor = dockApi.getPanel('home') ?? dockApi.panels[0];
       if (anchor) for (const panel of [...dockApi.panels]) if (panel.group !== anchor.group) panel.api.moveTo({ group: anchor.group, position: 'center' });
     }
-    requestAnimationFrame(() => { layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); });
+    requestAnimationFrame(() => { layoutReady = true; layouts[layoutKey()] = dockApi.toJSON(); if (viewerConfig.shellOnly && legacySizingPending) saveLayout(); });
   });
   compactMedia.addEventListener('change', event => {
     ++resizeVersion;
+    changingCompact = true;
     if (!layouts[layoutKey()]) layouts[layoutKey()] = dockApi.toJSON();
     if (viewerConfig.shellOnly && dockApi.panels.some(panel => panel.id.startsWith('document:'))) {
       const anchor = dockApi.panels.find(panel => panel.id.startsWith('document:'));
@@ -1993,6 +2041,8 @@ if (viewerElement('question-dock')) {
       }
       compact = event.matches;
       if (selected) dockApi.getPanel(selected)?.api.setActive();
+      changingCompact = false;
+      if (!compact && lastGraphPanelId.startsWith('document:')) repairLegacyGraphSize(lastGraphPanelId.slice(9));
       saveLayout(); return;
     }
     compact = event.matches; layoutReady = false;
@@ -2001,6 +2051,7 @@ if (viewerElement('question-dock')) {
     if (!viewerConfig.shellOnly && !dockApi.getPanel('graph')) addPanel('graph');
     if (viewerConfig.graphName) dockApi.getPanel('graph')?.api.setTitle(viewerConfig.graphName);
     if (panes.graphs && !dockApi.getPanel('graphs')) addPanel('graphs');
+    changingCompact = false;
     requestAnimationFrame(() => { layoutReady = true; saveLayout(); });
   });
   dockApi.onDidRemovePanel(panel => { queueMicrotask(() => {
@@ -2038,6 +2089,7 @@ if (viewerElement('question-dock')) {
           if (event.panel && dockApi.activePanel !== event.panel) event.panel.api.setActive();
         }
       } finally { synchronizingGraph = false; }
+      repairLegacyGraphSize(graphId);
     }
   });
   const showGraph = () => { addPanel('graph'); window.dispatchEvent(new Event('resize')); };
