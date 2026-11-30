@@ -42,6 +42,8 @@ export class HostedGraphSession {
     this.scheduleIdle();
   }
 
+  isBusy(): boolean { return Boolean(this.running || this.queued.length); }
+
   submit(accountId: string, job: BuildJob): Promise<unknown> {
     if (this.closed) return Promise.reject(new Error('The hosted graph session has ended; reopen the graph'));
     if (accountId !== this.identity.accountId || job.project.id !== this.identity.projectId || job.graph.id !== this.identity.graphId || job.graphId !== this.identity.snapshotId || (job.kind !== 'question' && job.kind !== 'investigation')) {

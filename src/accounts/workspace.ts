@@ -21,6 +21,7 @@ export type GraphDefinition = {
 };
 export type Computer = { sharedTransferV2?: boolean; connection?: 'active' | 'paused'; id: string; name: string; platform: string; lastSeen: string; state: 'linked' | 'revoked' };
 export type GraphSession = { slot: string; generation: string };
+export type GraphSessionWorker = { allocationId: string; token: string; state: 'starting' | 'ready' | 'retiring'; holder: string; owner: string; startedAt: number; descriptor?: { name: string; command: string; identity: { accountId: string; projectId: string; graphId: string; snapshotId: string } } };
 export type BuildJob = { graphSession?: GraphSession; removalSnapshot?: SnapshotReference; retainedLegacyTargets?: string[]; cleanupLegacyTarget?: LegacyGraphTarget; discardWhenComplete?: boolean; sharedTransferClaim?: string; claimScopedTransfer?: boolean; graphLease?: boolean; previousSnapshot?: SnapshotReference; snapshotStaging?: boolean; id: string; kind?: 'build' | 'question' | 'investigation' | 'remove'; question?: string; graphId?: string; request?: { path: string; method: 'GET' | 'POST'; query?: string; body?: unknown }; graph: GraphDefinition; project: Project; state: 'queued' | 'running' | 'complete' | 'failed'; createdAt: string; leaseUntil?: number; claimId?: string; progress?: unknown; result?: unknown; resultKey?: string; resultParts?: number; resultExpiresAt?: number; transferGraphId?: string; previousTransfer?: { claimId: string; graphId: string }; error?: string; assignedComputer?: string; stage?: 'build' | 'transfer' | 'cleanup'; cleanupResult?: Record<string, unknown>; hosted?: { sandbox: string; command: string; statusFile: string } };
 export type BrowseJob = { id: string; kind: 'browse'; computerId: string; path?: string; state: 'queued' | 'running' | 'complete' | 'failed'; createdAt: string; leaseUntil?: number; claimId?: string; result?: unknown; resultKey?: string; error?: string };
 type ComputerJob = BuildJob | BrowseJob;
@@ -161,21 +162,61 @@ export class WorkspaceStore {
     if (enqueued !== 1) invalid('Graph is unavailable or this graph session is no longer current');
   }
   /** Atomically select one opening of a graph for a particular Workbench tab. */
-  async selectGraphSession(slotValue: unknown, generationValue: unknown, sequenceValue: unknown, graphValue: unknown, snapshotValue: unknown): Promise<void> {
+  async selectGraphSession(slotValue: unknown, generationValue: unknown, sequenceValue: unknown, graphValue: unknown, snapshotValue: unknown): Promise<GraphSession | null> {
     const slot = id(slotValue), generation = id(generationValue), graphId = id(graphValue);
     if (!Number.isSafeInteger(sequenceValue) || Number(sequenceValue) < 1 || typeof snapshotValue !== 'string' || !snapshotValue) invalid('Invalid graph session identity');
     const graph = await this.graphWithSnapshot(graphId);
     if (!graph || graph.currentSnapshot?.graphId !== snapshotValue) invalid('The selected graph snapshot has changed. Reopen the graph.');
-    const selected = await this.redis.eval<unknown[], number>(`local raw=redis.call('GET',KEYS[1]); if raw then local previous=cjson.decode(raw); local seq=tonumber(ARGV[2]); if previous.sequence>seq or (previous.sequence==seq and (previous.generation~=ARGV[1] or previous.graphId~=ARGV[3] or previous.snapshotId~=ARGV[4])) then return 0 end end; local g=redis.call('HGET',KEYS[2],ARGV[3]); if not g then return 0 end; local graph=cjson.decode(g); if graph.removing or not graph.currentSnapshot or graph.currentSnapshot.graphId~=ARGV[4] then return 0 end; redis.call('SET',KEYS[1],cjson.encode({generation=ARGV[1],sequence=tonumber(ARGV[2]),graphId=ARGV[3],snapshotId=ARGV[4]}),'EX',86400); return 1`, [this.key(`graph-session:${slot}`), this.key('graphs')], [generation, Number(sequenceValue), graphId, snapshotValue]);
-    if (selected !== 1) invalid('This graph selection is no longer current. Reopen the graph.');
+    const selected = await this.redis.eval<unknown[], string | null>(`local raw=redis.call('GET',KEYS[1]); local previous=nil; if raw then previous=cjson.decode(raw); local seq=tonumber(ARGV[2]); if previous.sequence>seq or (previous.sequence==seq and (previous.generation~=ARGV[1] or previous.graphId~=ARGV[3] or previous.snapshotId~=ARGV[4])) then return nil end end; local g=redis.call('HGET',KEYS[2],ARGV[3]); if not g then return nil end; local graph=cjson.decode(g); if graph.removing or not graph.currentSnapshot or graph.currentSnapshot.graphId~=ARGV[4] then return nil end; redis.call('SET',KEYS[1],cjson.encode({generation=ARGV[1],sequence=tonumber(ARGV[2]),graphId=ARGV[3],snapshotId=ARGV[4]}),'EX',86400); return cjson.encode({generation=previous and previous.generation or ''})`, [this.key(`graph-session:${slot}`), this.key('graphs')], [generation, Number(sequenceValue), graphId, snapshotValue]);
+    if (selected === null) invalid('This graph selection is no longer current. Reopen the graph.');
+    const prior = (typeof selected === 'string' ? JSON.parse(selected) : selected as unknown as { generation: string }).generation;
+    return prior && prior !== generation ? { slot, generation: prior } : null;
   }
 
   /** Fence the previous opening even when the next selection has no saved graph. */
-  async clearGraphSession(slotValue: unknown, generationValue: unknown, sequenceValue: unknown): Promise<void> {
+  async clearGraphSession(slotValue: unknown, generationValue: unknown, sequenceValue: unknown): Promise<GraphSession | null> {
     const slot = id(slotValue), generation = id(generationValue);
     if (!Number.isSafeInteger(sequenceValue) || Number(sequenceValue) < 1) invalid('Invalid graph session identity');
-    const changed = await this.redis.eval<unknown[], number>(`local raw=redis.call('GET',KEYS[1]); if raw then local previous=cjson.decode(raw); local seq=tonumber(ARGV[2]); if previous.sequence>seq or (previous.sequence==seq and previous.generation~=ARGV[1]) then return 0 end end; redis.call('SET',KEYS[1],cjson.encode({generation=ARGV[1],sequence=tonumber(ARGV[2])}),'EX',86400); return 1`, [this.key(`graph-session:${slot}`)], [generation, Number(sequenceValue)]);
-    if (changed !== 1) invalid('This graph selection is no longer current');
+    const changed = await this.redis.eval<unknown[], string | null>(`local raw=redis.call('GET',KEYS[1]); local previous=nil; if raw then previous=cjson.decode(raw); local seq=tonumber(ARGV[2]); if previous.sequence>seq or (previous.sequence==seq and previous.generation~=ARGV[1]) then return nil end end; redis.call('SET',KEYS[1],cjson.encode({generation=ARGV[1],sequence=tonumber(ARGV[2])}),'EX',86400); return cjson.encode({generation=previous and previous.generation or ''})`, [this.key(`graph-session:${slot}`)], [generation, Number(sequenceValue)]);
+    if (changed === null) invalid('This graph selection is no longer current');
+    const prior = (typeof changed === 'string' ? JSON.parse(changed) : changed as unknown as { generation: string }).generation;
+    return prior && prior !== generation ? { slot, generation: prior } : null;
+  }
+
+  /** Reserve a single allocation across server invocations under the active job claim. */
+  async reserveGraphSessionWorker(job: BuildJob, ownerValue: string): Promise<GraphSessionWorker> {
+    if (!job.graphSession || !job.claimId) invalid('A hosted graph session claim is required');
+    const { slot, generation } = job.graphSession, now = Date.now(), allocationId = recordId(), token = recordId(), owner = id(ownerValue);
+    const raw = await this.redis.eval<unknown[], string | null>(`local s=redis.call('GET',KEYS[1]); local j=redis.call('HGET',KEYS[2],ARGV[1]); if not s or not j then return nil end; local session=cjson.decode(s); local job=cjson.decode(j); if session.generation~=ARGV[2] or session.graphId~=job.graph.id or session.snapshotId~=job.graphId or job.state~='running' or job.claimId~=ARGV[3] then return nil end; local raw=redis.call('GET',KEYS[3]); if raw then local worker=cjson.decode(raw); if worker.state=='ready' or (worker.state=='starting' and worker.startedAt+120000>tonumber(ARGV[4])) then return raw end end; local worker={allocationId=ARGV[5],token=ARGV[6],state='starting',holder=ARGV[3],owner=ARGV[7],startedAt=tonumber(ARGV[4])}; raw=cjson.encode(worker); redis.call('SET',KEYS[3],raw,'EX',86400); return raw`, [this.key(`graph-session:${id(slot)}`), this.key('builds'), this.key(`graph-worker:${id(slot)}:${id(generation)}`)], [id(job.id), id(generation), id(job.claimId), now, allocationId, token, owner]);
+    if (!raw) invalid('Graph session or job claim is no longer active');
+    return typeof raw === 'string' ? JSON.parse(raw) as GraphSessionWorker : raw as unknown as GraphSessionWorker;
+  }
+  async publishGraphSessionWorker(job: BuildJob, worker: GraphSessionWorker): Promise<boolean> {
+    if (!job.graphSession || !job.claimId || !worker.descriptor) return false;
+    const { slot, generation } = job.graphSession;
+    return await this.redis.eval<unknown[], number>(`local s=redis.call('GET',KEYS[1]); local j=redis.call('HGET',KEYS[2],ARGV[1]); local w=redis.call('GET',KEYS[3]); if not s or not j or not w then return 0 end; local session=cjson.decode(s); local job=cjson.decode(j); local worker=cjson.decode(w); if session.generation~=ARGV[2] or session.graphId~=job.graph.id or session.snapshotId~=job.graphId or job.state~='running' or job.claimId~=ARGV[3] or worker.state~='starting' or worker.holder~=ARGV[3] or worker.owner~=ARGV[6] or worker.allocationId~=ARGV[4] then return 0 end; worker.state='ready'; worker.descriptor=cjson.decode(ARGV[5]); redis.call('SET',KEYS[3],cjson.encode(worker),'EX',86400); return 1`, [this.key(`graph-session:${id(slot)}`), this.key('builds'), this.key(`graph-worker:${id(slot)}:${id(generation)}`)], [id(job.id), id(generation), id(job.claimId), id(worker.allocationId), JSON.stringify(worker.descriptor), id(worker.owner)]) === 1;
+  }
+  async graphSessionWorker(slot: string, generation: string): Promise<GraphSessionWorker | null> {
+    return await this.redis.get<GraphSessionWorker>(this.key(`graph-worker:${id(slot)}:${id(generation)}`));
+  }
+  /** Only the matching worker capability can retire its exact allocation. */
+  async retireGraphSessionWorker(slot: string, generation: string, allocationId: string, token: string): Promise<GraphSessionWorker | null> {
+    const raw = await this.redis.eval<unknown[], string | null>(`local raw=redis.call('GET',KEYS[1]); if not raw then return nil end; local worker=cjson.decode(raw); if worker.allocationId~=ARGV[1] or worker.token~=ARGV[2] or worker.state~='ready' and worker.state~='retiring' then return nil end; worker.state='retiring'; redis.call('SET',KEYS[1],cjson.encode(worker),'EX',86400); return cjson.encode(worker)`, [this.key(`graph-worker:${id(slot)}:${id(generation)}`)], [id(allocationId), id(token)]);
+    return raw ? (typeof raw === 'string' ? JSON.parse(raw) as GraphSessionWorker : raw as unknown as GraphSessionWorker) : null;
+  }
+  async removeGraphSessionWorker(slot: string, generation: string, allocationId: string): Promise<void> {
+    await this.redis.eval<unknown[], number>(`local raw=redis.call('GET',KEYS[1]); if not raw or cjson.decode(raw).allocationId~=ARGV[1] then return 0 end; redis.call('DEL',KEYS[1]); return 1`, [this.key(`graph-worker:${id(slot)}:${id(generation)}`)], [id(allocationId)]);
+  }
+  async renewGraphSessionWorker(slot: string, generation: string, allocationId: string, token: string): Promise<GraphSessionWorker | null> {
+    const raw = await this.redis.eval<unknown[], string | null>(`local raw=redis.call('GET',KEYS[1]); if not raw then return nil end; local w=cjson.decode(raw); if w.state~='ready' or w.allocationId~=ARGV[1] or w.token~=ARGV[2] then return nil end; redis.call('EXPIRE',KEYS[1],86400); return raw`, [this.key(`graph-worker:${id(slot)}:${id(generation)}`)], [id(allocationId), id(token)]);
+    return raw ? (typeof raw === 'string' ? JSON.parse(raw) as GraphSessionWorker : raw as unknown as GraphSessionWorker) : null;
+  }
+
+  async renewGraphSessionClaims(slot: string, generation: string, jobs: Array<{ jobId: string; claimId: string }>): Promise<void> {
+    for (const item of jobs.slice(0, 100)) {
+      const until = Date.now() + 900_000;
+      await this.redis.eval<unknown[], number>(`local selected=redis.call('GET',KEYS[3]); local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not selected or not raw then return 0 end; local session=cjson.decode(selected); local job=cjson.decode(raw); if session.generation~=ARGV[3] or not job.graphSession or job.graphSession.slot~=ARGV[4] or job.graphSession.generation~=ARGV[3] or job.claimId~=ARGV[2] or job.state~='running' then return 0 end; job.leaseUntil=tonumber(ARGV[5]); redis.call('EXPIRE',KEYS[3],86400); redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(job)); redis.call('HEXPIRE',KEYS[1],86400,'FIELDS',1,ARGV[1]); redis.call('ZADD',KEYS[2],ARGV[5],ARGV[1]); return 1`, [this.key('builds'), this.key('queue:hosted'), this.key(`graph-session:${id(slot)}`)], [id(item.jobId), id(item.claimId), id(generation), id(slot), until]);
+    }
   }
 
   /** Explicitly enroll pre-existing hosted work without executing it as part of a read. */
@@ -547,6 +588,10 @@ export class WorkspaceStore {
   }
   async hostedClaimActive(jobId: string, claimId: string): Promise<boolean> {
     return await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; local job=cjson.decode(raw); if job.graphSession then local selected=redis.call('GET',ARGV[4]..job.graphSession.slot); if not selected then return 0 end; local session=cjson.decode(selected); if session.generation~=job.graphSession.generation or session.graphId~=job.graph.id or session.snapshotId~=job.graphId then return 0 end end; if job.state~='running' or job.assignedComputer~='hosted' or job.claimId~=ARGV[2] then return 0 end; if job.graphLease and redis.call('GET',ARGV[3]..job.graph.id)~=job.id then return 0 end; return 1`, [this.key('builds')], [id(jobId), id(claimId), `${this.root}:graph-lease:`, `${this.root}:graph-session:`]) === 1;
+  }
+  /** Expire a session request only if its current lease is still due. */
+  async expireHostedSessionClaim(jobId: string, claimId: string): Promise<boolean> {
+    return await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; local job=cjson.decode(raw); if not job.graphSession or job.state~='running' or job.assignedComputer~='hosted' or job.claimId~=ARGV[2] or not job.leaseUntil or tonumber(job.leaseUntil)>tonumber(ARGV[3]) then return 0 end; job.state='failed'; job.error='Hosted graph session stopped responding. Reopen the graph and try again.'; job.leaseUntil=nil; job.request=nil; job.question=nil; redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(job)); redis.call('HEXPIRE',KEYS[1],86400,'FIELDS',1,ARGV[1]); redis.call('ZREM',KEYS[2],ARGV[1]); return 1`, [this.key('builds'), this.key('queue:hosted')], [id(jobId), id(claimId), Date.now()]) === 1;
   }
   /** Publish a hosted generation while keeping its existing build claim for retirement. */
   async publishHostedBuild(jobId: string, claimId: string, value: unknown): Promise<void> {

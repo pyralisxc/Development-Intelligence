@@ -77,6 +77,23 @@ export async function stopHostedTransfer(job: BuildJob, graphId: string): Promis
   }
 }
 
+export function hostedSessionCredentials() { return access(); }
+
+/** Configuration for a read-only graph session; never mounts the account Drive writable. */
+export async function hostedSessionConfiguration(userId: string, job: BuildJob) {
+  const credentials = access(), revision = process.env.VERCEL_GIT_COMMIT_SHA?.trim();
+  if (!revision || !/^[a-f0-9]{40}$/u.test(revision)) throw new Error('The deployed DI revision is unavailable');
+  const owner = process.env.VERCEL_GIT_REPO_OWNER?.trim(), repository = process.env.VERCEL_GIT_REPO_SLUG?.trim();
+  const engine = process.env.DEVINT_HOSTED_ENGINE_REPOSITORY?.trim() || (owner && repository && /^[A-Za-z0-9_.-]+$/u.test(owner) && /^[A-Za-z0-9_.-]+$/u.test(repository) ? `https://github.com/${owner}/${repository}.git` : '');
+  if (!engine) throw new Error('The deployed DI engine repository is unavailable');
+  const url = new URL(engine);
+  if (url.protocol !== 'https:' || url.username || url.password) throw new Error('The hosted DI engine repository must use HTTPS');
+  const drive = await Drive.getOrCreate({ name: driveName(userId), ...credentials });
+  const vcpus = job.graph.hostedResources?.queryVcpus ?? 2;
+  if (!Number.isSafeInteger(vcpus) || vcpus < 1 || vcpus > 8) throw new Error('Invalid hosted sandbox capacity settings');
+  return { credentials, options: { source: { type: 'git' as const, url: url.href, revision }, runtime: 'node22' as const, timeout: 900_000, resources: { vcpus }, mounts: { '/data': drive.snapshot() } } };
+}
+
 /** Start the shared account graph job in an isolated Vercel Sandbox. */
 export async function startHostedGraphJob(userId: string, job: BuildJob, githubToken: string | null, origin: string): Promise<HostedHandle> {
   const credentials = access();

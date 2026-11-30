@@ -13,11 +13,15 @@ async function requireHostedProvider(): Promise<void> {
 
 /** Provider ownership distinguishes ending one request from ending its worker. */
 export interface HostedJobProvider {
+  supportsRetainedSessions?: boolean;
   ready(): Promise<void>;
   initial(job: BuildJob): NonNullable<BuildJob['hosted']>;
   start(userId: string, job: BuildJob, githubToken: string | null, origin: string): Promise<NonNullable<BuildJob['hosted']>>;
   read(handle: NonNullable<BuildJob['hosted']>, userId: string, job: BuildJob): ReturnType<typeof readHostedGraphJob>;
   dispose(handle: NonNullable<BuildJob['hosted']>, userId: string, job: BuildJob, reason: 'complete' | 'cancel' | 'expired' | 'start-failed'): Promise<void>;
+  sessionClose?(userId: string, session: { slot: string; generation: string }): Promise<void>;
+  sessionHeartbeat?(userId: string, notice: { slot: string; generation: string; allocationId: string; token: string; active?: Array<{ jobId: string; claimId: string }> }): Promise<void>;
+  sessionIdle?(userId: string, notice: { slot: string; generation: string; allocationId: string; token: string }): Promise<void>;
 }
 
 /** Existing one-job Sandboxes remain the default until session acceptance. */
@@ -60,6 +64,10 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
     return await store.build(job.id);
   }
   if (job.state === 'running' && job.claimId && job.leaseUntil && Date.now() >= job.leaseUntil) {
+    if (job.graphSession && provider.supportsRetainedSessions) {
+      if (await store.expireHostedSessionClaim(job.id, job.claimId) && job.hosted) await provider.dispose(job.hosted, userId, job, 'expired').catch(() => {});
+      return await store.build(job.id);
+    }
     if (job.kind === 'build' && job.stage === 'cleanup') {
       await store.requeueHostedCleanup(job.id, job.claimId);
       if (job.hosted) await provider.dispose(job.hosted, userId, job, 'expired').catch(() => {});
@@ -74,6 +82,13 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
     }
     if (job.hosted) await provider.dispose(job.hosted, userId, job, 'expired').catch(() => {});
     await store.releaseHostedBuild(job.id);
+    return await store.build(job.id);
+  }
+  if (job.state === 'running' && job.graphSession && job.claimId && !job.hosted?.command && origin && provider.supportsRetainedSessions) {
+    try {
+      const handle = await provider.start(userId, job, null, origin);
+      await store.hostedStarted(job.id, job.claimId, handle);
+    } catch { /* A later dispatcher pass can retry an interrupted allocation. */ }
     return await store.build(job.id);
   }
   if (job.state === 'running' && job.hosted?.command && job.claimId) {
@@ -97,9 +112,9 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
 }
 
 /** Bounded periodic recovery for jobs whose caller or worker disappeared. */
-export async function dispatchHostedAccounts(origin: string): Promise<{ accounts: number; failures: number }> {
+export async function dispatchHostedAccounts(origin: string, provider: HostedJobProvider = hostedJobProvider): Promise<{ accounts: number; failures: number }> {
   // Do not claim work if the scheduled request cannot reach the Sandbox provider.
-  await requireHostedProvider();
+  await provider.ready();
   const registry = new WorkspaceStore('hosted-dispatcher');
   const users = await registry.reserveHostedAccounts();
   let failures = 0;
@@ -108,7 +123,7 @@ export async function dispatchHostedAccounts(origin: string): Promise<{ accounts
     try {
       const jobs = await store.hostedJobs();
       for (const job of jobs) {
-        try { await advanceHostedJob(store, userId, job, origin, true); }
+        try { await advanceHostedJob(store, userId, job, origin, true, provider); }
         catch { failures++; }
       }
       await store.forgetIdleHostedAccount();

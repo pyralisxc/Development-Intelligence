@@ -267,6 +267,13 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
         res.writeHead(200, embedded ? { ...htmlHeaders(), 'x-frame-options': 'SAMEORIGIN' } : htmlHeaders()); res.end(page); return;
       } catch (error) { json(res, (error as any)?.status ?? 500, { error: error instanceof Error ? error.message : String(error) }); return; }
     }
+    if ((requestUrl.pathname === '/account/hosted-session-heartbeat' || requestUrl.pathname === '/account/hosted-session-idle') && req.method === 'POST') {
+      try {
+        const body = await readJson(req), callback = requestUrl.pathname.endsWith('heartbeat') ? hostedProvider.sessionHeartbeat : hostedProvider.sessionIdle;
+        if (!callback || typeof body.userId !== 'string' || !body.userId || typeof body.slot !== 'string' || typeof body.generation !== 'string' || typeof body.allocationId !== 'string' || typeof body.token !== 'string') { json(res, 403, { error: 'Invalid hosted session capability' }); return; }
+        await callback(body.userId, body); json(res, 200, { accepted: true }); return;
+      } catch { json(res, 403, { error: 'Hosted session unavailable' }); return; }
+    }
     if (requestUrl.pathname === '/account/hosted-transfer-lease' && req.method === 'POST') {
       try {
         const body = await readJson(req);
@@ -279,7 +286,7 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
     if (requestUrl.pathname === '/internal/dispatch-account-jobs' && req.method === 'POST') {
       if (!canonicalReconcileCronAuthorized(req.headers ?? {})) { json(res, 401, { error: 'Unauthorized' }); return; }
       if (process.env.DEVINT_ACCOUNT_WORKBENCH !== '1') { json(res, 200, { enabled: false }); return; }
-      try { json(res, 200, await dispatchHostedAccounts(accountOrigin(req))); }
+      try { json(res, 200, await dispatchHostedAccounts(accountOrigin(req), hostedProvider)); }
       catch (error) { json(res, 503, { error: error instanceof Error ? error.message : String(error) }); }
       return;
     }
@@ -364,8 +371,8 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
         if (body.action === 'build-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueBuild(body.graphId), accountOrigin(req), false, hostedProvider)); return; }
         if (body.action === 'ask-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueQuestion(body.graphId, body.question), accountOrigin(req), false, hostedProvider)); return; }
         if (body.action === 'discard-investigation' && identity.tokenType === 'session_token') { const discarded = await store.discardInvestigation(body.jobId); if (discarded?.assignedComputer === 'hosted' && discarded.hosted) await hostedProvider.dispose(discarded.hosted, identity.userId, discarded, 'cancel').catch(() => {}); json(res, 200, { discarded: true }); return; }
-        if (body.action === 'clear-graph-session' && identity.tokenType === 'session_token') { await store.clearGraphSession(body.slot, body.generation, body.sequence); json(res, 200, { cleared: true }); return; }
-        if (body.action === 'select-graph-session' && identity.tokenType === 'session_token') { await store.selectGraphSession(body.slot, body.generation, body.sequence, body.graphId, body.snapshotGraphId); json(res, 200, { selected: true }); return; }
+        if (body.action === 'clear-graph-session' && identity.tokenType === 'session_token') { const prior = await store.clearGraphSession(body.slot, body.generation, body.sequence); if (prior) await hostedProvider.sessionClose?.(identity.userId, prior).catch(() => {}); json(res, 200, { cleared: true }); return; }
+        if (body.action === 'select-graph-session' && identity.tokenType === 'session_token') { const prior = await store.selectGraphSession(body.slot, body.generation, body.sequence, body.graphId, body.snapshotGraphId); if (prior) await hostedProvider.sessionClose?.(identity.userId, prior).catch(() => {}); json(res, 200, { selected: true }); return; }
         if (body.action === 'investigate-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueInvestigation(body.graphId, body.request, body.snapshotGraphId, body.runOn, body.graphSession), accountOrigin(req), false, hostedProvider)); return; }
         if (body.action === 'browse-folders' && identity.tokenType === 'session_token') { json(res, 200, await store.queueBrowse(body.computerId, body.path)); return; }
         if (body.action === 'link-computer' && identity.tokenType === 'oauth_token') { json(res, 200, await store.linkComputer(body.computer)); return; }
@@ -776,7 +783,7 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
     if (!configured) return;
     let origin: string;
     try { origin = new URL(configured).origin; } catch { return; }
-    const run = () => void dispatchHostedAccounts(origin).catch(() => {});
+    const run = () => void dispatchHostedAccounts(origin, hostedProvider).catch(() => {});
     dispatchTimer = setInterval(run, 60000);
     run();
   });

@@ -1,23 +1,36 @@
 import { promises as fs } from 'node:fs';
 import { createHostedGraphSession, type HostedGraphSessionIdentity } from './hostedGraphSession.js';
 import type { BuildJob } from './workspace.js';
+import type { SessionCallback } from './hostedGraphSessionTransport.js';
 
 /** Private, filesystem-mediated worker inside one Sandbox session. */
 async function main(): Promise<void> {
-  const [identityFile, dir, dataDir, scratchDir] = process.argv.slice(2);
+  const [identityFile, dir, dataDir, scratchDir, idleOverride] = process.argv.slice(2);
   if (!identityFile || !dir || !dataDir || !scratchDir) throw new Error('Hosted session arguments are incomplete');
-  const identity = JSON.parse(await fs.readFile(identityFile, 'utf8')) as HostedGraphSessionIdentity;
+  const saved = JSON.parse(await fs.readFile(identityFile, 'utf8')) as HostedGraphSessionIdentity | { identity: HostedGraphSessionIdentity; callback?: SessionCallback };
+  const identity = 'identity' in saved ? saved.identity : saved;
+  const callback = 'identity' in saved ? saved.callback : undefined;
   await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   let ended = false;
-  const session = await createHostedGraphSession(identity, { dataDir, scratchDir, onIdle: () => { ended = true; } });
+  const session = await createHostedGraphSession(identity, { dataDir, scratchDir, onIdle: () => { ended = true; }, ...(idleOverride ? { idleMs: Number(idleOverride) } : {}) });
   const seen = new Set<string>(), cancelled = new Set<string>();
   const active = new Map<string, string>();
+  const tasks = new Set<Promise<void>>();
+  let lastHeartbeat = 0;
+  const notify = async (kind: 'heartbeat' | 'idle'): Promise<boolean> => {
+    if (!callback) return false;
+    try {
+      const response = await fetch(new URL('/account/hosted-session-' + kind, callback.origin), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ userId: identity.accountId, ...callback, active: [...active.entries()].map(([jobId, key]) => ({ jobId, claimId: key.slice(33) })) }) });
+      return response.ok;
+    } catch { return false; }
+  };
   const status = async (key: string, value: unknown) => {
     const path = `${dir}/${key}.status.json`, temp = `${path}.${process.pid}.tmp`;
     await fs.writeFile(temp, JSON.stringify(value), { mode: 0o600 });
     await fs.rename(temp, path);
   };
   while (!ended) {
+    if (session.isBusy() && Date.now() - lastHeartbeat >= 20_000) { lastHeartbeat = Date.now(); void notify('heartbeat'); }
     for (const name of await fs.readdir(dir)) {
       if (name === 'close.json') { await fs.rm(`${dir}/${name}`, { force: true }); session.close(identity.accountId); continue; }
       const match = /^([a-f0-9]{32})-([a-f0-9]{32})\.(request|cancel)\.json$/u.exec(name);
@@ -33,15 +46,18 @@ async function main(): Promise<void> {
       if (cancelled.has(key)) { await status(key, { state: 'failed', error: 'Investigation cancelled' }); continue; }
       active.set(input.job.id, key);
       await status(key, { state: 'running', progress: { stage: 'starting' } });
-      void session.submit(identity.accountId, input.job).then(
+      const task = session.submit(identity.accountId, input.job).then(
         result => status(key, { state: 'complete', result }),
         error => status(key, { state: 'failed', error: error instanceof Error ? error.message : String(error) }),
       ).then(async () => {
         await fetch(new URL('/account/hosted-finish', input.callback.origin), { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5000), headers: { 'content-type': 'application/json' }, body: JSON.stringify({ userId: identity.accountId, jobId: input.job.id, claimId: input.job.claimId }) }).catch(() => {});
       }).catch(() => {}).finally(() => { if (active.get(input.job.id) === key) active.delete(input.job.id); });
+      tasks.add(task); void task.finally(() => tasks.delete(task));
     }
     await new Promise(resolve => setTimeout(resolve, 250));
   }
+  await Promise.allSettled([...tasks]);
+  if (callback) for (let attempt = 0; attempt < 3; attempt++) { if (await notify('idle')) break; await new Promise(resolve => setTimeout(resolve, 1000)); }
 }
 
 void main().catch(error => { console.error(error instanceof Error ? error.message : String(error)); process.exitCode = 1; });
