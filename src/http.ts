@@ -24,6 +24,7 @@ import { withVercelRequestContext } from './vercelRequestContext.js';
 import { accountOrigin, authenticateAccount } from './accounts/clerk.js';
 import { WorkspaceStore } from './accounts/workspace.js';
 import { advanceHostedJob, dispatchHostedAccounts, hostedJobProvider, type HostedJobProvider } from './accounts/hostedQueue.js';
+import { retainedHostedJobProvider } from './accounts/hostedRetainedProvider.js';
 import { hostedTransferStatus, startHostedTransfer, stopHostedTransfer } from './accounts/hosted.js';
 import { renderAccountWorkbench } from './accounts/view.js';
 import { renderLanding, renderRoadmap, renderRequestAccess, renderAbout } from './landing/view.js';
@@ -187,7 +188,10 @@ export function canonicalReconcileCronAuthorized(headers: Record<string, unknown
 }
 
 export function createDevelopmentIntelligenceServer(options: { hostedProvider?: HostedJobProvider } = {}) {
-  const hostedProvider = options.hostedProvider ?? hostedJobProvider;
+  // Trial the retained worker on the shared Preview branch only. Production
+  // retains the established provider until hosted acceptance is complete.
+  const previewSessionTrial = process.env.VERCEL === '1' && process.env.VERCEL_ENV === 'preview' && process.env.VERCEL_GIT_COMMIT_REF === 'preview';
+  const hostedProvider = options.hostedProvider ?? (previewSessionTrial ? retainedHostedJobProvider() : hostedJobProvider);
   const server = http.createServer((req: any, res: any) => { void withVercelRequestContext(req.headers ?? {}, async () => {
     if (!validateHost(req, res)) return;
     const requestUrl = new URL(req.url ?? '/', 'http://development-intelligence.local');
