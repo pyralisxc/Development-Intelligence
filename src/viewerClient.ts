@@ -2137,20 +2137,23 @@ if (viewerElement('question-dock')) {
     if (viewerConfig.shellOnly && event.data?.type === 'di-open-graph-document') {
       const { graphId, name, built, snapshotGraphId, summary, destination } = event.data;
       if (typeof graphId !== 'string' || typeof name !== 'string') return;
-      const id = graphPanelId(graphId), current = dockApi.getPanel(id);
-      if (current && documentKinds.get(id) === Boolean(built)) {
+      const id = 'pane:graph', current = dockApi.getPanel(id);
+      if (current && primaryGraphId === graphId && documentKinds.get(id) === Boolean(built)) {
         if (documentSnapshots.get(id) !== (snapshotGraphId || null)) changedSnapshots.add(id); else changedSnapshots.delete(id);
         current.api.setTitle(name); current.api.setActive(); synchronizeGraph(id); return;
       }
-      if (current && graphIdForPanel(id)) {
+      if (primaryGraphId) {
+        const previousGraphId = primaryGraphId;
         if (lastGraphPanelId === id) clearSharedPanes();
         for (const kind of ['files', 'inspector', 'questions'] as const) {
-          const key = 'pane:' + graphId + ':' + kind;
+          const key = 'pane:' + previousGraphId + ':' + kind;
           sharedPanes.get(key)?.remove(); sharedPanes.delete(key); sharedPaneStyles.delete(key);
         }
-        if (id === 'pane:graph') { disposePrimaryGraph?.(); disposePrimaryGraph = undefined; primaryGraphId = null; showEmptyGraph(); current.api.setTitle('Graph'); } else current.api.close();
+        disposePrimaryGraph?.(); disposePrimaryGraph = undefined; primaryGraphId = null;
+        documentKinds.delete(id); documentSnapshots.delete(id); changedSnapshots.delete(id);
+        showEmptyGraph(); current?.api.setTitle('Graph');
       }
-      const primary = dockApi.getPanel('pane:graph');
+      const primary = dockApi.getPanel('pane:graph') ?? ensureEmptyGraph();
       if (primary && !primaryGraphId) {
         primaryGraphId = graphId; documentKinds.set(primary.id, Boolean(built)); documentSnapshots.set(primary.id, typeof snapshotGraphId === 'string' ? snapshotGraphId : null);
         disposePrimaryGraph?.(); emptyGraph.style.padding = '0';
@@ -2158,11 +2161,7 @@ if (viewerElement('question-dock')) {
         else { emptyGraph.replaceChildren(makeSetupView(graphId, name, summary, destination)); disposePrimaryGraph = undefined; }
         primary.api.setTitle(name); primary.api.setActive(); synchronizeGraph(primary.id); return;
       }
-      const anchor = dockApi.getPanel('pane:graph') ?? dockApi.panels.find(item => item.id.startsWith('document:')) ?? dockApi.getPanel('home');
-      const panel = dockApi.addPanel({ id, component: built ? 'graph-document' : 'graph-setup-document', title: name, renderer: 'always', params: { graphId, name, summary, destination }, ...(anchor ? { position: { referencePanel: anchor.id, direction: 'within' } } : {}) });
-      documentKinds.set(id, Boolean(built)); documentSnapshots.set(id, typeof snapshotGraphId === 'string' ? snapshotGraphId : null);
-      restorePlacement(id);
-      panel.api.setActive(); return;
+      return;
     }
     if (event.data?.type === 'di-open-panel') { if (panes[event.data.id] && (!viewerConfig.shellOnly || ['home', 'graphs', 'activity', 'setup'].includes(event.data.id))) { addPanel(event.data.id); if (event.data.id === 'setup') dockApi.getPanel('setup')?.api.setTitle(panes.setup?.dataset.title || 'Graph'); } return; }
     if (event.data?.type !== 'di-layout') return;
