@@ -19,6 +19,7 @@ async function main(): Promise<void> {
   };
   while (!ended) {
     for (const name of await fs.readdir(dir)) {
+      if (name === 'close.json') { await fs.rm(`${dir}/${name}`, { force: true }); session.close(identity.accountId); continue; }
       const match = /^([a-f0-9]{32})-([a-f0-9]{32})\.(request|cancel)\.json$/u.exec(name);
       if (!match) continue;
       const key = `${match[1]}-${match[2]}`;

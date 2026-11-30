@@ -44,6 +44,16 @@ type Projection = { project: string; graphId?: string; revision?: string | null;
 const config = window.__DEVINT_VIEWER__;
 if (!config?.project) throw new Error('Development Intelligence Workbench is missing project context');
 const viewerConfig = config;
+const sessionParameters = new URLSearchParams(window.location.search);
+const documentGraphSession = sessionParameters.has('sessionSlot') && sessionParameters.has('sessionGeneration') ? { slot: sessionParameters.get('sessionSlot')!, generation: sessionParameters.get('sessionGeneration')! } : undefined;
+const newWorkbenchSessionId = () => Array.from(crypto.getRandomValues(new Uint8Array(16)), value => value.toString(16).padStart(2, '0')).join('');
+const workbenchSessionSlot = newWorkbenchSessionId();
+let workbenchSessionSequence = 0;
+function clearWorkbenchGraphSession(): void {
+  if (!viewerConfig.shellOnly) return;
+  const generation = newWorkbenchSessionId(), sequence = ++workbenchSessionSequence;
+  void fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, keepalive: true, body: JSON.stringify({ action: 'clear-graph-session', slot: workbenchSessionSlot, generation, sequence }) }).catch(() => {});
+}
 
 function savedPositiveSetting(name: string, fallback: number): number {
   try {
@@ -281,6 +291,7 @@ async function postJson(path: string, body: Record<string, unknown>, progress?: 
   return await response.json();
 }
 
+if (viewerConfig.shellOnly) window.addEventListener('pagehide', event => { if (!event.persisted) clearWorkbenchGraphSession(); });
 const pendingInvestigations = new Set<string>();
 window.addEventListener('pagehide', () => {
   for (const jobId of pendingInvestigations) navigator.sendBeacon('/account/workspace', new Blob([JSON.stringify({ action: 'discard-investigation', jobId })], { type: 'application/json' }));
@@ -294,7 +305,7 @@ async function discardInvestigation(jobId: string): Promise<void> {
 async function accountInvestigation(request: Record<string, unknown>, progress?: ProgressReporter, runOn?: string, sourceContext?: { accountGraphId: string; snapshotGraphId: string }): Promise<any> {
   progress?.('Starting request for the saved snapshot…');
   let created: Response;
-  try { created = await fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'investigate-graph', graphId: sourceContext?.accountGraphId ?? viewerConfig.accountGraphId, snapshotGraphId: sourceContext?.snapshotGraphId ?? viewerConfig.graphId, request, ...(runOn ? { runOn } : {}) }) }); }
+  try { created = await fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'investigate-graph', graphId: sourceContext?.accountGraphId ?? viewerConfig.accountGraphId, snapshotGraphId: sourceContext?.snapshotGraphId ?? viewerConfig.graphId, request, ...(!sourceContext && documentGraphSession ? { graphSession: documentGraphSession } : {}), ...(runOn ? { runOn } : {}) }) }); }
   catch { throw new Error('Could not confirm whether the request started. It may still be running; try again only if needed.'); }
   if (created.status === 401) { window.location.assign('/account'); throw new Error('Sign in to continue'); }
   let job: any;
@@ -1772,7 +1783,7 @@ if (viewerElement('question-dock')) {
     if (activate) panel.api.setActive();
     return panel;
   };
-  const makeGraphView = (graphId: string, name: string, panelId: string) => {
+  const makeGraphView = (graphId: string, name: string, panelId: string, snapshotId?: string) => {
     const element = document.createElement('section'); element.style.cssText = 'height:100%;width:100%;min-height:0;background:#090f18';
     const status = document.createElement('div'); status.className = 'di-graph-loading'; status.setAttribute('role', 'status');
     status.style.cssText = 'padding:20px;color:#a8b8ca;font:13px/1.5 system-ui,sans-serif';
@@ -1780,7 +1791,16 @@ if (viewerElement('question-dock')) {
     frame.style.cssText = 'border:0;width:100%;height:100%;display:block;background:#090f18'; frame.dataset.documentPanel = panelId; frame.title = 'Graph ' + name;
     element.append(status, frame);
     const url = '/account/graph?embedded=1&document=1&id=' + encodeURIComponent(graphId);
-    const open = () => { status.hidden = false; status.textContent = 'Opening ' + name + '…'; frame.hidden = true; frame.src = url; };
+    const open = () => {
+      status.hidden = false; status.textContent = 'Opening ' + name + '…'; frame.hidden = true;
+      if (!snapshotId) { frame.src = url; return; }
+      const generation = newWorkbenchSessionId(), sequence = ++workbenchSessionSequence;
+      void fetch('/account/workspace', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ action: 'select-graph-session', slot: workbenchSessionSlot, generation, sequence, graphId, snapshotGraphId: snapshotId }) }).then(async response => {
+        if (!response.ok) throw new Error('Could not select this saved graph');
+        if (sequence !== workbenchSessionSequence) return;
+        frame.src = url + '&sessionSlot=' + encodeURIComponent(workbenchSessionSlot) + '&sessionGeneration=' + encodeURIComponent(generation);
+      }).catch(() => { if (sequence === workbenchSessionSequence) { status.textContent = 'Could not open this graph. '; const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry'; retry.onclick = open; status.append(retry); } });
+    };
     frame.addEventListener('load', () => {
       try {
         if (frame.contentWindow?.location.pathname !== '/account/graph') return;
@@ -2118,6 +2138,7 @@ if (viewerElement('question-dock')) {
     }
     if (event.source !== parent) return;
     if (viewerConfig.shellOnly && event.data?.type === 'di-clear-project') {
+      clearWorkbenchGraphSession();
       lastGraphPanelId = ''; if (contextStatus) contextStatus.textContent = 'No graph selected'; clearSharedPanes();
       if (primaryGraphId) {
         for (const kind of ['files', 'inspector', 'questions'] as const) {
@@ -2132,7 +2153,7 @@ if (viewerElement('question-dock')) {
       addPanel('graphs'); return;
     }
     if (viewerConfig.shellOnly && event.data?.type === 'di-close-graph-document' && typeof event.data.graphId === 'string') {
-      dockApi.getPanel(graphPanelId(event.data.graphId))?.api.close(); return;
+      clearWorkbenchGraphSession(); dockApi.getPanel(graphPanelId(event.data.graphId))?.api.close(); return;
     }
     if (viewerConfig.shellOnly && event.data?.type === 'di-open-graph-document') {
       const { graphId, name, built, snapshotGraphId, summary, destination } = event.data;
@@ -2143,6 +2164,7 @@ if (viewerElement('question-dock')) {
         current.api.setTitle(name); current.api.setActive(); synchronizeGraph(id); return;
       }
       if (primaryGraphId) {
+        clearWorkbenchGraphSession();
         const previousGraphId = primaryGraphId;
         if (lastGraphPanelId === id) clearSharedPanes();
         for (const kind of ['files', 'inspector', 'questions'] as const) {
@@ -2157,7 +2179,7 @@ if (viewerElement('question-dock')) {
       if (primary && !primaryGraphId) {
         primaryGraphId = graphId; documentKinds.set(primary.id, Boolean(built)); documentSnapshots.set(primary.id, typeof snapshotGraphId === 'string' ? snapshotGraphId : null);
         disposePrimaryGraph?.(); emptyGraph.style.padding = '0';
-        if (built) { const view = makeGraphView(graphId, name, primary.id); emptyGraph.replaceChildren(view.element); disposePrimaryGraph = view.dispose; view.open(); }
+        if (built) { const view = makeGraphView(graphId, name, primary.id, typeof snapshotGraphId === 'string' ? snapshotGraphId : undefined); emptyGraph.replaceChildren(view.element); disposePrimaryGraph = view.dispose; view.open(); }
         else { emptyGraph.replaceChildren(makeSetupView(graphId, name, summary, destination)); disposePrimaryGraph = undefined; }
         primary.api.setTitle(name); primary.api.setActive(); synchronizeGraph(primary.id); return;
       }

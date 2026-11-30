@@ -14,6 +14,10 @@ function requestKey(identity: HostedGraphSessionIdentity, job: BuildJob): string
   return `${job.id}-${job.claimId}`;
 }
 const dir = '/tmp/di-graph-session';
+function sandboxName(accountId: string, allocationId: string): string {
+  if (!accountId || !/^[a-f0-9]{32}$/u.test(allocationId)) throw new Error('Invalid graph session allocation');
+  return `di-session-${createHash('sha256').update(JSON.stringify([accountId, allocationId])).digest('hex').slice(0, 32)}`;
+}
 
 /** A separate invocation can reconnect to the exact Sandbox named by its owner. */
 export class HostedGraphSessionTransport {
@@ -21,7 +25,7 @@ export class HostedGraphSessionTransport {
 
   async create(identity: HostedGraphSessionIdentity, allocationId: string, options: SandboxCreateOptions): Promise<HostedSessionDescriptor> {
     if (!identity.accountId || !identity.projectId || !identity.graphId || !identity.snapshotId || !/^[a-f0-9]{32}$/u.test(allocationId)) throw new Error('Invalid graph session allocation');
-    const name = `di-session-${createHash('sha256').update(JSON.stringify([identity.accountId, allocationId])).digest('hex').slice(0, 32)}`;
+    const name = sandboxName(identity.accountId, allocationId);
     const sandbox = await this.sdk.create({ ...options, ...this.credentials, name, persistent: false });
     try {
       await sandbox.mkDir(dir);
@@ -44,6 +48,13 @@ export class HostedGraphSessionTransport {
     const key = requestKey(session.identity, job);
     const sandbox = await this.sdk.get({ name: session.name, ...this.credentials });
     await sandbox.writeFiles([{ path: `${dir}/${key}.cancel.json`, content: '{}', mode: 0o600 }]);
+  }
+
+  /** Ask this exact allocation to drain; it never stops a different allocation. */
+  async requestClose(session: HostedSessionDescriptor, allocationId: string): Promise<void> {
+    if (session.name !== sandboxName(session.identity.accountId, allocationId)) throw new Error('Graph session allocation no longer matches');
+    const sandbox = await this.sdk.get({ name: session.name, ...this.credentials });
+    await sandbox.writeFiles([{ path: `${dir}/close.json`, content: '{}', mode: 0o600 }]);
   }
 
   async read(session: HostedSessionDescriptor, job: BuildJob): Promise<unknown> {

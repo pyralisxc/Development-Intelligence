@@ -54,6 +54,11 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
       return await store.build(job.id);
     }
   }
+  if (job.state === 'running' && job.claimId && job.graphSession && !await store.hostedClaimActive(job.id, job.claimId)) {
+    const discarded = await store.discardInvestigation(job.id, job.claimId);
+    if (discarded?.hosted) await provider.dispose(discarded.hosted, userId, discarded, 'cancel').catch(() => {});
+    return await store.build(job.id);
+  }
   if (job.state === 'running' && job.claimId && job.leaseUntil && Date.now() >= job.leaseUntil) {
     if (job.kind === 'build' && job.stage === 'cleanup') {
       await store.requeueHostedCleanup(job.id, job.claimId);
