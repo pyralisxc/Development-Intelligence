@@ -100,6 +100,8 @@ let graphRelationshipFilter = '';
 type GraphPositions = Record<string, { x: number; y: number }>;
 type GraphContext = { subject: string; query: string; investigation: boolean; direction: string; lens: GraphLens; kind: string; relationship: string; status: string; limit: number; depth: number; focus?: string; selectedNodes?: string[]; selectedEdges?: string[]; camera?: { x: number; y: number; ratio: number; angle: number }; projection?: Projection; positions?: GraphPositions; bounds?: { x: [number, number]; y: [number, number] } };
 const graphHistory: GraphContext[] = [];
+let visibleGraphProjection: Projection | null = null;
+let suspendedGraph: { projection: Projection; positions: GraphPositions; camera: NonNullable<GraphContext['camera']>; bounds: NonNullable<GraphContext['bounds']>; intent: number; investigation: unknown } | null = null;
 type LayoutSupervisor = { start(): void; kill(): void };
 const ForceLayout = FA2Layout as unknown as new (graph: MultiGraph, options: { settings: { barnesHutOptimize: boolean; scalingRatio: number; gravity: number; slowDown: number; linLogMode: boolean; strongGravityMode: boolean } }) => LayoutSupervisor;
 let layoutSupervisor: LayoutSupervisor | null = null;
@@ -635,7 +637,11 @@ async function renderExploreResult(epoch: number): Promise<void> {
     root.innerHTML = `<div class="table-wrap"><table class="table"><thead><tr><th>Name</th><th>Kind</th><th>Layer</th><th>Source</th></tr></thead><tbody>${nodes.map((node: any) => `<tr class="row-button" data-node="${esc(node.id)}"><td>${esc(node.name ?? node.id)}</td><td>${esc(node.kind)}</td><td>${esc(node.layer ?? 'structural')}</td><td>${esc(node.locator ?? '')}</td></tr>`).join('')}</tbody></table></div>`; wireNodeButtons(root); return;
   }
   if (exploreMode === 'raw') { root.innerHTML = `<pre class="raw">${esc(JSON.stringify(lastExplore, null, 2))}</pre>`; return; }
-  await renderGraph(root, epoch);
+  const saved = suspendedGraph;
+  suspendedGraph = null;
+  if (saved && saved.intent === graphIntentSequence && saved.investigation === (investigationVisible ? activeInvestigation : false)) {
+    await renderGraph(root, epoch, saved.camera, { projection: saved.projection, positions: saved.positions, bounds: saved.bounds, ...(graphSelected ? { focus: graphSelected } : {}) });
+  } else await renderGraph(root, epoch);
 }
 
 function hash(value: string): number { let output = 2166136261; for (let i = 0; i < value.length; i += 1) output = Math.imul(output ^ value.charCodeAt(i), 16777619); return output >>> 0; }
@@ -669,6 +675,7 @@ async function renderGraph(root: HTMLElement, epoch: number, restoreCamera?: Gra
     return;
   }
   if (!current()) return;
+  visibleGraphProjection = allProjection;
   if (supplied?.focus) graphSelected = supplied.focus;
   update('');
   stopGraphLayout();
@@ -1043,7 +1050,7 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
   }
   if (prefill) queryDraft = prefill;
   prefill = queryDraft;
-  queryPanel.innerHTML = `<div class="card"><h3>Ask / query</h3><div class="query-box"><textarea id="query-text" aria-label="Question about the selected graph" placeholder="Ask about this graph…">${esc(prefill)}</textarea><select id="query-source" hidden aria-label="Question source"><option value="">Development Intelligence</option></select>${viewerConfig.accountGraphId && viewerConfig.runOptions?.length ? `<label>Run on <select id="query-run-on" aria-label="Run question on">${viewerConfig.runOptions.map(option => `<option value="${esc(option.id)}">${esc(option.label)}</option>`).join('')}</select></label>` : ''}<button class="primary" id="run-query">Run</button></div><details><summary>Refine graph selection</summary><div class="query-box"><input id="query-scope" aria-label="Scope" placeholder="File, directory or graph ID"><input id="query-node-kinds" aria-label="Node kinds" placeholder="Node kinds, comma-separated"><input id="query-edge-kinds" aria-label="Relationship kinds" placeholder="Relationship kinds, comma-separated"><select id="query-direction" aria-label="Relationship direction"><option value="">From the question</option><option value="both">Both directions</option><option value="outbound">Outbound</option><option value="inbound">Inbound</option></select><input id="query-comparison-ids" aria-label="Comparison IDs" placeholder="Comparison graph IDs, comma-separated"><input id="query-comparison-scope" aria-label="Comparison scope" placeholder="Comparison file or directory"><input id="query-comparison-kinds" aria-label="Comparison node kinds" placeholder="Comparison node kinds, comma-separated"><input id="query-condition" aria-label="Condition contains" placeholder="Condition contains"><select id="query-condition-truth" aria-label="Condition truth"><option value="">Either condition value</option><option value="true">Condition true</option><option value="false">Condition false</option></select><input id="query-effect-kinds" aria-label="Effect kinds" placeholder="Effect kinds, comma-separated"><input id="query-depth" aria-label="Relationship depth" type="number" min="1" value="1"><label>Investigation passes <input id="query-max-passes" aria-label="Maximum investigation passes" type="number" min="1" value="${queryMaxPasses}"></label><input id="query-limit" aria-label="Results per page" type="number" min="1" value="${queryPageSize}"></div></details><p class="muted"><span id="query-active-scope" role="status">Scope: entire selected graph</span> <button type="button" id="query-clear-scope" hidden>Clear scope</button></p><p class="muted">Answers use the selected saved graph and its source state.</p></div><button type="button" id="load-query-sources">Choose a technical source</button><div id="query-source-status" role="status" class="muted"></div><div id="query-progress" role="status" aria-live="polite" class="muted"></div><div id="query-result" class="query-result" aria-live="polite"></div>`;
+  queryPanel.innerHTML = `<div class="card"><h3>Ask / query</h3><div class="query-box"><textarea id="query-text" aria-label="Question about the selected graph" placeholder="Ask about this graph…">${esc(prefill)}</textarea><select id="query-source" hidden aria-label="Question source"><option value="">Development Intelligence</option></select>${viewerConfig.accountGraphId && viewerConfig.runOptions?.length ? `<label>Run on <select id="query-run-on" aria-label="Run question on">${viewerConfig.runOptions.map(option => `<option value="${esc(option.id)}">${esc(option.label)}</option>`).join('')}</select></label>` : ''}<button class="primary" id="run-query">Run</button></div><label><input type="checkbox" id="query-diagnostics"> Show timing for this run</label><p class="muted">Timings stay in this tab and exclude question and source text.</p><details id="query-diagnostics-panel" hidden><summary>Run timing</summary><pre id="query-diagnostics-output"></pre></details><details><summary>Refine graph selection</summary><div class="query-box"><input id="query-scope" aria-label="Scope" placeholder="File, directory or graph ID"><input id="query-node-kinds" aria-label="Node kinds" placeholder="Node kinds, comma-separated"><input id="query-edge-kinds" aria-label="Relationship kinds" placeholder="Relationship kinds, comma-separated"><select id="query-direction" aria-label="Relationship direction"><option value="">From the question</option><option value="both">Both directions</option><option value="outbound">Outbound</option><option value="inbound">Inbound</option></select><input id="query-comparison-ids" aria-label="Comparison IDs" placeholder="Comparison graph IDs, comma-separated"><input id="query-comparison-scope" aria-label="Comparison scope" placeholder="Comparison file or directory"><input id="query-comparison-kinds" aria-label="Comparison node kinds" placeholder="Comparison node kinds, comma-separated"><input id="query-condition" aria-label="Condition contains" placeholder="Condition contains"><select id="query-condition-truth" aria-label="Condition truth"><option value="">Either condition value</option><option value="true">Condition true</option><option value="false">Condition false</option></select><input id="query-effect-kinds" aria-label="Effect kinds" placeholder="Effect kinds, comma-separated"><input id="query-depth" aria-label="Relationship depth" type="number" min="1" value="1"><label>Investigation passes <input id="query-max-passes" aria-label="Maximum investigation passes" type="number" min="1" value="${queryMaxPasses}"></label><input id="query-limit" aria-label="Results per page" type="number" min="1" value="${queryPageSize}"></div></details><p class="muted"><span id="query-active-scope" role="status">Scope: entire selected graph</span> <button type="button" id="query-clear-scope" hidden>Clear scope</button></p><p class="muted">Answers use the selected saved graph and its source state.</p></div><button type="button" id="load-query-sources">Choose a technical source</button><div id="query-source-status" role="status" class="muted"></div><div id="query-progress" role="status" aria-live="polite" class="muted"></div><div id="query-result" class="query-result" aria-live="polite"></div>`;
   queryPanelReady = true;
   queryPanel.querySelector<HTMLInputElement>('#query-scope')?.addEventListener('input', event => { delete (event.currentTarget as HTMLInputElement).dataset.displayName; updateQuestionScope(); });
   queryPanel.querySelector<HTMLButtonElement>('#query-clear-scope')?.addEventListener('click', () => { const scope = queryPanel.querySelector<HTMLInputElement>('#query-scope'); if (scope) { scope.value = ''; delete scope.dataset.displayName; } updateQuestionScope(); });
@@ -1074,11 +1081,26 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
     const target = viewerElement('query-result') as HTMLElement;
     const status = viewerElement('query-progress') as HTMLElement;
     const sequence = ++querySequence;
+    const diagnosticEnabled = queryPanel.querySelector<HTMLInputElement>('#query-diagnostics')?.checked === true;
+    const diagnosticPanel = queryPanel.querySelector<HTMLDetailsElement>('#query-diagnostics-panel')!;
+    const diagnosticOutput = queryPanel.querySelector<HTMLElement>('#query-diagnostics-output')!;
+    const startedAt = performance.now();
+    const events: string[] = [];
+    let lastStage = '';
+    diagnosticPanel.hidden = !diagnosticEnabled;
+    diagnosticPanel.open = diagnosticEnabled;
+    diagnosticOutput.textContent = '';
+    const recordStage = (stage: string) => {
+      if (!diagnosticEnabled || !stage || stage === lastStage) return;
+      lastStage = stage;
+      events.push(`${((performance.now() - startedAt) / 1000).toFixed(2)}s · ${stage}`);
+      diagnosticOutput.textContent = events.join('\n');
+    };
     const graphIntent = graphIntentSequence;
     const hasPreviousAnswer = target.hasChildNodes();
     const runButton = viewerElement('run-query') as HTMLButtonElement;
     runButton.disabled = true;
-    const update = (message: string) => { if (sequence === querySequence) status.textContent = message ? `Question “${text}”: ${message}${hasPreviousAnswer ? ' Previous answer remains visible.' : ''}` : ''; };
+    const update = (message: string) => { if (sequence === querySequence) { recordStage(message); status.textContent = message ? `Question “${text}”: ${message}${hasPreviousAnswer ? ' Previous answer remains visible.' : ''}` : ''; } };
     update('Running question…');
     try {
       const scope = (viewerElement('query-scope') as HTMLInputElement).value.trim();
@@ -1103,6 +1125,7 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
         ...(scope ? { scope } : {}), ...(nodeKinds.length ? { nodeKinds } : {}),
         ...(relationshipKinds.length ? { relationshipKinds } : {}), ...(comparisonIds.length ? { comparisonIds } : {}), ...(comparisonScope ? { comparisonScope } : {}), ...(comparisonKinds.length ? { comparisonKinds } : {}), ...(conditionContains ? { conditionContains } : {}), ...(conditionValue ? { conditionTruth: conditionValue === 'true' } : {}), ...(effectKinds.length ? { effectKinds } : {}), ...(sourceId ? { sourceId } : {}) }, update, queryPanel.querySelector<HTMLSelectElement>('#query-run-on')?.value);
       if (sequence !== querySequence) return;
+      recordStage('Result received');
       update('');
       const page = result.result?.page;
       const followResult = graphIntent === graphIntentSequence;
@@ -1176,6 +1199,7 @@ async function renderQuery(epoch: number, prefill = '', host: HTMLElement = cont
       if (followResult && result.intent === 'inspect' && result.result?.entity) { selectedInspection = result.result; inspectorTab = 'summary'; renderInspector(); }
     } catch (error) {
       if (sequence !== querySequence) return;
+      recordStage('Request failed');
       status.textContent = `Question unavailable: ${error instanceof Error ? error.message : String(error)} `;
       const retry = document.createElement('button'); retry.type = 'button'; retry.textContent = 'Retry question';
       retry.onclick = () => void run(offset); status.append(retry);
@@ -1494,6 +1518,11 @@ async function renderLocal(epoch: number): Promise<void> {
 }
 
 async function activateSection(next: Section, queryPrefill = ''): Promise<void> {
+  if (section === 'explore' && next !== 'explore' && exploreMode === 'graph' && renderer && visibleGraphProjection) {
+    const positions: GraphPositions = {};
+    renderer.getGraph().forEachNode((id, attributes) => { positions[id] = { x: attributes.x, y: attributes.y }; });
+    suspendedGraph = { projection: visibleGraphProjection, positions, camera: renderer.getCamera().getState(), bounds: renderer.getCustomBBox() ?? renderer.getBBox(), intent: graphIntentSequence, investigation: investigationVisible ? activeInvestigation : false };
+  }
   if (viewerConfig.graphDocument && (section === 'changes' || section === 'parity') && content.hasChildNodes()) {
     const head = document.createDocumentFragment(), body = document.createDocumentFragment();
     head.append(...Array.from(sectionHead.childNodes)); body.append(...Array.from(content.childNodes));
