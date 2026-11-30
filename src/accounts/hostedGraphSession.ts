@@ -47,6 +47,18 @@ export class HostedGraphSession {
     if (accountId !== this.identity.accountId || job.project.id !== this.identity.projectId || job.graph.id !== this.identity.graphId || job.graphId !== this.identity.snapshotId || (job.kind !== 'question' && job.kind !== 'investigation')) {
       return Promise.reject(new Error('Request does not belong to this hosted graph session'));
     }
+    if (job.kind === 'investigation') {
+      const request = job.request;
+      const allowed = new Set(['/workbench/data', '/workbench/source', '/workbench/query', '/workbench/parity', '/graph/data']);
+      if (!request || !allowed.has(request.path)) return Promise.reject(new Error('Unsupported graph session request'));
+      const query = new URLSearchParams(request.query ?? '');
+      const body = request.body && typeof request.body === 'object' && !Array.isArray(request.body) ? request.body as Record<string, unknown> : {};
+      if (query.getAll('graphId').some(id => id !== this.identity.snapshotId) || (body.graphId !== undefined && body.graphId !== this.identity.snapshotId)) {
+        return Promise.reject(new Error('Request snapshot does not match this hosted graph session'));
+      }
+      const comparison = request.path === '/workbench/data' && ['changes', 'interaction-parity'].includes(query.get('action') ?? '');
+      if (!comparison && (query.has('ref') || body.ref !== undefined)) return Promise.reject(new Error('Request must use this hosted graph session snapshot'));
+    }
     if (this.entries.has(job.id)) return Promise.reject(new Error('Request is already running in this graph session'));
     clearTimeout(this.timer); this.timer = undefined;
     const result = new Promise<unknown>((resolve, reject) => {
