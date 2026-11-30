@@ -11,26 +11,44 @@ async function requireHostedProvider(): Promise<void> {
   await Sandbox.list({ token, ...identity, limit: 1 });
 }
 
+/** Provider ownership distinguishes ending one request from ending its worker. */
+export interface HostedJobProvider {
+  ready(): Promise<void>;
+  initial(job: BuildJob): NonNullable<BuildJob['hosted']>;
+  start(userId: string, job: BuildJob, githubToken: string | null, origin: string): Promise<NonNullable<BuildJob['hosted']>>;
+  read(handle: NonNullable<BuildJob['hosted']>, userId: string, job: BuildJob): ReturnType<typeof readHostedGraphJob>;
+  dispose(handle: NonNullable<BuildJob['hosted']>, userId: string, job: BuildJob, reason: 'complete' | 'cancel' | 'expired' | 'start-failed'): Promise<void>;
+}
+
+/** Existing one-job Sandboxes remain the default until session acceptance. */
+export const hostedJobProvider: HostedJobProvider = {
+  ready: requireHostedProvider,
+  initial: job => initialHostedHandle(job.id),
+  start: startHostedGraphJob,
+  read: handle => readHostedGraphJob(handle),
+  dispose: async handle => await stopHostedGraphJob(handle),
+};
+
 /** Advance an explicitly requested hosted job from the execution owner or its callback. */
-export async function advanceHostedJob(store: WorkspaceStore, userId: string, input: BuildJob | BrowseJob | null, origin?: string, providerReady = false): Promise<BuildJob | BrowseJob | null> {
+export async function advanceHostedJob(store: WorkspaceStore, userId: string, input: BuildJob | BrowseJob | null, origin?: string, providerReady = false, provider: HostedJobProvider = hostedJobProvider): Promise<BuildJob | BrowseJob | null> {
   if (!input || input.kind === 'browse' || input.assignedComputer !== 'hosted') return input;
   let job = input;
   if (job.state === 'queued') {
     if (!origin) return job;
-    if (!providerReady) { try { await requireHostedProvider(); } catch { return job; } }
+    if (!providerReady) { try { await provider.ready(); } catch { return job; } }
     const claimed = await store.claimHosted(job.id);
     if (!claimed) return await store.build(job.id);
     job = claimed;
-    let handle: BuildJob['hosted'] = initialHostedHandle(job.id);
+    let handle: BuildJob['hosted'] = provider.initial(job);
     try {
       await store.hostedStarted(job.id, job.claimId!, handle);
       let token: string | null = null;
       if (job.kind === 'build' && job.graph.source.kind === 'git' && new URL(job.graph.source.location).hostname === 'github.com') token = await accountGithubToken(userId);
-      handle = await startHostedGraphJob(userId, job, token, origin);
+      handle = await provider.start(userId, job, token, origin);
       await store.hostedStarted(job.id, job.claimId!, handle);
       return await store.build(job.id);
     } catch (error) {
-      if (handle) await stopHostedGraphJob(handle).catch(() => {});
+      if (handle) await provider.dispose(handle, userId, job, 'start-failed').catch(() => {});
       await store.updateHosted(job.id, job.claimId!, { state: 'failed', error: error instanceof Error ? error.message : String(error) });
       await store.releaseHostedBuild(job.id);
       return await store.build(job.id);
@@ -39,7 +57,7 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
   if (job.state === 'running' && job.claimId && job.leaseUntil && Date.now() >= job.leaseUntil) {
     if (job.kind === 'build' && job.stage === 'cleanup') {
       await store.requeueHostedCleanup(job.id, job.claimId);
-      if (job.hosted) await stopHostedGraphJob(job.hosted).catch(() => {});
+      if (job.hosted) await provider.dispose(job.hosted, userId, job, 'expired').catch(() => {});
       await store.releaseHostedBuild(job.id);
       return await store.build(job.id);
     }
@@ -49,14 +67,14 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
       if (current?.claimId === job.claimId && (current.state === 'complete' || current.state === 'failed')) return current;
       throw error;
     }
-    if (job.hosted) await stopHostedGraphJob(job.hosted).catch(() => {});
+    if (job.hosted) await provider.dispose(job.hosted, userId, job, 'expired').catch(() => {});
     await store.releaseHostedBuild(job.id);
     return await store.build(job.id);
   }
   if (job.state === 'running' && job.hosted?.command && job.claimId) {
     let status: Awaited<ReturnType<typeof readHostedGraphJob>>;
     try {
-      status = await readHostedGraphJob(job.hosted);
+      status = await provider.read(job.hosted, userId, job);
       await store.updateHosted(job.id, job.claimId, status);
     }
     catch (error) {
@@ -65,7 +83,7 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
       throw error;
     }
     if (status.state !== 'running') {
-      await stopHostedGraphJob(job.hosted).catch(() => {});
+      await provider.dispose(job.hosted, userId, job, 'complete').catch(() => {});
       await store.releaseHostedBuild(job.id);
     }
     return await store.build(job.id);

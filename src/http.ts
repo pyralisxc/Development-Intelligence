@@ -23,8 +23,8 @@ import type { TechnicalSourceCapability } from './types.js';
 import { withVercelRequestContext } from './vercelRequestContext.js';
 import { accountOrigin, authenticateAccount } from './accounts/clerk.js';
 import { WorkspaceStore } from './accounts/workspace.js';
-import { advanceHostedJob, dispatchHostedAccounts } from './accounts/hostedQueue.js';
-import { hostedTransferStatus, startHostedTransfer, stopHostedTransfer, stopHostedGraphJob } from './accounts/hosted.js';
+import { advanceHostedJob, dispatchHostedAccounts, hostedJobProvider, type HostedJobProvider } from './accounts/hostedQueue.js';
+import { hostedTransferStatus, startHostedTransfer, stopHostedTransfer } from './accounts/hosted.js';
 import { renderAccountWorkbench } from './accounts/view.js';
 import { renderLanding, renderRoadmap, renderRequestAccess, renderAbout } from './landing/view.js';
 import { accountGithubBranches, accountGithubRepositories, accountGithubToken } from './accounts/github.js';
@@ -186,7 +186,8 @@ export function canonicalReconcileCronAuthorized(headers: Record<string, unknown
   return authorization === `Bearer ${expected}`;
 }
 
-export function createDevelopmentIntelligenceServer() {
+export function createDevelopmentIntelligenceServer(options: { hostedProvider?: HostedJobProvider } = {}) {
+  const hostedProvider = options.hostedProvider ?? hostedJobProvider;
   const server = http.createServer((req: any, res: any) => { void withVercelRequestContext(req.headers ?? {}, async () => {
     if (!validateHost(req, res)) return;
     const requestUrl = new URL(req.url ?? '/', 'http://development-intelligence.local');
@@ -291,7 +292,7 @@ export function createDevelopmentIntelligenceServer() {
         if (job.state === 'complete' || job.state === 'failed') { json(res, 200, { complete: true }); return; }
         if (!await store.hostedClaimActive(job.id, body.claimId)) { json(res, 403, { error: 'Invalid hosted job claim' }); return; }
         if (body.publishResult !== undefined) { await store.publishHostedBuild(job.id, body.claimId, body.publishResult); json(res, 200, { published: true }); return; }
-        const updated = await advanceHostedJob(store, body.userId, job);
+        const updated = await advanceHostedJob(store, body.userId, job, undefined, false, hostedProvider);
         json(res, updated?.state === 'complete' || updated?.state === 'failed' ? 200 : 409, { complete: updated?.state === 'complete' || updated?.state === 'failed' }); return;
       } catch (error) { json(res, (error as any)?.status ?? 500, { error: error instanceof Error ? error.message : String(error) }); return; }
     }
@@ -352,18 +353,18 @@ export function createDevelopmentIntelligenceServer() {
           json(res, 403, { error: 'Account changes require the Workbench origin' }); return;
         }
         const body = await readJson(req);
-        if ((body.action === 'remove-project' || body.action === 'remove-graph') && identity.tokenType === 'session_token') { const jobs = await store.removeWorkspaceItem(body.action === 'remove-project' ? 'project' : 'graph', body.id); for (const job of jobs) if (job.assignedComputer === 'hosted') await advanceHostedJob(store, identity.userId, job, accountOrigin(req)); json(res, 200, { jobs }); return; }
+        if ((body.action === 'remove-project' || body.action === 'remove-graph') && identity.tokenType === 'session_token') { const jobs = await store.removeWorkspaceItem(body.action === 'remove-project' ? 'project' : 'graph', body.id); for (const job of jobs) if (job.assignedComputer === 'hosted') await advanceHostedJob(store, identity.userId, job, accountOrigin(req), false, hostedProvider); json(res, 200, { jobs }); return; }
         if ((body.action === 'forget-project' || body.action === 'forget-graph') && identity.tokenType === 'session_token') { await store.forgetWorkspaceItem(body.action === 'forget-project' ? 'project' : 'graph', body.id); json(res, 200, { removed: true }); return; }
-        if (body.action === 'retry-removal' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.retryRemoval(body.jobId), accountOrigin(req))); return; }
+        if (body.action === 'retry-removal' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.retryRemoval(body.jobId), accountOrigin(req), false, hostedProvider)); return; }
         if (body.action === 'save-project' && identity.tokenType === 'session_token') { json(res, 200, await store.saveProject(body.project)); return; }
         if (body.action === 'save-graph' && identity.tokenType === 'session_token') { json(res, 200, await store.saveGraph(body.graph)); return; }
         if (body.action === 'save-layout' && identity.tokenType === 'session_token') { await store.saveLayout(body.layout); json(res, 200, { saved: true }); return; }
         if (body.action === 'resume-hosted-work' && identity.tokenType === 'session_token') { json(res, 200, { registered: await store.registerHostedWork() }); return; }
         if (body.action === 'retry-build' && identity.tokenType === 'session_token') { json(res, 200, await store.retryDirectBuild(body.jobId)); return; }
-        if (body.action === 'build-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueBuild(body.graphId), accountOrigin(req))); return; }
-        if (body.action === 'ask-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueQuestion(body.graphId, body.question), accountOrigin(req))); return; }
-        if (body.action === 'discard-investigation' && identity.tokenType === 'session_token') { const discarded = await store.discardInvestigation(body.jobId); if (discarded?.assignedComputer === 'hosted' && discarded.hosted) await stopHostedGraphJob(discarded.hosted).catch(() => {}); json(res, 200, { discarded: true }); return; }
-        if (body.action === 'investigate-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueInvestigation(body.graphId, body.request, body.snapshotGraphId, body.runOn), accountOrigin(req))); return; }
+        if (body.action === 'build-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueBuild(body.graphId), accountOrigin(req), false, hostedProvider)); return; }
+        if (body.action === 'ask-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueQuestion(body.graphId, body.question), accountOrigin(req), false, hostedProvider)); return; }
+        if (body.action === 'discard-investigation' && identity.tokenType === 'session_token') { const discarded = await store.discardInvestigation(body.jobId); if (discarded?.assignedComputer === 'hosted' && discarded.hosted) await hostedProvider.dispose(discarded.hosted, identity.userId, discarded, 'cancel').catch(() => {}); json(res, 200, { discarded: true }); return; }
+        if (body.action === 'investigate-graph' && identity.tokenType === 'session_token') { json(res, 200, await advanceHostedJob(store, identity.userId, await store.queueInvestigation(body.graphId, body.request, body.snapshotGraphId, body.runOn), accountOrigin(req), false, hostedProvider)); return; }
         if (body.action === 'browse-folders' && identity.tokenType === 'session_token') { json(res, 200, await store.queueBrowse(body.computerId, body.path)); return; }
         if (body.action === 'link-computer' && identity.tokenType === 'oauth_token') { json(res, 200, await store.linkComputer(body.computer)); return; }
         if (body.action === 'pause-computer' && identity.tokenType === 'session_token') { await store.pauseComputer(body.computerId); json(res, 200, { paused: true }); return; }
