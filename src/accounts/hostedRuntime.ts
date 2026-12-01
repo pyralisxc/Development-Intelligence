@@ -37,9 +37,16 @@ export async function preparedHostedRuntime(credentials: Credentials): Promise<{
       });
       const snapshotId = createdSnapshot ?? sandbox.currentSnapshotId;
       if (snapshotId) {
-        const snapshot = await Snapshot.get({ ...credentials, snapshotId });
-        if (snapshot.status === 'created' && (!snapshot.expiresAt || snapshot.expiresAt.getTime() > Date.now())) return { type: 'snapshot', snapshotId };
-        throw new Error('The prepared DI runtime snapshot is unavailable');
+        try {
+          const snapshot = await Snapshot.get({ ...credentials, snapshotId });
+          if (snapshot.status === 'created' && (!snapshot.expiresAt || snapshot.expiresAt.getTime() > Date.now())) return { type: 'snapshot', snapshotId };
+        } catch (error) {
+          const status = (error as { response?: { status?: number }; status?: number })?.response?.status ?? (error as { status?: number })?.status;
+          if (status !== 404 && status !== 410) throw error;
+        }
+        // A provider-side deletion or expiry must not strand this revision.
+        await sandbox.delete();
+        continue;
       }
       // Another request may still be preparing this named runtime.
       if (sandbox.status === 'stopped') await sandbox.delete();
