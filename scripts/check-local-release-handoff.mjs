@@ -12,17 +12,20 @@ const temp=await mkdtemp(path.join(os.tmpdir(),'di-handoff-'));let app,url,launc
 try {
  app=path.join(temp,'app');await mkdir(app);await mkdir(path.join(temp,'data'));
  const source=path.join(temp,'source');for(const dir of ['dist/src/accounts','scripts','runtime','node_modules'])await mkdir(path.join(source,dir),{recursive:true});
+ for(const dir of ['scratch','project','shortcuts'])await mkdir(path.join(temp,dir));
+ await writeFile(path.join(temp,'data','graph-sentinel'),'keep');
  const old={sourceRevision:'a'.repeat(40),version:'2.9.0',track:'main',platform:process.platform,architecture:process.arch,data:{readMin:1,readMax:1,write:1},sequence:1};
  await writeFile(path.join(source,'release.json'),JSON.stringify(old));await writeFile(path.join(source,'package.json'),'{"type":"module"}');
  await writeFile(path.join(source,'dist/src/graphCli.js'),'');await writeFile(path.join(source,'dist/src/http.js'),"import {createServer} from 'node:http';export function createDevelopmentIntelligenceServer(){return createServer((_q,r)=>r.end('ok'))}");
  await writeFile(path.join(source,'dist/src/accounts/localComputer.js'),"export async function previewReleaseAccountOrigin(){throw Object.assign(Error('missing'),{code:'ENOENT'})}");
  await copyFile(process.execPath,path.join(source,'runtime',process.platform==='win32'?'node.exe':'node'));
- const scripts=['local-home.mjs','local-launcher.mjs','local-release-task.mjs','local-release-prepare.mjs','local-release-apply.mjs','local-release-probe.mjs','local-release-state.mjs','local-release-verification.mjs','local-release-download.mjs'];
+ const scripts=['local-home.mjs','local-launcher.mjs','local-release-task.mjs','local-release-prepare.mjs','local-release-apply.mjs','local-release-probe.mjs','local-release-state.mjs','local-release-verification.mjs','local-release-download.mjs','local-uninstall-helper.mjs'];
  for(const name of scripts)await copyFile(path.join('scripts',name),path.join(source,'scripts',name));
  const oldId=await stageReleaseDirectory(app,source,old);await initializeReleaseState(app,oldId,old,1);
+ await mkdir(path.join(app,'runtime'));await copyFile(process.execPath,path.join(app,'runtime',process.platform==='win32'?'node.exe':'node'));
  for(const name of ['local-bootstrap.mjs','local-process-guard.mjs','local-release-state.mjs'])await copyFile(path.join('scripts',name),path.join(app,name));
  await rm(path.join(app,'versions',oldId,'node_modules'),{recursive:true});await symlink(path.resolve('node_modules'),path.join(app,'versions',oldId,'node_modules'),'junction');
- await writeFile(path.join(app,'local-settings.json'),JSON.stringify({dataDir:path.join(temp,'data')}));
+ await writeFile(path.join(app,'local-settings.json'),JSON.stringify({installDir:app,dataDir:path.join(temp,'data'),scratchDir:path.join(temp,'scratch'),repoPath:path.join(temp,'project'),desktopDir:path.join(temp,'shortcuts')}));
  const {privateKey,publicKey}=generateKeyPairSync('ed25519');await writeFile(path.join(app,'release-trust.json'),JSON.stringify({format:1,mainOrigin:'https://main.test',keys:{main:publicKey.export({type:'spki',format:'pem'})}}));
  const next={...old,sourceRevision:'b'.repeat(40),sequence:2};const bundleRoot=path.join(temp,'bundle'),bundle=path.join(bundleRoot,'Development-Intelligence-Local');await mkdir(bundleRoot);await cp(source,bundle,{recursive:true});await writeFile(path.join(bundle,'release.json'),JSON.stringify(next));
  const archive=path.join(temp,'archive');if(process.platform==='win32'){const zip=new yazl.ZipFile();zip.addEmptyDirectory('Development-Intelligence-Local/node_modules/');async function add(dir,prefix){for(const e of await readdir(dir,{withFileTypes:true})){if(e.name==='node_modules')continue;const rel=prefix+'/'+e.name,absolute=path.join(dir,e.name);if(e.isDirectory())await add(absolute,rel);else zip.addFile(absolute,rel)}}await add(bundle,'Development-Intelligence-Local');zip.end();await pipeline(zip.outputStream,createWriteStream(archive))}else await createTar({cwd:bundleRoot,file:archive,gzip:true},['Development-Intelligence-Local']);
@@ -35,5 +38,11 @@ try {
  await waitState('ready');assert.equal((await readReleaseState(app)).current,oldId);const pending=JSON.parse(await readFile(path.join(app,'pending-release.json'),'utf8'));
  await rm(path.join(app,'versions',pending.id,'node_modules'),{recursive:true});await symlink(path.resolve('node_modules'),path.join(app,'versions',pending.id,'node_modules'),'junction');
  response=await fetch(url,{method:'POST',headers,body:'action=release-apply'});assert.equal(response.status,200);await waitState('complete');assert.equal((await readReleaseState(app)).current,pending.id);
- console.log('Launcher download and separate-process activation handoff passed with a simulated signed feed.');
+ launcher=spawn(process.execPath,[path.join(app,'local-bootstrap.mjs'),'home','--print-url'],{env:{...process.env,NODE_OPTIONS:`--import=${pathToFileURL(preload).href}`},stdio:['ignore','pipe','pipe'],windowsHide:true});out='';url=await new Promise((resolve,reject)=>{launcher.stdout.on('data',chunk=>{out+=chunk;const line=out.split('\n')[0].trim();if(line.startsWith('http://'))resolve(line)});launcher.once('error',reject);launcher.once('exit',()=>reject(Error('Updated launcher exited early')))});
+ const removeHeaders={origin:new URL(url).origin,'content-type':'application/x-www-form-urlencoded'};
+ response=await fetch(url,{method:'POST',headers:removeHeaders,body:'action=uninstall-confirm'});assert.equal(response.status,200);assert.match(await response.text(),/Project source, graph data/);
+ response=await fetch(url,{method:'POST',headers:removeHeaders,body:'action=uninstall'});assert.equal(response.status,200);
+ for(let attempt=0;attempt<600;attempt++){try{await readFile(path.join(app,'release-state.json'));const x=JSON.parse(await readFile(path.join(app,'release-operation.json'),'utf8'));if(x?.operation==='uninstall'&&x.state==='failed')throw Error(x.message);await new Promise(r=>setTimeout(r,100))}catch(error){if(error.code==='ENOENT')break;throw error}}
+ await assert.rejects(readFile(path.join(app,'release-state.json')));assert.equal(await readFile(path.join(temp,'data','graph-sentinel'),'utf8'),'keep');
+ console.log('Launcher download, activation and data-preserving uninstall handoffs passed with a simulated signed feed.');
 } finally {if(url)await fetch(url,{method:'POST',headers:{origin:new URL(url).origin,'content-type':'application/x-www-form-urlencoded'},body:'action=close'}).catch(()=>{});launcher?.kill();if(app){let entries=[];try{entries=await readdir(path.join(app,'running'))}catch{}for(const e of entries){try{const x=JSON.parse(await readFile(path.join(app,'running',e),'utf8'));if(Number.isSafeInteger(x.pid)&&x.pid>0&&x.pid!==process.pid)process.kill(x.pid)}catch{}}}await rm(temp,{recursive:true,force:true})}

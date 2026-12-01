@@ -203,6 +203,7 @@ else if (process.argv[2] === 'detach') {
     const applied = await applyPendingLocalRelease(app);
     assert.equal(applied.sourceRevision, release.sourceRevision);
     assert.notEqual((await readReleaseState(app)).current, prior);
+    assert.equal((await prepareLocalRelease(app, 'main')).upToDate, true);
     await rollbackRelease(app);
     assert.equal((await readReleaseState(app)).current, prior);
     const [previewId, previewRelease] = await packageDirectory('preview-package', 'c', 'preview');

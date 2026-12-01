@@ -37,6 +37,7 @@ jobs:
           node scripts/check-local-release.mjs
           node scripts/check-local-authorization.mjs
           node scripts/check-local-release-handoff.mjs
+          node scripts/check-local-uninstall.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

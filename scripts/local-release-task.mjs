@@ -27,8 +27,9 @@ await withReleaseLease(base, async () => {
   await status({ operation, state: 'running', message: operation === 'prepare' ? 'Downloading and checking the release.' : 'Changing the installed release.' });
   try {
     if (operation === 'prepare') {
-      const result = await prepareLocalRelease(base, argument);
-      await status({ operation, state: 'ready', track: result.track, version: result.version, sourceRevision: result.sourceRevision, message: 'The release is ready to apply.' });
+      const result = await prepareLocalRelease(base, argument, (phase, completed, total) => status({ operation, state: 'running',
+        message: phase === 'download' && total ? `Downloading release: ${Math.min(100, Math.floor(completed * 100 / total))}%.` : 'Checking and staging the release.' }));
+      await status({ operation, state: result.upToDate ? 'complete' : 'ready', track: result.track, version: result.version, sourceRevision: result.sourceRevision, message: result.upToDate ? 'This installation is already up to date.' : 'The release is ready to apply.' });
     } else {
       await waitForHome(argument);
       // The stable bootstrap exits just after its home child; allow that brief

@@ -30,7 +30,7 @@ const sha256 = hash.digest('hex');
 const prefix = `releases/${track}/${packageMetadata.platform}/${packageMetadata.architecture}`;
 const object = `${prefix}/${revision}-${sha256}.${packageMetadata.platform === 'win32' ? 'zip' : 'tar.gz'}`;
 const payload = Buffer.from(JSON.stringify({ format: 1, track, platform: packageMetadata.platform, architecture: packageMetadata.architecture,
-  version: packageMetadata.version, sourceRevision: revision, data, sequence, sha256, size, issuedAt: Date.now(), expiresAt: Date.now() + 30 * 24 * 60 * 60_000 }));
+  version: packageMetadata.version, sourceRevision: revision, data, sequence, sha256, size, issuedAt: Date.now(), expiresAt: Date.now() + 365 * 24 * 60 * 60_000 }));
 const envelope = { payload: payload.toString('base64url'), signature: sign(null, payload, key).toString('base64url') };
 
 // Immutable content-addressed objects may already exist during a retry.

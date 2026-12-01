@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { readReleaseState, activateStagedRelease, withReleaseLease } from './local-release-state.mjs';
+import { readReleaseState, releaseDirectory, activateStagedRelease, withReleaseLease } from './local-release-state.mjs';
 import { verifyReleaseEnvelope } from './local-release-verification.mjs';
 import { probeStagedRelease } from './local-release-probe.mjs';
 
@@ -26,7 +26,8 @@ export async function applyPendingLocalRelease(root) {
     const release = verifyReleaseEnvelope(pending.envelope, trust.keys[track], { track, platform: process.platform, architecture: process.arch, minimumSequence: state.highest[track] });
     if (track === 'preview') {
       const settings = JSON.parse(await fs.readFile(path.join(base, 'local-settings.json'), 'utf8'));
-      const account = await import(pathToFileURL(path.join(base, 'versions', state.current, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+      const engine = await releaseDirectory(base, state.current);
+      const account = await import(pathToFileURL(path.join(engine, 'dist', 'src', 'accounts', 'localComputer.js')).href);
       const origin = await account.checkPreviewReleaseAccess(path.join(settings.dataDir, 'release-account'));
       if (origin !== trust.previewOrigin) throw new Error('Preview sign-in belongs to a different release service');
     }

@@ -10,7 +10,7 @@ const top = 'Development-Intelligence-Local';
 const maxEntries = 200_000, maxExpanded = 16 * 1024 ** 3;
 
 /** Fetch only from private Vercel Blob; the signed hash remains the authority. */
-export async function downloadRelease(url, release, destination) {
+export async function downloadRelease(url, release, destination, onProgress = async () => {}) {
   const parsed = new URL(url);
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password ||
       !/^[a-z0-9-]+\.private\.blob\.vercel-storage\.com$/u.test(parsed.hostname)) throw new Error('Release download address is not trusted');
@@ -20,11 +20,15 @@ export async function downloadRelease(url, release, destination) {
   if (encoding && encoding !== 'identity') { await response.body.cancel().catch(() => {}); throw new Error('Release download encoding is not supported'); }
   const advertised = response.headers.get('content-length');
   if (advertised && Number(advertised) !== release.size) { await response.body.cancel().catch(() => {}); throw new Error('Release download size does not match'); }
-  const hash = createHash('sha256'); let size = 0, created = false;
+  const hash = createHash('sha256'); let size = 0, created = false, lastReport = 0;
   const measure = new Transform({ transform(chunk, _encoding, callback) {
     size += chunk.length;
     if (size > release.size) { callback(new Error('Release download exceeded its expected size')); return; }
-    hash.update(chunk); callback(null, chunk);
+    hash.update(chunk);
+    if (Date.now() - lastReport >= 1000) {
+      lastReport = Date.now();
+      Promise.resolve(onProgress(size, release.size)).then(() => callback(null, chunk), callback);
+    } else callback(null, chunk);
   } });
   try {
     const output = createWriteStream(destination, { flags: 'wx', mode: 0o600 });

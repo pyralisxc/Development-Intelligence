@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readReleaseState, stageReleaseDirectory, withReleaseLease } from './local-release-state.mjs';
+import { readReleaseState, releaseDirectory, stageReleaseDirectory, withReleaseLease } from './local-release-state.mjs';
 import { verifyReleaseEnvelope } from './local-release-verification.mjs';
 import { downloadRelease, extractRelease } from './local-release-download.mjs';
 
@@ -21,17 +21,17 @@ async function boundedJson(response) {
 }
 
 /** Download and stage without changing the currently active engine or data. */
-export async function prepareLocalRelease(root, track) {
+export async function prepareLocalRelease(root, track, progress = async () => {}) {
   if (!['main', 'preview'].includes(track)) throw new Error('Choose Main or Preview releases');
   return withReleaseLease(root, async () => {
-    const base = await fs.realpath(root), state = await readReleaseState(base);
+    const base = await fs.realpath(root), state = await readReleaseState(base), engine = await releaseDirectory(base, state.current);
     const trust = JSON.parse(await fs.readFile(path.join(base, 'release-trust.json'), 'utf8'));
     if (trust?.format !== 1 || typeof trust.keys?.[track] !== 'string') throw new Error('Release verification is not configured for this track');
     let origin, accessToken;
     if (track === 'main') origin = trustedOrigin(trust.mainOrigin);
     else {
       const settings = JSON.parse(await fs.readFile(path.join(base, 'local-settings.json'), 'utf8'));
-      const account = await import(pathToFileURL(path.join(base, 'versions', state.current, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+      const account = await import(pathToFileURL(path.join(engine, 'dist', 'src', 'accounts', 'localComputer.js')).href);
       const access = await account.previewReleaseAccess(path.join(settings.dataDir, 'release-account'));
       origin = trustedOrigin(access.origin); accessToken = access.accessToken;
       if (origin !== trustedOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service');
@@ -41,17 +41,23 @@ export async function prepareLocalRelease(root, track) {
     const response = await fetch(endpoint, { headers: accessToken ? { authorization: `Bearer ${accessToken}` } : {}, redirect: 'error', signal: AbortSignal.timeout(30_000) });
     const result = await boundedJson(response);
     const release = verifyReleaseEnvelope(result.envelope, trust.keys[track], { track, platform: process.platform, architecture: process.arch, minimumSequence: state.highest[track] });
+    const current = JSON.parse((await fs.readFile(path.join(engine, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
+    if (current.track === track && current.sourceRevision === release.sourceRevision && current.sequence === release.sequence) {
+      await fs.rm(path.join(base, 'pending-release.json'), { force: true });
+      return { track, version: release.version, sourceRevision: release.sourceRevision, upToDate: true };
+    }
     const temporary = await fs.mkdtemp(path.join(path.dirname(base), '.di-release-'));
     try {
       const archive = path.join(temporary, 'package');
-      await downloadRelease(result.downloadUrl, release, archive);
+      await downloadRelease(result.downloadUrl, release, archive, (completed, total) => progress('download', completed, total));
+      await progress('staging', 0, 0);
       const extracted = path.join(temporary, 'extracted'); await fs.mkdir(extracted);
       const bundle = await extractRelease(archive, process.platform, extracted);
       const id = await stageReleaseDirectory(base, bundle, release);
       const pending = path.join(base, 'pending-release.json'), tmp = `${pending}.${randomBytes(12).toString('hex')}.tmp`;
       try { await fs.writeFile(tmp, JSON.stringify({ format: 1, id, envelope: result.envelope }) + '\n', { flag: 'wx', mode: 0o600 }); await fs.rename(tmp, pending); }
       finally { await fs.rm(tmp, { force: true }); }
-      return { track, version: release.version, sourceRevision: release.sourceRevision };
+      return { track, version: release.version, sourceRevision: release.sourceRevision, upToDate: false };
     } finally { await fs.rm(temporary, { recursive: true, force: true }); }
   }, 'preparation');
 }

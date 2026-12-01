@@ -27,7 +27,7 @@ export function verifyReleaseEnvelope(envelope, publicKey, target, now = Date.no
       !Number.isSafeInteger(release.sequence) || release.sequence < target.minimumSequence ||
       !Number.isSafeInteger(release.issuedAt) || release.issuedAt > now + 5 * 60_000 ||
       !Number.isSafeInteger(release.expiresAt) || release.expiresAt <= now ||
-      release.expiresAt <= release.issuedAt || release.expiresAt - release.issuedAt > 31 * 24 * 60 * 60_000 ||
+      release.expiresAt <= release.issuedAt || release.expiresAt - release.issuedAt > 366 * 24 * 60 * 60_000 ||
       !Number.isSafeInteger(release.data?.readMin) || release.data.readMin < 1 ||
       !Number.isSafeInteger(release.data?.readMax) || release.data.readMax < release.data.readMin ||
       !Number.isSafeInteger(release.data?.write) || release.data.write < release.data.readMin || release.data.write > release.data.readMax) {

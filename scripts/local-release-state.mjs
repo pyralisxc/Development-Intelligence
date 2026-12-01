@@ -9,6 +9,12 @@ const versionName = /^[a-f0-9]{40}-[a-f0-9]{16}$/u;
 const stateName = 'release-state.json';
 
 function statePath(root) { return path.join(root, stateName); }
+async function versionStore(root) {
+  const base = await fs.realpath(root), expected = path.join(base, 'versions'), actual = await fs.realpath(expected);
+  const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+  if (normalize(actual) !== normalize(expected)) throw new Error('The version store must be inside the installation');
+  return actual;
+}
 async function renameWithRetry(source, destination) {
   for (let attempt = 0; ; attempt++) {
     try { await fs.rename(source, destination); return; }
@@ -50,7 +56,7 @@ export async function withReleaseLease(root, operation, kind = 'activation') {
 }
 
 /** Call only while holding the release lease; active engine processes register under it. */
-async function assertNoRunningEngines(root) {
+export async function assertNoRunningEngines(root) {
   const dir = path.join(root, 'running');
   const entries = await fs.readdir(dir, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return [];
@@ -105,6 +111,7 @@ export async function stageReleaseDirectory(root, source, release) {
   await checkLinks(input);
   const versions = path.join(base, 'versions');
   await fs.mkdir(versions, { recursive: true });
+  await versionStore(base);
   const id = `${release.sourceRevision}-${randomBytes(8).toString('hex')}`;
   const staging = path.join(versions, `.${id}.staging`), final = path.join(versions, id);
   let ownsStaging = false;
@@ -156,7 +163,7 @@ export async function writeReleaseState(root, state) {
 
 export async function releaseDirectory(root, id) {
   if (!versionName.test(id)) throw new Error('Invalid staged release identity');
-  const versions = await fs.realpath(path.join(root, 'versions'));
+  const versions = await versionStore(root);
   const engine = await fs.realpath(path.join(versions, id));
   const relative = path.relative(versions, engine);
   if (!relative || relative.startsWith('..' + path.sep) || relative === '..' || path.isAbsolute(relative)) throw new Error('Staged release is outside the version store');
