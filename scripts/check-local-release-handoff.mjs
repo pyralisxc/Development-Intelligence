@@ -22,6 +22,10 @@ try {
  await copyFile(process.execPath,path.join(source,'runtime',process.platform==='win32'?'node.exe':'node'));
  const scripts=['local-home.mjs','local-launcher.mjs','local-release-task.mjs','local-release-prepare.mjs','local-release-apply.mjs','local-release-probe.mjs','local-release-state.mjs','local-release-verification.mjs','local-release-download.mjs','local-uninstall-helper.mjs'];
  for(const name of scripts)await copyFile(path.join('scripts',name),path.join(source,'scripts',name));
+ // Isolated fake-feed tests may include raw fixture errors to diagnose intermittent failures; the shipped task keeps errors sanitized.
+ const taskPath=path.join(source,'scripts','local-release-task.mjs');
+ const task=await readFile(taskPath,'utf8');
+ await writeFile(taskPath,task.replace("'The release operation failed. Check the selected account and try again.'",'String(error.stack || error)'));
  const oldId=await stageReleaseDirectory(app,source,old);await initializeReleaseState(app,oldId,old,1);
  await mkdir(path.join(app,'runtime'));await copyFile(process.execPath,path.join(app,'runtime',process.platform==='win32'?'node.exe':'node'));
  for(const name of ['local-bootstrap.mjs','local-process-guard.mjs','local-release-state.mjs'])await copyFile(path.join('scripts',name),path.join(app,name));
