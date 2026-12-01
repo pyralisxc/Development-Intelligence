@@ -2153,7 +2153,7 @@ if (viewerElement('question-dock')) {
       addPanel('graphs'); return;
     }
     if (viewerConfig.shellOnly && event.data?.type === 'di-close-graph-document' && typeof event.data.graphId === 'string') {
-      clearWorkbenchGraphSession(); dockApi.getPanel(graphPanelId(event.data.graphId))?.api.close(); return;
+      dockApi.getPanel(graphPanelId(event.data.graphId))?.api.close(); return;
     }
     if (viewerConfig.shellOnly && event.data?.type === 'di-open-graph-document') {
       const { graphId, name, built, snapshotGraphId, summary, destination } = event.data;
@@ -2314,6 +2314,7 @@ if (viewerElement('question-dock')) {
   });
   dockApi.onDidRemovePanel(panel => { queueMicrotask(() => {
     const removedGraphId = graphIdForPanel(panel.id);
+    if (removedGraphId && panel.id === 'pane:graph' && !dockApi.getPanel(panel.id) && documentSnapshots.get(panel.id)) clearWorkbenchGraphSession();
     if (removedGraphId && !dockApi.getPanel(panel.id)) { documentKinds.delete(panel.id); documentSnapshots.delete(panel.id); changedSnapshots.delete(panel.id); }
     if (removedGraphId && !dockApi.getPanel(panel.id)) {
       if (panel.id === 'pane:graph') { disposePrimaryGraph?.(); disposePrimaryGraph = undefined; primaryGraphId = null; showEmptyGraph(); }
