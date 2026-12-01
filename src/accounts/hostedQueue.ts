@@ -113,10 +113,12 @@ export async function advanceHostedJob(store: WorkspaceStore, userId: string, in
 
 /** Bounded periodic recovery for jobs whose caller or worker disappeared. */
 export async function dispatchHostedAccounts(origin: string, provider: HostedJobProvider = hostedJobProvider): Promise<{ accounts: number; failures: number }> {
-  // Do not claim work if the scheduled request cannot reach the Sandbox provider.
-  await provider.ready();
   const registry = new WorkspaceStore('hosted-dispatcher');
   const users = await registry.reserveHostedAccounts();
+  // An idle dispatch needs no Sandbox API call. Reservations expire after a minute,
+  // so an unavailable provider leaves the jobs eligible for a later dispatch.
+  if (!users.length) return { accounts: 0, failures: 0 };
+  await provider.ready();
   let failures = 0;
   for (const userId of users) {
     const store = new WorkspaceStore(userId);

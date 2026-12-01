@@ -50,7 +50,7 @@ export async function startHostedTransfer(userId: string, job: BuildJob, graphId
       try {
         const file = '/tmp/di-transfer-input.json';
         await instance.writeFiles([{ path: file, content: JSON.stringify({ token, project: job.project.id, graphId, target: job.snapshotStaging ? `.di-account-stage-${job.graph.id}-${job.claimId}` : job.graph.name, retain, stageOnly: Boolean(job.snapshotStaging), ...(job.graphLease && job.snapshotStaging ? { accountGraphId: job.graph.id } : {}), ...((job.stage === 'cleanup' ? job.cleanupLegacyTarget : job.previousSnapshot?.legacyTarget) ? { legacyTarget: job.stage === 'cleanup' ? job.cleanupLegacyTarget : job.previousSnapshot?.legacyTarget } : {}), ...(job.graphLease && job.previousSnapshot && job.previousSnapshot.storage.computer === 'hosted' ? { previousGraphId: job.previousSnapshot.graphId } : {}), lease: { origin, userId, jobId: job.id, claimId: job.claimId } }), mode: 0o600 }]);
-        const command = await instance.runCommand({ cmd: 'bash', detached: true, args: ['-lc', 'npm ci && npm run build:server:runtime && node dist/src/accounts/graphTransferEntry.js /tmp/di-transfer-input.json /data/graphs /tmp/di-transfer 3457'] });
+        const command = await instance.runCommand({ cmd: 'bash', detached: true, args: ['-lc', 'npm ci --no-audit --no-fund && npm run build:server:runtime && node dist/src/accounts/graphTransferEntry.js /tmp/di-transfer-input.json /data/graphs /tmp/di-transfer 3457'] });
         await instance.writeFiles([{ path: '/tmp/di-transfer-command', content: command.cmdId, mode: 0o600 }]);
       } catch (error) { await instance.stop().catch(() => {}); throw error; }
     },
@@ -118,7 +118,7 @@ export async function startHostedGraphJob(userId: string, job: BuildJob, githubT
   try {
     await sandbox.writeFiles([{ path: inputFile, content: JSON.stringify({ job, callback: { origin, userId } }), mode: 0o600 }]);
     const command = await sandbox.runCommand({ cmd: 'bash', detached: true,
-      args: ['-lc', 'env -u DEVINT_HOSTED_GITHUB_TOKEN npm ci && env -u DEVINT_HOSTED_GITHUB_TOKEN npm run build:server:runtime && node dist/src/accounts/hostedEntry.js "$DI_JOB_INPUT" "$DI_JOB_STATUS" /data/graphs /tmp/di-scratch'],
+      args: ['-lc', 'env -u DEVINT_HOSTED_GITHUB_TOKEN npm ci --no-audit --no-fund && env -u DEVINT_HOSTED_GITHUB_TOKEN npm run build:server:runtime && node dist/src/accounts/hostedEntry.js "$DI_JOB_INPUT" "$DI_JOB_STATUS" /data/graphs /tmp/di-scratch'],
       env: { DI_JOB_INPUT: inputFile, DI_JOB_STATUS: statusFile, DEVINT_HOSTED_GITHUB_TOKEN: githubToken ?? '',
         ...(readOnly ? { DEVINT_GRAPH_READ_ONLY_SNAPSHOT: '1' } : {}) } });
     return { sandbox: sandboxName, command: command.cmdId, statusFile };
