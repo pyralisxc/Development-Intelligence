@@ -1,6 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { spawn } from 'node:child_process';
 import { readReleaseState } from './local-release-state.mjs';
 
 // This entry point stays outside the version being replaced. Every launched
@@ -22,5 +23,7 @@ const engine = await fs.realpath(path.join(versions, state.current));
 const relative = path.relative(versions, engine);
 if (!relative || relative.startsWith('..' + path.sep) || relative === '..' || path.isAbsolute(relative)) throw new Error('The active DI engine is outside the version store');
 const entry = path.join(engine, mode === 'home' ? 'local-home.mjs' : 'local-launcher.mjs');
-process.argv = [process.argv[0], entry, ...process.argv.slice(3)];
-await import(pathToFileURL(entry).href);
+const runtime = path.join(engine, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
+const child = spawn(runtime, [entry, ...process.argv.slice(3)], { stdio: 'inherit', windowsHide: true });
+const outcome = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', (code, signal) => resolve({ code, signal })); });
+process.exitCode = outcome.code ?? (outcome.signal ? 1 : 0);

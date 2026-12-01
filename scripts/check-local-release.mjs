@@ -193,6 +193,9 @@ else if (process.argv[2] === 'detach') {
     assert.equal(prepared.sourceRevision, release.sourceRevision);
     assert.equal((await readReleaseState(app)).current, prior);
     assert.equal(JSON.parse(await readFile(path.join(app, 'pending-release.json'), 'utf8')).envelope.payload, fullEnvelope.payload);
+    await writeFile(path.join(app, 'release-settings.json'), JSON.stringify({ track: 'preview' }));
+    await assert.rejects(applyPendingLocalRelease(app), /Select the prepared release track/);
+    await writeFile(path.join(app, 'release-settings.json'), JSON.stringify({ track: 'main' }));
     const applied = await applyPendingLocalRelease(app);
     assert.equal(applied.sourceRevision, release.sourceRevision);
     assert.notEqual((await readReleaseState(app)).current, prior);
