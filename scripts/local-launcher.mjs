@@ -140,7 +140,7 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
       try { if (pid > 0) { process.kill(pid, 0); throw new Error('This computer connection is already active.'); } } catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
       await fs.rm(lockPath, { force: true }); lock = await fs.open(lockPath, 'wx', 0o600);
     }
-    try { await lock.writeFile(String(process.pid)); await lock.close(); if (process.connected) process.send({ state: 'starting' }); await account.runComputer(stateDir, config.scratchDir, config.retain); }
+    try { await lock.writeFile(String(process.pid)); await lock.close(); await fs.rm(path.join(stateDir, 'pause-requested'), { force: true }); if (process.connected) process.send({ state: 'starting' }); await account.runComputer(stateDir, config.scratchDir, config.retain); }
     finally { await fs.rm(lockPath, { force: true }); slot.close(); }
   }
   process.exit(0);

@@ -182,9 +182,17 @@ export async function computerHeartbeat(home: string): Promise<void> {
 }
 
 export async function pauseLocalComputer(home: string): Promise<void> {
-  const { credentials, tokens } = await refreshCredentials(home);
-  await workspace(credentials.origin, tokens.access_token, { action: 'computer-pause', computerId: credentials.computerId, secret: credentials.secret });
-  console.log('Pause requested. Current work may finish before the connection stops.');
+  // Stop this worker even when Main or Preview cannot be reached. The marker
+  // survives a crash; only an explicit subsequent connect clears it.
+  await read(home);
+  await fs.writeFile(path.join(home, 'pause-requested'), 'pause\n', { mode: 0o600 });
+  try {
+    const { credentials, tokens } = await refreshCredentials(home);
+    await workspace(credentials.origin, tokens.access_token, { action: 'computer-pause', computerId: credentials.computerId, secret: credentials.secret });
+    console.log('Pause requested. Current work may finish before the connection stops.');
+  } catch {
+    console.log('Local pause requested. The Workbench could not be notified; its displayed state may be out of date until you reconnect.');
+  }
 }
 
 /** Complete a confirmed remote unlink once the local worker has stopped. */
@@ -436,12 +444,22 @@ export async function runComputer(home: string, scratchDir: string, retain: numb
     await ensureAccess();
     return await workspace(credentials.origin, accessToken, { ...payload, computerId: credentials.computerId, secret: credentials.secret });
   };
-  console.log(`Connecting this computer to ${credentials.origin}.`);
-  await send({ action: 'computer-connect' });
   let paused = false;
   let events: Awaited<ReturnType<typeof watchAccountWork>> | null = null;
+  const locallyPaused = async () => fs.access(path.join(home, 'pause-requested')).then(() => true, (error: NodeJS.ErrnoException) => {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  });
+  const pauseCheck = setInterval(() => {
+    void locallyPaused().then(requested => { if (requested) { paused = true; events?.close(); } }).catch(() => { paused = true; events?.close(); });
+  }, 1000);
+  pauseCheck.unref();
+  try {
+  console.log(`Connecting this computer to ${credentials.origin}.`);
+  if (await locallyPaused()) { console.log('Computer connection paused.'); return; }
+  await send({ action: 'computer-connect' });
   for (;;) {
-    if (paused) { events?.close(); console.log('Computer connection paused.'); return; }
+    if (paused || await locallyPaused()) { events?.close(); console.log('Computer connection paused.'); return; }
     let job: BuildJob | BrowseJob | null;
     try {
       if (!events) { await ensureAccess(); events = await watchAccountWork(credentials.origin, accessToken, credentials.computerId, credentials.secret, event => {
@@ -603,4 +621,5 @@ export async function runComputer(home: string, scratchDir: string, retain: numb
       await update({ state: 'failed', error: error instanceof Error ? error.message : String(error) });
     }
   }
+  } finally { clearInterval(pauseCheck); events?.close(); }
 }
