@@ -9,9 +9,10 @@ import { stageReleaseDirectory, initializeReleaseState } from './local-release-s
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const versioned = args.includes('--versioned');
+const noRegistration = args.includes('--no-registration');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
 if (args.includes('--help')) {
-  console.log('node scripts/install-local.mjs [--versioned] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
+  console.log('node scripts/install-local.mjs [--versioned] [--no-registration] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
   process.exit(0);
 }
 if (!['linux', 'win32'].includes(process.platform)) throw new Error('Local installation currently supports Linux and Windows');
@@ -126,11 +127,12 @@ if (versioned) await initializeReleaseState(installDir, initialId, initialReleas
 const priorStartupDir = process.platform === 'win32'
   ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
   : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart');
-if (!versioned) await fs.rm(path.join(priorStartupDir, process.platform === 'win32' ? 'Development Intelligence Linked Computer.vbs' : 'development-intelligence-linked-computer.desktop'), { force: true });
-await fs.mkdir(desktopDir, { recursive: true });
-let desktop;
+if (!versioned && !noRegistration) await fs.rm(path.join(priorStartupDir, process.platform === 'win32' ? 'Development Intelligence Linked Computer.vbs' : 'development-intelligence-linked-computer.desktop'), { force: true });
+if (!noRegistration) await fs.mkdir(desktopDir, { recursive: true });
+let desktop = null;
 if (process.platform === 'win32') {
   await fs.writeFile(path.join(installDir, 'di-local.cmd'), versioned ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-bootstrap.mjs" command %*\r\n' : '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-launcher.mjs" %*\r\n');
+  if (!noRegistration) {
   desktop = path.join(desktopDir, 'Development Intelligence Local.lnk');
   const psString = value => `'${value.replace(/'/g, "''")}'`;
   const script = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut(${psString(desktop)});$s.TargetPath=${psString(path.join(installDir, 'runtime', 'node.exe'))};$s.Arguments=${psString(versioned ? `"${path.join(installDir, 'local-bootstrap.mjs')}" home` : `"${path.join(installDir, 'local-home.mjs')}"`)};$s.WorkingDirectory=${psString(installDir)};$s.Save()`;
@@ -142,10 +144,12 @@ if (process.platform === 'win32') {
   const register = `$p='HKCU:\\Software\\Classes\\devint';New-Item -Path $p -Force | Out-Null;Set-Item -LiteralPath $p -Value 'URL:Development Intelligence';New-ItemProperty -LiteralPath $p -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null;New-Item -Path "$p\\shell\\open\\command" -Force | Out-Null;Set-Item -LiteralPath "$p\\shell\\open\\command" -Value ${psString(command)}`;
   const registered = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(register, 'utf16le').toString('base64')], { encoding: 'utf8' });
   if (registered.status !== 0) throw new Error(`Could not register the computer link: ${registered.stderr || registered.error?.message || registered.status}`);
+  }
 } else {
   const launcher = path.join(installDir, 'di-local');
   await fs.writeFile(launcher, versioned ? '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-bootstrap.mjs" command "$@"\n' : '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-launcher.mjs" "$@"\n', { mode: 0o755 });
   await fs.chmod(launcher, 0o755);
+  if (!noRegistration) {
   desktop = path.join(desktopDir, 'development-intelligence-local.desktop');
   const desktopQuote = value => `"${value.replace(/%/g, '%%').replace(/[\\"`$]/g, '\\$&')}"`;
   await fs.writeFile(desktop, `[Desktop Entry]\nType=Application\nName=Development Intelligence Local\nExec=${desktopQuote(installedRuntime)} ${desktopQuote(path.join(installDir, versioned ? 'local-bootstrap.mjs' : 'local-home.mjs'))}${versioned ? ' home' : ''}\nTerminal=false\nCategories=Development;\n`);
@@ -161,5 +165,6 @@ if (process.platform === 'win32') {
   if (indexed.status !== 0) console.warn('The desktop application index could not be updated. Computer link discovery may be unavailable until it is refreshed.');
   const registered = spawnSync('xdg-mime', ['default', 'development-intelligence-link.desktop', 'x-scheme-handler/devint'], { encoding: 'utf8' });
   if (registered.status !== 0) console.warn('Direct computer linking could not be registered. The command shown in the Workbench remains available.');
+  }
 }
 console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), desktop, dataDir, scratchDir, project, repoPath, retain, cacheSize, port, graphWorkerHeapMB, scipHeapMB }, null, 2));

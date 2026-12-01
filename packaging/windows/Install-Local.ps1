@@ -12,6 +12,7 @@ param(
   [int]$Port = 0,
   [switch]$SkipInitialBuild,
   [switch]$Versioned,
+  [switch]$NoRegistration,
   [switch]$NonInteractive
 )
 $ErrorActionPreference = 'Stop'
@@ -28,6 +29,7 @@ if (-not $NonInteractive) {
 }
 $arguments = @($installer)
 if ($Versioned) { $arguments += '--versioned' }
+if ($NoRegistration) { $arguments += '--no-registration' }
 if ($RepoPath) { $arguments += @('--repo-path', $RepoPath) }
 if ($Retain) { $arguments += @('--retain', "$Retain") }
 if ($GraphWorkerHeapMB) { $arguments += @('--graph-worker-heap-mb', "$GraphWorkerHeapMB") }
