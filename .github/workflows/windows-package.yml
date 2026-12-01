@@ -39,12 +39,17 @@ jobs:
         run: |
           ./packaging/windows/Build-LocalPackage.ps1
           $bundle = Join-Path $PWD '.package-build/local-windows/Development-Intelligence-Local'
+          & "$bundle/Install-Local.ps1" -InstallDir "$env:RUNNER_TEMP/di-empty" -DataDir "$env:RUNNER_TEMP/di-empty-data" -ScratchDir "$env:RUNNER_TEMP/di-empty-scratch" -DesktopDir "$env:RUNNER_TEMP/di-empty-shortcuts" -NonInteractive
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $emptySettings = Get-Content "$env:RUNNER_TEMP/di-empty/local-settings.json" -Raw | ConvertFrom-Json
+          if ($emptySettings.project -or $emptySettings.repoPath) { throw 'A fresh installation must not select a project.' }
+          if (-not (Test-Path "$env:RUNNER_TEMP/di-empty/local-home.mjs")) { throw 'The local home was not installed.' }
           & "$bundle/Install-Local.ps1" -RepoPath "$env:GITHUB_WORKSPACE" -Project di-windows -InstallDir "$env:RUNNER_TEMP/di-local" -DataDir "$env:RUNNER_TEMP/di-data" -ScratchDir "$env:RUNNER_TEMP/di-scratch" -DesktopDir "$env:RUNNER_TEMP/di-shortcuts" -NonInteractive
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # A fresh installation has no account; the account command must reach
           # that state rather than failing to load its module on Windows.
           $accountStatus = & "$env:RUNNER_TEMP/di-local/di-local.cmd" account-status 2>&1 | Out-String
-          if ($LASTEXITCODE -eq 0 -or $accountStatus -notmatch 'linked-account\.json' -or $accountStatus -match 'ERR_UNSUPPORTED_ESM_URL_SCHEME') { throw "Unexpected account status result: $accountStatus" }
+          if ($LASTEXITCODE -ne 0 -or $accountStatus -notmatch 'not linked' -or $accountStatus -match 'ERR_UNSUPPORTED_ESM_URL_SCHEME') { throw "Unexpected account status result: $accountStatus" }
           & "$env:RUNNER_TEMP/di-local/di-local.cmd" history
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/di-local/di-local.cmd" build-revision --ref origin/main --target main

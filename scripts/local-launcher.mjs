@@ -4,6 +4,7 @@ import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:net';
 
 const home = path.dirname(fileURLToPath(import.meta.url));
 const config = JSON.parse(await fs.readFile(path.join(home, 'local-settings.json'), 'utf8'));
@@ -46,9 +47,40 @@ async function startAccountAgent(stateDir, origin) {
   try { await fs.access(path.join(stateDir, 'linked-account.json')); } catch { throw new Error('This installation is not linked. Choose Link a computer in the Workbench first.'); }
   const log = await fs.open(path.join(stateDir, 'computer.log'), 'a', 0o600);
   try {
-    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'account-run', '--workbench', origin], { detached: true, stdio: ['ignore', log.fd, log.fd], windowsHide: true });
-    child.unref();
+    const child = spawn(process.execPath, [fileURLToPath(import.meta.url), 'account-run', '--workbench', origin], { detached: true, stdio: ['ignore', log.fd, log.fd, 'ipc'], windowsHide: true });
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => { child.kill(); reject(new Error('Connection did not start. Check the computer log and try again.')); }, 15_000);
+      child.once('message', message => { clearTimeout(timer); if (message?.state === 'starting') resolve(); else reject(new Error('Could not start the computer connection.')); });
+      child.once('error', error => { clearTimeout(timer); reject(error); });
+      child.once('exit', () => { clearTimeout(timer); reject(new Error('Could not start the computer connection. Another connection may already be active; check the computer log.')); });
+    });
+    if (child.connected) child.disconnect(); child.unref();
   } finally { await log.close(); }
+}
+// The kernel owns the installation-wide connection lease: it is released on
+// crash as well as normal exit, and is shared across all account profiles.
+async function claimConnectionSlot() {
+  const resolved = path.resolve(config.dataDir);
+  const digest = createHash('sha256').update(process.platform === 'win32' ? resolved.toLowerCase() : resolved).digest();
+  const port = 49152 + digest.readUInt16BE(0) % 16384;
+  const slot = createServer(socket => socket.destroy());
+  await new Promise((resolve, reject) => {
+    slot.once('error', error => reject(error.code === 'EADDRINUSE' ? new Error('Another DI connection is active, or its local connection slot is in use. Pause it before connecting another Workbench.') : error));
+    slot.listen({ host: '127.0.0.1', port, exclusive: true }, resolve);
+  });
+  return slot;
+}
+async function checkOlderConnections() {
+  const profiles = path.join(accountRoot, 'profiles');
+  const entries = await fs.readdir(profiles, { withFileTypes: true }).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  for (const directory of [accountRoot, ...entries.filter(entry => entry.isDirectory()).map(entry => path.join(profiles, entry.name))]) {
+    const raw = await fs.readFile(path.join(directory, 'computer.lock'), 'utf8').catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+    if (raw === null) continue;
+    const pid = Number(raw);
+    if (!Number.isSafeInteger(pid) || pid < 1) throw new Error('A connection is starting or its lock is incomplete. Stop it before starting another.');
+    try { process.kill(pid, 0); throw new Error('A computer connection is already active. Pause it before connecting another Workbench.'); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
 }
 if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
@@ -83,24 +115,29 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
     if (await account.prepareComputerLink(stateDir, workbenchOrigin(args[at + 1])) === 'linked') { console.log('This computer is already linked. Connect it from the Workbench when needed.'); process.exit(0); }
     await account.linkComputer(stateDir, args[at + 1], url => { const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' }); opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref(); });
   } else if (command === 'unlink-local') { await account.forgetLocalComputer(stateDir); console.log('Removed this installation’s local link. Its account association must be unlinked in the Workbench.'); }
-  else if (command === 'account-status') await account.computerHeartbeat(stateDir);
+  else if (command === 'account-status') {
+    try { await account.computerHeartbeat(stateDir); }
+    catch (error) { if (error.code === 'ENOENT') console.log('This installation is not linked to a Workbench.'); else throw error; }
+  }
   else if (command === 'account-autostart') {
     if (args[0] !== 'off') throw new Error('Automatic computer startup is no longer supported. Start the connection when needed.');
     await removeAccountAutostart();
     console.log('Removed the previous automatic startup entry.');
   }
   else {
+    const slot = await claimConnectionSlot();
+    await checkOlderConnections();
     const lockPath = path.join(stateDir, 'computer.lock');
     let lock;
     try { lock = await fs.open(lockPath, 'wx', 0o600); }
     catch (error) {
       if (error.code !== 'EEXIST') throw error;
       const pid = Number(await fs.readFile(lockPath, 'utf8').catch(() => '0'));
-      try { if (pid > 0) { process.kill(pid, 0); process.exit(0); } } catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
+      try { if (pid > 0) { process.kill(pid, 0); throw new Error('This computer connection is already active.'); } } catch (probe) { if (probe.code !== 'ESRCH') throw probe; }
       await fs.rm(lockPath, { force: true }); lock = await fs.open(lockPath, 'wx', 0o600);
     }
-    try { await lock.writeFile(String(process.pid)); await lock.close(); await account.runComputer(stateDir, config.scratchDir, config.retain); }
-    finally { await fs.rm(lockPath, { force: true }); }
+    try { await lock.writeFile(String(process.pid)); await lock.close(); if (process.connected) process.send({ state: 'starting' }); await account.runComputer(stateDir, config.scratchDir, config.retain); }
+    finally { await fs.rm(lockPath, { force: true }); slot.close(); }
   }
   process.exit(0);
 }
@@ -112,7 +149,7 @@ if (!commands[command]) {
 }
 const executable = process.execPath;
 const forwardedArgs = command === 'open' ? args.filter((arg, index) => arg !== '--local' && arg !== '--workbench' && args[index - 1] !== '--workbench') : args;
-const defaults = ['--repo-path', config.repoPath, '--project', config.project, '--data-dir', config.dataDir, '--retain', String(config.retain), '--port', String(config.port)];
+const defaults = [...(config.repoPath && config.project ? ['--repo-path', config.repoPath, '--project', config.project] : []), '--data-dir', config.dataDir, '--retain', String(config.retain), '--port', String(config.port)];
 const argv = command === 'oss-evidence' || command === 'joern-build'
   ? [path.join(home, 'scripts', 'run-oss-understanding.mjs'), ...args, '--repo-path', config.repoPath, '--project', config.project,
     ...(command === 'joern-build' ? ['--activate-working-data-dir', config.dataDir, '--retain', String(config.retain)] : [])]

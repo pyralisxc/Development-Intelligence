@@ -29,7 +29,7 @@ export async function localCapacity(): Promise<Record<string, unknown>> {
 }
 export async function localLifecycleStatus(): Promise<Record<string, unknown>> {
   const settings = await localSettings();
-  return { settings, history: await localSourceGraphHistory(settings.dataDir, settings.project), storage: await localSourceGraphStorage(settings.dataDir, settings.project), job };
+  return { settings, history: settings.project ? await localSourceGraphHistory(settings.dataDir, settings.project) : null, storage: settings.project ? await localSourceGraphStorage(settings.dataDir, settings.project) : null, job };
 }
 export async function updateLocalSettings(input: Record<string, unknown>): Promise<Settings> {
   reserveTransition();
@@ -51,7 +51,10 @@ export async function updateLocalSettings(input: Record<string, unknown>): Promi
   };
   const graphWorkerHeapMB = optionalHeap('graphWorkerHeapMB', 128), scipHeapMB = optionalHeap('scipHeapMB', 1);
   const { backupDir: _previousBackup, graphWorkerHeapMB: _workerHeap, scipHeapMB: _scipHeap, ...base } = previous;
-  const settings: Settings = { ...base, repoPath: str('repoPath', previous.repoPath), dataDir: str('dataDir', previous.dataDir), scratchDir: str('scratchDir', previous.scratchDir), retain, cacheSize, port,
+  const repoPath = str('repoPath', previous.repoPath);
+  const project = typeof input.project === 'string' && input.project.trim() ? input.project.trim() : previous.project || path.basename(repoPath).replace(/[^A-Za-z0-9._-]+/gu, '-').replace(/^[^A-Za-z0-9]+/u, '');
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/u.test(project)) throw new Error('Project name must use letters, numbers, dots, underscores or hyphens');
+  const settings: Settings = { ...base, repoPath, project, dataDir: str('dataDir', previous.dataDir), scratchDir: str('scratchDir', previous.scratchDir), retain, cacheSize, port,
     ...(graphWorkerHeapMB ? { graphWorkerHeapMB } : {}), ...(scipHeapMB ? { scipHeapMB } : {}),
     ...(typeof input.backupDir === 'string' && input.backupDir.trim() ? { backupDir: path.resolve(input.backupDir.trim()) } : {}) };
   await fs.access(settings.repoPath);
@@ -79,6 +82,7 @@ export async function startLocalOperation(input: Record<string, unknown>): Promi
   const settings = await localSettings();
   const action = input.action;
   if (typeof action !== 'string' || !['build', 'build-revision', 'backup', 'restore', 'unpin', 'reindex'].includes(action)) throw new Error('Unsupported local operation');
+  if (!settings.repoPath || !settings.project) throw new Error('Choose a local project before starting an operation');
   const commands: Record<string, string> = { build: 'working-build', 'build-revision': 'revision-build', backup: 'working-backup', restore: 'working-restore', unpin: 'working-unpin', reindex: 'working-reindex' };
   const args = [fileURLToPath(new URL('../graphCli.js', import.meta.url)), commands[action]!, '--repo-path', settings.repoPath, '--project', settings.project, '--data-dir', settings.dataDir, '--retain', String(settings.retain)];
   if (action === 'build-revision') {

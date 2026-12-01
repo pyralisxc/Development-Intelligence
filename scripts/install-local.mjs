@@ -22,8 +22,9 @@ try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings
 catch (error) { if (error.code !== 'ENOENT') throw error; }
 const dataDir = path.resolve(option('--data-dir', prior.dataDir || path.join(appData, 'development-intelligence-data')));
 const scratchDir = path.resolve(option('--scratch-dir', prior.scratchDir || path.join(dataDir, 'scratch')));
-const repoPath = path.resolve(option('--repo-path', prior.repoPath || process.cwd()));
-const project = option('--project', prior.project || path.basename(repoPath));
+const requestedRepo = option('--repo-path', prior.repoPath || '');
+const repoPath = requestedRepo ? path.resolve(requestedRepo) : '';
+const project = option('--project', prior.project || (repoPath ? path.basename(repoPath) : ''));
 const retain = Number(option('--retain', prior.retain ?? '3'));
 const cacheSize = Number(option('--cache-size', prior.cacheSize ?? '3'));
 const port = Number(option('--port', prior.port ?? '8787'));
@@ -37,11 +38,11 @@ const optionalHeap = (flag, previous, minimum) => {
 const graphWorkerHeapMB = optionalHeap('--graph-worker-heap-mb', prior.graphWorkerHeapMB, 128);
 const scipHeapMB = optionalHeap('--scip-heap-mb', prior.scipHeapMB, 1);
 const desktopDir = path.resolve(option('--desktop-dir', prior.desktopDir || (process.platform === 'win32' ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs') : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'applications'))));
-if (!project || !Number.isSafeInteger(retain) || retain < 1 || !Number.isSafeInteger(cacheSize) || cacheSize < 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Specify a project, positive retention, a non-negative cache size and a port from 1 to 65535');
+if ((repoPath && !project) || (!repoPath && project) || !Number.isSafeInteger(retain) || retain < 1 || !Number.isSafeInteger(cacheSize) || cacheSize < 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Specify a project only with a repository, positive retention, a non-negative cache size and a port from 1 to 65535');
 if (installDir === source || installDir === dataDir || source.startsWith(`${installDir}${path.sep}`)) throw new Error('Choose an install directory separate from the source and data directories');
 await fs.access(path.join(source, 'dist', 'src', 'graphCli.js'));
 await fs.access(path.join(source, 'node_modules'));
-await fs.access(repoPath);
+if (repoPath) await fs.access(repoPath);
 await fs.mkdir(installDir, { recursive: true });
 await fs.mkdir(dataDir, { recursive: true });
 await fs.mkdir(scratchDir, { recursive: true });
@@ -70,7 +71,10 @@ try {
 await fs.copyFile(path.join(source, 'package.json'), path.join(installDir, 'package.json'));
 // Retain the installed dependency manifest alongside the packaged engine.
 await fs.copyFile(path.join(source, 'package-lock.json'), path.join(installDir, 'package-lock.json'));
+try { await fs.copyFile(path.join(source, 'release.json'), path.join(installDir, 'release.json')); }
+catch (error) { if (error.code !== 'ENOENT') throw error; await fs.rm(path.join(installDir, 'release.json'), { force: true }); }
 await fs.copyFile(path.join(source, 'scripts', 'local-launcher.mjs'), path.join(installDir, 'local-launcher.mjs'));
+await fs.copyFile(path.join(source, 'scripts', 'local-home.mjs'), path.join(installDir, 'local-home.mjs'));
 await fs.mkdir(path.join(installDir, 'scripts'), { recursive: true });
 for (const script of ['run-oss-understanding.mjs', 'node-test-events-reporter.mjs']) {
   await fs.copyFile(path.join(source, 'scripts', script), path.join(installDir, 'scripts', script));
@@ -100,7 +104,7 @@ if (process.platform === 'win32') {
   await fs.writeFile(path.join(installDir, 'di-local.cmd'), '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-launcher.mjs" %*\r\n');
   desktop = path.join(desktopDir, 'Development Intelligence Local.lnk');
   const psString = value => `'${value.replace(/'/g, "''")}'`;
-  const script = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut(${psString(desktop)});$s.TargetPath=${psString(path.join(installDir, 'runtime', 'node.exe'))};$s.Arguments=${psString(`"${path.join(installDir, 'local-launcher.mjs')}" open`)};$s.WorkingDirectory=${psString(installDir)};$s.Save()`;
+  const script = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut(${psString(desktop)});$s.TargetPath=${psString(path.join(installDir, 'runtime', 'node.exe'))};$s.Arguments=${psString(`"${path.join(installDir, 'local-home.mjs')}"`)};$s.WorkingDirectory=${psString(installDir)};$s.Save()`;
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8' });
   if (result.status !== 0) throw new Error(`Could not create Start Menu shortcut: ${result.stderr || result.error?.message || result.status}`);
   const protocolScript = path.join(installDir, 'protocol-link.ps1');
@@ -114,8 +118,8 @@ if (process.platform === 'win32') {
   await fs.writeFile(launcher, '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-launcher.mjs" "$@"\n', { mode: 0o755 });
   await fs.chmod(launcher, 0o755);
   desktop = path.join(desktopDir, 'development-intelligence-local.desktop');
-  const desktopExec = launcher.replace(/%/g, '%%').replace(/[\\"`$]/g, '\\$&');
-  await fs.writeFile(desktop, `[Desktop Entry]\nType=Application\nName=Development Intelligence Local\nExec="${desktopExec}" open\nTerminal=false\nCategories=Development;\n`);
+  const desktopQuote = value => `"${value.replace(/%/g, '%%').replace(/[\\"`$]/g, '\\$&')}"`;
+  await fs.writeFile(desktop, `[Desktop Entry]\nType=Application\nName=Development Intelligence Local\nExec=${desktopQuote(installedRuntime)} ${desktopQuote(path.join(installDir, 'local-home.mjs'))}\nTerminal=false\nCategories=Development;\n`);
   const protocolScript = path.join(installDir, 'protocol-link.sh');
   await fs.writeFile(protocolScript, '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n"$app_dir/runtime/node" "$app_dir/local-launcher.mjs" protocol-link "$1"\nprintf "Press Enter to close: "\nread -r unused\n', { mode: 0o755 });
   await fs.chmod(protocolScript, 0o755);

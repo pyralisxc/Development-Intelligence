@@ -531,7 +531,7 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
         const project = requestUrl.searchParams.get('project');
         if (!project) {
           res.writeHead(200, htmlHeaders());
-          res.end(renderProjectChooser(links.projects, links.githubOwners, !computeOnly() && !previewRuntime()));
+          res.end(renderProjectChooser(links.projects, links.githubOwners, !computeOnly() && !previewRuntime(), Boolean(process.env.DEVINT_LOCAL_SETTINGS)));
           return;
         }
         const context = contextFromUrl(requestUrl);

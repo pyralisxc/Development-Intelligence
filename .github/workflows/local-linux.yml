@@ -1,0 +1,49 @@
+name: local-linux
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [preview]
+permissions:
+  contents: read
+concurrency:
+  group: local-linux-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+jobs:
+  local-lifecycle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.23.4
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Build local package
+        run: bash packaging/linux/Build-LocalPackage.sh
+      - name: Start without an account or project
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz -C "$RUNNER_TEMP"
+          "$RUNNER_TEMP/Development-Intelligence-Local/Install-Local.sh" --install-dir "$RUNNER_TEMP/di-local" --data-dir "$RUNNER_TEMP/di-data" --scratch-dir "$RUNNER_TEMP/di-scratch" --desktop-dir "$RUNNER_TEMP/di-shortcuts" --port 18998
+          "$RUNNER_TEMP/di-local/di-local" serve >"$RUNNER_TEMP/di-local.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..60}; do
+            if curl -fsS http://127.0.0.1:18998/workbench >"$RUNNER_TEMP/workbench.html"; then break; fi
+            sleep 1
+          done
+          grep -q 'local-project' "$RUNNER_TEMP/workbench.html"
+          curl -fsS http://127.0.0.1:18998/workbench/local | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{let x=JSON.parse(s);if(x.settings.project||x.job)process.exit(1)})'
+      - name: Preserve local Linux distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: development-intelligence-local-linux-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .package-build/local-linux/*.tar.gz
+          retention-days: 7
+          if-no-files-found: error
