@@ -25,6 +25,13 @@ jobs:
           cache: npm
       - run: npm ci --no-audit --no-fund
       - run: npm run build
+      - name: Exercise developer account linking with Redis
+        run: |
+          if ! command -v redis-server >/dev/null || ! command -v redis-cli >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y redis-server redis-tools
+          fi
+          node scripts/check-developer-access.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

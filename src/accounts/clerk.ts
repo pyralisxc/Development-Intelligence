@@ -1,5 +1,6 @@
 import { createClerkClient } from '@clerk/backend';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { previewDeveloperAllowed } from './developerAccess.js';
 
 export interface AccountIdentity { userId: string; tokenType: 'session_token' | 'oauth_token'; }
 
@@ -12,7 +13,7 @@ export function accountOrigin(req: IncomingMessage): string {
 }
 
 /** Authenticate with Clerk before resolving any account-owned data. */
-export async function authenticateAccount(req: IncomingMessage, res: ServerResponse): Promise<AccountIdentity | null> {
+export async function authenticateAccount(req: IncomingMessage, res: ServerResponse, options: { allowUnlinkedPreview?: boolean } = {}): Promise<AccountIdentity | null> {
   const secretKey = process.env.CLERK_SECRET_KEY?.trim();
   const publishableKey = process.env.CLERK_PUBLISHABLE_KEY?.trim();
   const origin = accountOrigin(req);
@@ -54,6 +55,17 @@ export async function authenticateAccount(req: IncomingMessage, res: ServerRespo
     if (!clientId || !('clientId' in auth) || auth.clientId !== clientId || !('scopes' in auth) || !auth.scopes?.includes('profile')) {
       res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' });
       res.end(JSON.stringify({ error: 'This OAuth client cannot access DI computers' })); return null;
+    }
+  }
+  if (process.env.DEVINT_PREVIEW_DEVELOPER_GATE === '1' && !options.allowUnlinkedPreview) {
+    try {
+      if (!await previewDeveloperAllowed(auth.userId)) {
+        res.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+        res.end(JSON.stringify({ error: 'Preview requires an owner-granted developer account linked to Main.', code: 'DEVELOPER_ACCESS_REQUIRED' })); return null;
+      }
+    } catch {
+      res.writeHead(503, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+      res.end(JSON.stringify({ error: 'Preview developer access cannot currently be verified.' })); return null;
     }
   }
   return { userId: auth.userId, tokenType: state.tokenType };
