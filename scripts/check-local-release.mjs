@@ -43,6 +43,12 @@ else if (process.argv[2] === 'detach') {
   await initializeReleaseState(app, prior, priorRelease, 1);
   await assert.rejects(initializeReleaseState(app, prior, priorRelease, 1), /already has a release record/);
   await withReleaseLease(app, async () => assert.rejects(withReleaseLease(app, async () => {}), /lease is in use/));
+  const candidateManifest = path.join(app, 'versions', candidate, 'release.json');
+  const incompatibleLauncher = { ...release, engineAPI: 2, launcherEngineMin: 2, launcherEngineMax: 2 };
+  await writeFile(candidateManifest, JSON.stringify(incompatibleLauncher));
+  await assert.rejects(activateStagedRelease(app, candidate, incompatibleLauncher), /cannot preserve a compatible rollback/);
+  assert.equal((await readReleaseState(app)).current, prior);
+  await writeFile(candidateManifest, JSON.stringify(release));
   await activateStagedRelease(app, candidate, release);
   assert.equal((await readReleaseState(app)).current, candidate);
   for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs', 'local-release-state.mjs']) await copyFile(path.join('scripts', file), path.join(app, file));

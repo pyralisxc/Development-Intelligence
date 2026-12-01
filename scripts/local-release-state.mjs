@@ -220,7 +220,8 @@ export async function activateStagedRelease(root, id, release) {
     for (const field of ['readMin', 'readMax', 'write']) {
       if (staged.data?.[field] !== release.data?.[field]) throw new Error('Staged release compatibility changed');
     }
-    if (!compatibleRelease(staged, state.dataFormat, current)) throw new Error('This update cannot preserve a compatible rollback');
+    if (!compatibleRelease(staged, state.dataFormat, current) || !Number.isSafeInteger(current.minimumLauncher) || staged.launcherVersion < current.minimumLauncher ||
+        !Number.isSafeInteger(current.engineAPI) || current.engineAPI < staged.launcherEngineMin || current.engineAPI > staged.launcherEngineMax) throw new Error('This update cannot preserve a compatible rollback');
     const next = { format: 1, current: id, launcher: id, previous: state.current, dataFormat: staged.data.write, highest: { ...state.highest, [release.track]: release.sequence } };
     await writeReleaseState(root, next);
     return next;
