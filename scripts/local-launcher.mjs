@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 
@@ -51,7 +51,7 @@ async function startAccountAgent(stateDir, origin) {
   } finally { await log.close(); }
 }
 if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
-  const account = await import(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js'));
+  const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
   const at = args.indexOf('--workbench');
   if (at >= 0 && !args[at + 1]) throw new Error('Provide a Workbench URL after --workbench.');
   let stateDir = command === 'protocol-link' || command === 'account-autostart' ? accountRoot : await accountDirectory(account, at >= 0 ? args[at + 1] : undefined);
@@ -123,7 +123,7 @@ const env = { ...process.env, DEVINT_SCRATCH_DIR: config.scratchDir, DEVINT_LOCA
 if (command === 'open') {
   if (!args.includes('--local')) {
     try {
-      const account = await import(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js'));
+      const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
       const at = args.indexOf('--workbench');
       const origin = await account.accountWorkbenchOrigin(await accountDirectory(account, at >= 0 ? args[at + 1] : undefined));
       const response = await fetch(new URL('/health', origin), { signal: AbortSignal.timeout(3000) });
