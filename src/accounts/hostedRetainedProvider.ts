@@ -25,11 +25,13 @@ export function retainedHostedJobProvider(overrides: Partial<Dependencies> = {})
       if (!job.graphSession || (job.kind !== 'investigation' && job.kind !== 'question')) return await deps.base.start(user, job, token, origin);
       const store = deps.store(user), session = job.graphSession, transport = deps.transport();
       let worker: GraphSessionWorker | undefined;
+      let liveSandbox: Awaited<ReturnType<HostedGraphSessionTransport['getLiveSandbox']>> = null;
       const owner = randomBytes(16).toString('hex');
       for (let attempt = 0; attempt < 150; attempt++) {
         worker = await store.reserveGraphSessionWorker(job, owner);
         if (worker.state === 'ready' && worker.descriptor) {
-          if (await transport.isAlive(worker.descriptor)) break;
+          liveSandbox = await transport.getLiveSandbox(worker.descriptor);
+          if (liveSandbox) break;
           try { await transport.stop(worker.descriptor, worker.allocationId); }
           catch (error) {
             const status = (error as { response?: { status?: number }; status?: number })?.response?.status ?? (error as { status?: number })?.status;
@@ -60,7 +62,7 @@ export function retainedHostedJobProvider(overrides: Partial<Dependencies> = {})
       }
       if (!worker || worker.state !== 'ready' || !worker.descriptor) throw new Error('The graph session worker did not start in time');
       if (!job.claimId || !await store.hostedClaimActive(job.id, job.claimId)) throw new Error('Graph session or job claim is no longer active');
-      const statusFile = await transport.submit(worker.descriptor, job, origin);
+      const statusFile = await transport.submit(worker.descriptor, job, origin, liveSandbox ?? undefined);
       return { sandbox: worker.descriptor.name, command: worker.descriptor.command, statusFile };
     },
     async read(handle, user, job) {

@@ -36,11 +36,12 @@ export class HostedGraphSessionTransport {
     } catch (error) { await sandbox.stop().catch(() => {}); throw error; }
   }
 
-  async submit(session: HostedSessionDescriptor, job: BuildJob, callbackOrigin: string): Promise<string> {
+  async submit(session: HostedSessionDescriptor, job: BuildJob, callbackOrigin: string, liveSandbox?: Sandbox): Promise<string> {
     const key = requestKey(session.identity, job);
     const callback = new URL(callbackOrigin);
     if (!['http:', 'https:'].includes(callback.protocol) || callback.username || callback.password || callback.origin !== callbackOrigin) throw new Error('Invalid hosted callback origin');
-    const sandbox = await this.sdk.get({ name: session.name, ...this.credentials, resume: false });
+    if (liveSandbox && liveSandbox.name !== session.name) throw new Error('Live Sandbox does not match the graph session');
+    const sandbox = liveSandbox ?? await this.sdk.get({ name: session.name, ...this.credentials, resume: false });
     await sandbox.writeFiles([{ path: `${dir}/${key}.request.json`, content: JSON.stringify({ job, callback: { origin: callbackOrigin, userId: session.identity.accountId } }), mode: 0o600 }]);
     return `${dir}/${key}.status.json`;
   }
@@ -65,13 +66,13 @@ export class HostedGraphSessionTransport {
     if (result.exitCode !== 0) throw new Error('Could not discard the temporary hosted result');
   }
 
-  async isAlive(session: HostedSessionDescriptor): Promise<boolean> {
+  async getLiveSandbox(session: HostedSessionDescriptor): Promise<Sandbox | null> {
     try {
       const sandbox = await this.sdk.get({ name: session.name, ...this.credentials, resume: false });
-      return (await sandbox.getCommand(session.command)).exitCode === null;
+      return (await sandbox.getCommand(session.command)).exitCode === null ? sandbox : null;
     } catch (error) {
       const status = (error as { response?: { status?: number }; status?: number })?.response?.status ?? (error as { status?: number })?.status;
-      if (status === 404 || status === 410) return false;
+      if (status === 404 || status === 410) return null;
       throw error;
     }
   }
