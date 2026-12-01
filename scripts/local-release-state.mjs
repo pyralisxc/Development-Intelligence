@@ -45,12 +45,13 @@ export async function readReleaseState(root) {
 export async function withReleaseLease(root, operation, kind = 'activation') {
   const resolved = await fs.realpath(root);
   if (!['activation', 'preparation', 'task'].includes(kind)) throw new Error('Invalid release operation');
-  const digest = createHash('sha256').update(`${kind}:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`).digest();
-  const port = 49152 + digest.readUInt16BE(2) % 16384;
+  const digest = createHash('sha256').update(`${kind}:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`).digest('hex');
+  // Local sockets are released on exit and cannot collide with network ports.
+  const address = process.platform === 'win32' ? `\\\\.\\pipe\\di-release-${digest}` : `\0di-release-${digest}`;
   const server = createServer(socket => socket.destroy());
   await new Promise((resolve, reject) => {
     server.once('error', error => reject(error.code === 'EADDRINUSE' ? new Error('Another release operation is active or its local lease is in use') : error));
-    server.listen({ host: '127.0.0.1', port, exclusive: true }, resolve);
+    server.listen({ path: address, exclusive: true }, resolve);
   });
   try { return await operation(); }
   finally { await new Promise(resolve => server.close(resolve)); }
