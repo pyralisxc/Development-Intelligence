@@ -3,13 +3,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createPublicKey, randomUUID } from 'node:crypto';
+import { stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
+const versioned = args.includes('--versioned');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
 if (args.includes('--help')) {
-  console.log('node scripts/install-local.mjs --repo-path PATH [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
+  console.log('node scripts/install-local.mjs [--versioned] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
   process.exit(0);
 }
 if (!['linux', 'win32'].includes(process.platform)) throw new Error('Local installation currently supports Linux and Windows');
@@ -17,8 +19,8 @@ const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(N
 if (nodeMajor < 22 || (nodeMajor === 22 && (nodeMinor < 23 || (nodeMinor === 23 && nodePatch < 4))) || (nodeMajor === 23 && nodeMinor < 4)) throw new Error('Node.js 22.23.4 or 23.4 (or a later supported version) is required to install');
 const appData = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
 const installDir = path.resolve(option('--install-dir', path.join(appData, 'development-intelligence-local')));
-let prior = {};
-try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); }
+let prior = {}, priorExists = false;
+try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); priorExists = true; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
 const dataDir = path.resolve(option('--data-dir', prior.dataDir || path.join(appData, 'development-intelligence-data')));
 const scratchDir = path.resolve(option('--scratch-dir', prior.scratchDir || path.join(dataDir, 'scratch')));
@@ -40,12 +42,37 @@ const scipHeapMB = optionalHeap('--scip-heap-mb', prior.scipHeapMB, 1);
 const desktopDir = path.resolve(option('--desktop-dir', prior.desktopDir || (process.platform === 'win32' ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs') : path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'applications'))));
 if ((repoPath && !project) || (!repoPath && project) || !Number.isSafeInteger(retain) || retain < 1 || !Number.isSafeInteger(cacheSize) || cacheSize < 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Specify a project only with a repository, positive retention, a non-negative cache size and a port from 1 to 65535');
 if (installDir === source || installDir === dataDir || source.startsWith(`${installDir}${path.sep}`)) throw new Error('Choose an install directory separate from the source and data directories');
+if (versioned) {
+  if (priorExists) throw new Error('Existing installations need the migration path; this option creates a new installation.');
+  const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
+  if (within(installDir, dataDir) || within(dataDir, installDir) || within(installDir, scratchDir) || within(scratchDir, installDir)) throw new Error('Choose separate installation, data and scratch directories.');
+  const existingInstall = await fs.readdir(installDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  if (existingInstall.length) throw new Error('A new versioned installation needs an empty installation directory.');
+  const existingData = await fs.readdir(dataDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });
+  if (existingData.length) throw new Error('A new versioned installation needs an empty data directory.');
+}
 await fs.access(path.join(source, 'dist', 'src', 'graphCli.js'));
 await fs.access(path.join(source, 'node_modules'));
 if (repoPath) await fs.access(repoPath);
 await fs.mkdir(installDir, { recursive: true });
 await fs.mkdir(dataDir, { recursive: true });
 await fs.mkdir(scratchDir, { recursive: true });
+let initialRelease, initialId;
+if (versioned) {
+  initialRelease = JSON.parse((await fs.readFile(path.join(source, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
+  const trust = JSON.parse(await fs.readFile(path.join(source, 'release-trust.json'), 'utf8'));
+  if (!['main', 'preview'].includes(initialRelease.track) || !Number.isSafeInteger(initialRelease.sequence) || initialRelease.sequence < 1 ||
+      initialRelease.platform !== process.platform || initialRelease.architecture !== process.arch ||
+      trust?.format !== 1 || typeof trust.keys?.[initialRelease.track] !== 'string') throw new Error('This package is not configured as a versioned release for this computer.');
+  try {
+    if (createPublicKey(trust.keys[initialRelease.track]).asymmetricKeyType !== 'ed25519') throw new Error();
+    const origin = new URL(initialRelease.track === 'main' ? trust.mainOrigin : trust.previewOrigin);
+    if (origin.protocol !== 'https:' || origin.origin !== (initialRelease.track === 'main' ? trust.mainOrigin : trust.previewOrigin)) throw new Error();
+  } catch { throw new Error('The package release trust configuration is invalid.'); }
+  initialId = await stageReleaseDirectory(installDir, source, initialRelease);
+  for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs', 'local-release-state.mjs']) await fs.copyFile(path.join(source, 'scripts', file), path.join(installDir, file));
+  await fs.copyFile(path.join(source, 'release-trust.json'), path.join(installDir, 'release-trust.json'));
+} else {
 await fs.cp(path.join(source, 'dist'), path.join(installDir, 'dist'), { recursive: true });
 // Stage dependencies separately: copying over an existing installation can
 // follow old absolute links back into the source checkout, and can leave stale
@@ -79,6 +106,7 @@ await fs.mkdir(path.join(installDir, 'scripts'), { recursive: true });
 for (const script of ['run-oss-understanding.mjs', 'node-test-events-reporter.mjs']) {
   await fs.copyFile(path.join(source, 'scripts', script), path.join(installDir, 'scripts', script));
 }
+}
 await fs.mkdir(path.join(installDir, 'runtime'), { recursive: true });
 const nodeName = process.platform === 'win32' ? 'node.exe' : 'node';
 const installedRuntime = path.join(installDir, 'runtime', nodeName);
@@ -93,35 +121,36 @@ if (!sameRuntime) {
   } finally { await fs.rm(stagedRuntime, { force: true }); }
 }
 await fs.writeFile(path.join(installDir, 'local-settings.json'), JSON.stringify({ ...prior, installDir, dataDir, scratchDir, desktopDir, repoPath, project, retain, cacheSize, port, graphWorkerHeapMB, scipHeapMB }, null, 2));
+if (versioned) await initializeReleaseState(installDir, initialId, initialRelease, 1);
 // Older releases registered a linked worker at login. Connections are now started explicitly.
 const priorStartupDir = process.platform === 'win32'
   ? path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup')
   : path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'autostart');
-await fs.rm(path.join(priorStartupDir, process.platform === 'win32' ? 'Development Intelligence Linked Computer.vbs' : 'development-intelligence-linked-computer.desktop'), { force: true });
+if (!versioned) await fs.rm(path.join(priorStartupDir, process.platform === 'win32' ? 'Development Intelligence Linked Computer.vbs' : 'development-intelligence-linked-computer.desktop'), { force: true });
 await fs.mkdir(desktopDir, { recursive: true });
 let desktop;
 if (process.platform === 'win32') {
-  await fs.writeFile(path.join(installDir, 'di-local.cmd'), '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-launcher.mjs" %*\r\n');
+  await fs.writeFile(path.join(installDir, 'di-local.cmd'), versioned ? '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-bootstrap.mjs" command %*\r\n' : '@echo off\r\n"%~dp0runtime\\node.exe" "%~dp0local-launcher.mjs" %*\r\n');
   desktop = path.join(desktopDir, 'Development Intelligence Local.lnk');
   const psString = value => `'${value.replace(/'/g, "''")}'`;
-  const script = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut(${psString(desktop)});$s.TargetPath=${psString(path.join(installDir, 'runtime', 'node.exe'))};$s.Arguments=${psString(`"${path.join(installDir, 'local-home.mjs')}"`)};$s.WorkingDirectory=${psString(installDir)};$s.Save()`;
+  const script = `$s=(New-Object -ComObject WScript.Shell).CreateShortcut(${psString(desktop)});$s.TargetPath=${psString(path.join(installDir, 'runtime', 'node.exe'))};$s.Arguments=${psString(versioned ? `"${path.join(installDir, 'local-bootstrap.mjs')}" home` : `"${path.join(installDir, 'local-home.mjs')}"`)};$s.WorkingDirectory=${psString(installDir)};$s.Save()`;
   const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { encoding: 'utf8' });
   if (result.status !== 0) throw new Error(`Could not create Start Menu shortcut: ${result.stderr || result.error?.message || result.status}`);
   const protocolScript = path.join(installDir, 'protocol-link.ps1');
-  await fs.writeFile(protocolScript, 'param([string]$Link)\r\n& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "local-launcher.mjs") protocol-link $Link\r\nRead-Host "Press Enter to close"\r\n');
+  await fs.writeFile(protocolScript, versioned ? 'param([string]$Link)\r\n& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "local-bootstrap.mjs") command protocol-link $Link\r\nRead-Host "Press Enter to close"\r\n' : 'param([string]$Link)\r\n& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "local-launcher.mjs") protocol-link $Link\r\nRead-Host "Press Enter to close"\r\n');
   const command = `"${path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')}" -NoProfile -ExecutionPolicy Bypass -File "${protocolScript}" "%1"`;
   const register = `$p='HKCU:\\Software\\Classes\\devint';New-Item -Path $p -Force | Out-Null;Set-Item -LiteralPath $p -Value 'URL:Development Intelligence';New-ItemProperty -LiteralPath $p -Name 'URL Protocol' -Value '' -PropertyType String -Force | Out-Null;New-Item -Path "$p\\shell\\open\\command" -Force | Out-Null;Set-Item -LiteralPath "$p\\shell\\open\\command" -Value ${psString(command)}`;
   const registered = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(register, 'utf16le').toString('base64')], { encoding: 'utf8' });
   if (registered.status !== 0) throw new Error(`Could not register the computer link: ${registered.stderr || registered.error?.message || registered.status}`);
 } else {
   const launcher = path.join(installDir, 'di-local');
-  await fs.writeFile(launcher, '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-launcher.mjs" "$@"\n', { mode: 0o755 });
+  await fs.writeFile(launcher, versioned ? '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-bootstrap.mjs" command "$@"\n' : '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\nexec "$app_dir/runtime/node" "$app_dir/local-launcher.mjs" "$@"\n', { mode: 0o755 });
   await fs.chmod(launcher, 0o755);
   desktop = path.join(desktopDir, 'development-intelligence-local.desktop');
   const desktopQuote = value => `"${value.replace(/%/g, '%%').replace(/[\\"`$]/g, '\\$&')}"`;
-  await fs.writeFile(desktop, `[Desktop Entry]\nType=Application\nName=Development Intelligence Local\nExec=${desktopQuote(installedRuntime)} ${desktopQuote(path.join(installDir, 'local-home.mjs'))}\nTerminal=false\nCategories=Development;\n`);
+  await fs.writeFile(desktop, `[Desktop Entry]\nType=Application\nName=Development Intelligence Local\nExec=${desktopQuote(installedRuntime)} ${desktopQuote(path.join(installDir, versioned ? 'local-bootstrap.mjs' : 'local-home.mjs'))}${versioned ? ' home' : ''}\nTerminal=false\nCategories=Development;\n`);
   const protocolScript = path.join(installDir, 'protocol-link.sh');
-  await fs.writeFile(protocolScript, '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n"$app_dir/runtime/node" "$app_dir/local-launcher.mjs" protocol-link "$1"\nprintf "Press Enter to close: "\nread -r unused\n', { mode: 0o755 });
+  await fs.writeFile(protocolScript, versioned ? '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n"$app_dir/runtime/node" "$app_dir/local-bootstrap.mjs" command protocol-link "$1"\nprintf "Press Enter to close: "\nread -r unused\n' : '#!/bin/sh\napp_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)\n"$app_dir/runtime/node" "$app_dir/local-launcher.mjs" protocol-link "$1"\nprintf "Press Enter to close: "\nread -r unused\n', { mode: 0o755 });
   await fs.chmod(protocolScript, 0o755);
   const applications = path.join(process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share'), 'applications');
   await fs.mkdir(applications, { recursive: true });

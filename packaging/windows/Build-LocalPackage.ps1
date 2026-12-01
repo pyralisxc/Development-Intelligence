@@ -17,7 +17,9 @@ try {
   $track = if ($env:GITHUB_REF -eq 'refs/heads/preview') { 'preview' } elseif ($env:GITHUB_REF -eq 'refs/heads/main') { 'main' } else { 'development' }
   if (& git status --porcelain --untracked-files=normal) { $revision = $null; $track = 'development' }
   $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
-  @{ version = $version; sourceRevision = $revision; track = $track; platform = 'win32'; architecture = 'x64'; data = @{ readMin = 1; readMax = 1; write = 1 } } | ConvertTo-Json | Set-Content (Join-Path $bundle 'release.json') -Encoding utf8
+  $sequence = if ($env:GITHUB_RUN_NUMBER -match '^[0-9]+$') { [long]$env:GITHUB_RUN_NUMBER } else { 0 }
+  @{ version = $version; sourceRevision = $revision; track = $track; sequence = $sequence; platform = 'win32'; architecture = 'x64'; data = @{ readMin = 1; readMax = 1; write = 1 } } | ConvertTo-Json | Set-Content (Join-Path $bundle 'release.json') -Encoding utf8
+  if (Test-Path (Join-Path $root 'packaging\release-trust.json')) { Copy-Item (Join-Path $root 'packaging\release-trust.json') $bundle }
   Copy-Item (Join-Path $root 'scripts\install-local.mjs'), (Join-Path $root 'scripts\local-launcher.mjs'), (Join-Path $root 'scripts\local-home.mjs'), (Join-Path $root 'scripts\local-bootstrap.mjs'), (Join-Path $root 'scripts\local-process-guard.mjs'), (Join-Path $root 'scripts\local-release-state.mjs'), (Join-Path $root 'scripts\local-release-verification.mjs'), (Join-Path $root 'scripts\local-release-download.mjs'), (Join-Path $root 'scripts\local-release-prepare.mjs'), (Join-Path $root 'scripts\local-release-apply.mjs'), (Join-Path $root 'scripts\local-release-probe.mjs'), (Join-Path $root 'scripts\local-release-task.mjs'), (Join-Path $root 'scripts\run-oss-understanding.mjs'), (Join-Path $root 'scripts\node-test-events-reporter.mjs') (Join-Path $bundle 'scripts')
   Copy-Item (Get-Command node).Source (Join-Path $bundle 'runtime\node.exe')
   Copy-Item (Join-Path $PSScriptRoot 'Install-Local.ps1'), (Join-Path $PSScriptRoot 'Install-Local.cmd') $bundle

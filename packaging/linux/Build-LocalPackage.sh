@@ -16,8 +16,9 @@ cp "$(command -v node)" "$bundle/runtime/node"
 revision=$(git rev-parse HEAD)
 case "${GITHUB_REF:-}" in refs/heads/main) track=main;; refs/heads/preview) track=preview;; *) track=development;; esac
 if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then revision=; track=development; fi
-DI_PACKAGE_REVISION="$revision" DI_PACKAGE_TRACK="$track" node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json","utf8")); fs.writeFileSync(process.argv[1],JSON.stringify({version:p.version,sourceRevision:process.env.DI_PACKAGE_REVISION||null,track:process.env.DI_PACKAGE_TRACK,platform:process.platform,architecture:process.arch,data:{readMin:1,readMax:1,write:1}},null,2)+"\n");' "$bundle/release.json"
+DI_PACKAGE_REVISION="$revision" DI_PACKAGE_TRACK="$track" node --input-type=module -e 'import fs from "node:fs"; const p=JSON.parse(fs.readFileSync("package.json","utf8")); fs.writeFileSync(process.argv[1],JSON.stringify({version:p.version,sourceRevision:process.env.DI_PACKAGE_REVISION||null,track:process.env.DI_PACKAGE_TRACK,sequence:Number(process.env.GITHUB_RUN_NUMBER||0),platform:process.platform,architecture:process.arch,data:{readMin:1,readMax:1,write:1}},null,2)+"\n");' "$bundle/release.json"
 cp "$bundle/release.json" "$out/release.json"
+if [ -f packaging/release-trust.json ]; then cp packaging/release-trust.json "$bundle/release-trust.json"; fi
 cat > "$bundle/Install-Local.sh" <<'EOF'
 #!/bin/sh
 set -eu

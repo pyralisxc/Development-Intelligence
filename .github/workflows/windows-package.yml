@@ -82,6 +82,33 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/check-local-release-handoff.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install a fresh versioned launcher
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $PWD '.package-build/local-windows/Development-Intelligence-Local'
+          $metadata = Join-Path $bundle 'release.json'
+          $trust = Join-Path $bundle 'release-trust.json'
+          $originalMetadata = [IO.File]::ReadAllBytes($metadata)
+          $originalTrust = if (Test-Path $trust) { [IO.File]::ReadAllBytes($trust) } else { $null }
+          try {
+            @'
+          const fs = require('fs'), path = require('path'), crypto = require('crypto');
+          const bundle = process.argv[2], file = path.join(bundle, 'release.json');
+          const meta = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+          meta.track = 'main'; meta.sequence = 1; meta.sourceRevision = 'a'.repeat(40);
+          fs.writeFileSync(file, JSON.stringify(meta));
+          const key = crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
+          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 1, mainOrigin: 'https://main.test', keys: { main: key } }));
+          '@ | node - $bundle
+            if ($LASTEXITCODE -ne 0) { throw 'Could not prepare versioned installation fixture.' }
+            & "$bundle/Install-Local.ps1" -Versioned -InstallDir "$env:RUNNER_TEMP/di-versioned" -DataDir "$env:RUNNER_TEMP/di-versioned-data" -ScratchDir "$env:RUNNER_TEMP/di-versioned-scratch" -DesktopDir "$env:RUNNER_TEMP/di-versioned-shortcuts" -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw 'Versioned installation failed.' }
+            $status = & "$env:RUNNER_TEMP/di-versioned/di-local.cmd" account-status 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $status -notmatch 'not linked') { throw "Unexpected versioned account status: $status" }
+          } finally {
+            [IO.File]::WriteAllBytes($metadata, $originalMetadata)
+            if ($null -eq $originalTrust) { Remove-Item -LiteralPath $trust -Force -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllBytes($trust, $originalTrust) }
+          }
       - name: Preserve local Windows distribution
         uses: actions/upload-artifact@v4
         with:

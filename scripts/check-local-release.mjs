@@ -24,7 +24,7 @@ try {
     const source = path.join(root, name);
     for (const dir of ['dist/src/accounts', 'scripts', 'node_modules', 'runtime']) await mkdir(path.join(source, dir), { recursive: true });
     await copyFile(process.execPath, path.join(source, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node'));
-    const release = { sourceRevision: char.repeat(40), track, version: '2.9.0', platform: process.platform, architecture: process.arch, data: { readMin: 1, readMax: 1, write: 1 } };
+    const release = { sourceRevision: char.repeat(40), track, sequence: char === 'b' ? 2 : 1, version: '2.9.0', platform: process.platform, architecture: process.arch, data: { readMin: 1, readMax: 1, write: 1 } };
     await writeFile(path.join(source, 'release.json'), JSON.stringify(release));
     await writeFile(path.join(source, 'package.json'), '{"type":"module"}');
     for (const file of ['dist/src/graphCli.js', 'scripts/local-home.mjs']) await writeFile(path.join(source, file), '');
@@ -40,8 +40,6 @@ else if (process.argv[2] === 'detach') {
   }
   const [prior, priorRelease] = await packageDirectory('prior', 'a');
   const [candidate, release] = await packageDirectory('candidate', 'b');
-  priorRelease.sequence = 1;
-  release.sequence = 2;
   await initializeReleaseState(app, prior, priorRelease, 1);
   await assert.rejects(initializeReleaseState(app, prior, priorRelease, 1), /already has a release record/);
   await withReleaseLease(app, async () => assert.rejects(withReleaseLease(app, async () => {}), /lease is in use/));
@@ -122,12 +120,17 @@ else if (process.argv[2] === 'detach') {
   };
   const releaseFile = path.join(root, 'release.json');
   await writeFile(releaseFile, JSON.stringify(release));
+  const releaseFiles = new Map([['2', releaseFile]]);
+  for (const sequence of ['1', '3', '4']) {
+    const file = path.join(root, `release-${sequence}.json`);
+    await writeFile(file, JSON.stringify({ ...release, sequence: Number(sequence) })); releaseFiles.set(sequence, file);
+  }
   await writeFile(file, bytes);
   const publishEnv = { DEVINT_RELEASE_BLOB_TOKEN: 'test-only', DEVINT_RELEASE_SIGNING_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }),
     GITHUB_REF: 'refs/heads/main', GITHUB_SHA: release.sourceRevision, GITHUB_RUN_NUMBER: '2' };
   await publishLocalRelease({ archive: file, metadataPath: releaseFile, env: publishEnv, storage: publisherStore });
-  await Promise.all(['3', '4'].map(sequence => publishLocalRelease({ archive: file, metadataPath: releaseFile, env: { ...publishEnv, GITHUB_RUN_NUMBER: sequence }, storage: publisherStore })));
-  await publishLocalRelease({ archive: file, metadataPath: releaseFile, env: { ...publishEnv, GITHUB_RUN_NUMBER: '1' }, storage: publisherStore });
+  await Promise.all(['3', '4'].map(sequence => publishLocalRelease({ archive: file, metadataPath: releaseFiles.get(sequence), env: { ...publishEnv, GITHUB_RUN_NUMBER: sequence }, storage: publisherStore })));
+  await publishLocalRelease({ archive: file, metadataPath: releaseFiles.get('1'), env: { ...publishEnv, GITHUB_RUN_NUMBER: '1' }, storage: publisherStore });
   const latestName = `releases/main/${process.platform}/${process.arch}/latest.json`;
   const published = JSON.parse(objects.get(latestName).body.toString('utf8'));
   assert.equal(JSON.parse(Buffer.from(published.payload, 'base64url').toString('utf8')).sequence, 4);
@@ -173,6 +176,7 @@ else if (process.argv[2] === 'detach') {
   await assert.rejects(readFile(path.join(root, 'evil')));
   const fullRoot = path.join(root, 'full'), fullBundle = path.join(fullRoot, 'Development-Intelligence-Local');
   await mkdir(fullRoot); await cp(path.join(root, 'candidate'), fullBundle, { recursive: true });
+  await writeFile(path.join(fullBundle, 'release.json'), JSON.stringify({ ...release, sequence: 5 }));
   const fullArchive = path.join(root, 'full-package');
   if (process.platform === 'win32') {
     const fullZip = new yazl.ZipFile();

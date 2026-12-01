@@ -40,6 +40,28 @@ jobs:
           done
           grep -q 'local-project' "$RUNNER_TEMP/workbench.html"
           curl -fsS http://127.0.0.1:18998/workbench/local | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{let x=JSON.parse(s);if(x.settings.project||x.job)process.exit(1)})'
+      - name: Install a fresh versioned launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/Development-Intelligence-Local"
+          cp "$bundle/release.json" "$RUNNER_TEMP/original-release.json"
+          if [ -f "$bundle/release-trust.json" ]; then cp "$bundle/release-trust.json" "$RUNNER_TEMP/original-release-trust.json"; fi
+          restore() {
+            cp "$RUNNER_TEMP/original-release.json" "$bundle/release.json"
+            if [ -f "$RUNNER_TEMP/original-release-trust.json" ]; then cp "$RUNNER_TEMP/original-release-trust.json" "$bundle/release-trust.json"; else rm -f "$bundle/release-trust.json"; fi
+          }
+          trap restore EXIT
+          node - "$bundle" <<'NODE'
+          const fs = require('fs'), path = require('path'), crypto = require('crypto');
+          const bundle = process.argv[2], meta = JSON.parse(fs.readFileSync(path.join(bundle, 'release.json'), 'utf8'));
+          meta.track = 'main'; meta.sequence = 1; meta.sourceRevision = 'a'.repeat(40);
+          fs.writeFileSync(path.join(bundle, 'release.json'), JSON.stringify(meta));
+          const key = crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
+          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 1, mainOrigin: 'https://main.test', keys: { main: key } }));
+          NODE
+          "$bundle/Install-Local.sh" --versioned --install-dir "$RUNNER_TEMP/di-versioned" --data-dir "$RUNNER_TEMP/di-versioned-data" --scratch-dir "$RUNNER_TEMP/di-versioned-scratch" --desktop-dir "$RUNNER_TEMP/di-versioned-shortcuts" --port 18997
+          "$RUNNER_TEMP/di-versioned/di-local" account-status | grep -q 'not linked'
       - name: Preserve local Linux distribution
         uses: actions/upload-artifact@v4
         with:

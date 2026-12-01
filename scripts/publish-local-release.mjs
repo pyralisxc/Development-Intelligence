@@ -14,7 +14,7 @@ if (!archive || !metadataPath || !token || !privateKeyText || !['refs/heads/main
     !/^[a-f0-9]{40}$/u.test(revision ?? '') || !Number.isSafeInteger(sequence) || sequence < 1) throw new Error('Release job configuration is incomplete');
 const track = ref === 'refs/heads/main' ? 'main' : 'preview';
 const packageMetadata = JSON.parse((await fs.readFile(metadataPath, 'utf8')).replace(/^\uFEFF/u, ''));
-if (packageMetadata.track !== track || packageMetadata.sourceRevision !== revision ||
+if (packageMetadata.track !== track || packageMetadata.sourceRevision !== revision || packageMetadata.sequence !== sequence ||
     !['win32', 'linux'].includes(packageMetadata.platform) || !['x64', 'arm64'].includes(packageMetadata.architecture) ||
     typeof packageMetadata.version !== 'string' || !/^[0-9A-Za-z.+-]{1,80}$/u.test(packageMetadata.version)) throw new Error('Package identity does not match the release job');
 const data = packageMetadata.data;

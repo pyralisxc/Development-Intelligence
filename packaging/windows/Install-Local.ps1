@@ -11,6 +11,7 @@ param(
   [int]$ScipHeapMB = 0,
   [int]$Port = 0,
   [switch]$SkipInitialBuild,
+  [switch]$Versioned,
   [switch]$NonInteractive
 )
 $ErrorActionPreference = 'Stop'
@@ -26,6 +27,7 @@ if (-not $NonInteractive) {
   if (-not $Port) { $value = Read-Host 'Workbench port (Enter keeps the default)'; if ($value) { $Port = [int]$value } }
 }
 $arguments = @($installer)
+if ($Versioned) { $arguments += '--versioned' }
 if ($RepoPath) { $arguments += @('--repo-path', $RepoPath) }
 if ($Retain) { $arguments += @('--retain', "$Retain") }
 if ($GraphWorkerHeapMB) { $arguments += @('--graph-worker-heap-mb', "$GraphWorkerHeapMB") }

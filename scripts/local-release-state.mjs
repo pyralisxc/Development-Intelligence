@@ -9,6 +9,15 @@ const versionName = /^[a-f0-9]{40}-[a-f0-9]{16}$/u;
 const stateName = 'release-state.json';
 
 function statePath(root) { return path.join(root, stateName); }
+async function renameWithRetry(source, destination) {
+  for (let attempt = 0; ; attempt++) {
+    try { await fs.rename(source, destination); return; }
+    catch (error) {
+      if (process.platform !== 'win32' || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code) || attempt >= 29) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  }
+}
 function checkState(state) {
   if (!state || state.format !== 1 || !versionName.test(state.current) ||
       (state.previous !== null && !versionName.test(state.previous)) ||
@@ -72,7 +81,7 @@ export async function stageReleaseDirectory(root, source, release) {
   }
   if (!/^[a-f0-9]{40}$/u.test(release?.sourceRevision ?? '')) throw new Error('Invalid release revision');
   const manifest = JSON.parse((await fs.readFile(path.join(input, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
-  for (const field of ['sourceRevision', 'version', 'track', 'platform', 'architecture']) {
+  for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
     if (manifest[field] !== release[field]) throw new Error(`Package ${field} does not match signed metadata`);
   }
   for (const field of ['readMin', 'readMax', 'write']) {
@@ -83,6 +92,17 @@ export async function stageReleaseDirectory(root, source, release) {
   for (const file of ['package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'node_modules', release.platform === 'win32' ? 'runtime/node.exe' : 'runtime/node']) {
     await fs.access(path.join(input, file));
   }
+  const checkLinks = async directory => {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const target = path.join(directory, entry.name);
+      if (entry.isSymbolicLink()) {
+        const resolved = await fs.realpath(target), fromPackage = path.relative(input, resolved);
+        if (!fromPackage || fromPackage === '..' || fromPackage.startsWith(`..${path.sep}`) || path.isAbsolute(fromPackage)) throw new Error('Release package contains a link outside its bundle');
+      } else if (entry.isDirectory()) await checkLinks(target);
+      else if (!entry.isFile()) throw new Error('Release package contains an unsupported filesystem entry');
+    }
+  };
+  await checkLinks(input);
   const versions = path.join(base, 'versions');
   await fs.mkdir(versions, { recursive: true });
   const id = `${release.sourceRevision}-${randomBytes(8).toString('hex')}`;
@@ -97,8 +117,8 @@ export async function stageReleaseDirectory(root, source, release) {
     for (const name of ['local-home.mjs', 'local-launcher.mjs']) {
       await fs.copyFile(path.join(staging, 'scripts', name), path.join(staging, name));
     }
-    await fs.rename(staging, final);
-  } finally { if (ownsStaging) await fs.rm(staging, { recursive: true, force: true }); }
+    await renameWithRetry(staging, final);
+  } finally { if (ownsStaging) await fs.rm(staging, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); }
   return id;
 }
 
@@ -127,7 +147,7 @@ export async function writeReleaseState(root, state) {
     await file.writeFile(`${JSON.stringify(state)}\n`);
     await file.sync();
     await file.close(); file = null;
-    await fs.rename(tmp, statePath(dir));
+    await renameWithRetry(tmp, statePath(dir));
   } finally {
     await file?.close();
     await fs.rm(tmp, { force: true });
@@ -155,7 +175,7 @@ export async function initializeReleaseState(root, id, release, dataFormat) {
     try { await fs.access(statePath(root)); throw new Error('This installation already has a release record'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     const staged = await versionManifest(root, id);
-    for (const field of ['sourceRevision', 'version', 'track', 'platform', 'architecture']) {
+    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
       if (staged[field] !== release[field]) throw new Error('Staged release identity changed');
     }
     for (const field of ['readMin', 'readMax', 'write']) {
@@ -178,7 +198,7 @@ export async function activateStagedRelease(root, id, release) {
     if (state.current === id) throw new Error('This release is already active');
     if (!['main', 'preview'].includes(release.track) || !Number.isSafeInteger(release.sequence) || release.sequence < state.highest[release.track]) throw new Error('This release is older than the highest verified release for its track');
     const staged = await versionManifest(root, id), current = await versionManifest(root, state.current);
-    for (const field of ['sourceRevision', 'version', 'track', 'platform', 'architecture']) {
+    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
       if (staged[field] !== release[field]) throw new Error('Staged release identity changed');
     }
     for (const field of ['readMin', 'readMax', 'write']) {
