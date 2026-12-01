@@ -28,6 +28,8 @@ jobs:
         run: node scripts/check-release-sigstore.mjs
       - name: Build local package
         run: bash packaging/linux/Build-LocalPackage.sh
+      - name: Exercise the built Workbench update and rollback
+        run: node scripts/check-real-launcher-release.mjs
       - name: Start without an account or project
         shell: bash
         run: |
