@@ -32,6 +32,11 @@ jobs:
             sudo apt-get install -y redis-server redis-tools
           fi
           node scripts/check-developer-access.mjs
+      - name: Exercise local release and sign-in lifecycle
+        run: |
+          node scripts/check-local-release.mjs
+          node scripts/check-local-authorization.mjs
+          node scripts/check-local-release-handoff.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

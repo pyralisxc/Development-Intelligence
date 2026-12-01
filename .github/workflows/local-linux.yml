@@ -3,7 +3,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [preview]
+    branches: [main, preview]
 permissions:
   contents: read
 concurrency:
@@ -47,3 +47,27 @@ jobs:
           path: .package-build/local-linux/*.tar.gz
           retention-days: 7
           if-no-files-found: error
+      - name: Publish Preview release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_PREVIEW_RELEASE_BLOB_TOKEN }}
+          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_PREVIEW_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          if [[ -z "$DEVINT_RELEASE_BLOB_TOKEN" || -z "$DEVINT_RELEASE_SIGNING_KEY" ]]; then
+            echo 'Preview release publishing is not configured.'
+            exit 0
+          fi
+          node scripts/publish-local-release.mjs .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz .package-build/local-linux/release.json
+      - name: Publish Main release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_MAIN_RELEASE_BLOB_TOKEN }}
+          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_MAIN_RELEASE_SIGNING_KEY }}
+        shell: bash
+        run: |
+          if [[ -z "$DEVINT_RELEASE_BLOB_TOKEN" || -z "$DEVINT_RELEASE_SIGNING_KEY" ]]; then
+            echo 'Main release publishing is not configured.'
+            exit 0
+          fi
+          node scripts/publish-local-release.mjs .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz .package-build/local-linux/release.json

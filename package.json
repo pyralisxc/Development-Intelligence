@@ -38,6 +38,7 @@
     "@sourcegraph/scip-python": "0.6.8",
     "@sourcegraph/scip-typescript": "0.6.2",
     "@upstash/redis": "1.38.4",
+    "@vercel/blob": "^2.9.0",
     "@vercel/drives": "^1.0.0",
     "@vercel/sandbox": "^4.1.0",
     "codemirror": "^6.0.2",
@@ -46,16 +47,19 @@
     "graphology-layout-forceatlas2": "0.10.1",
     "npm": "10.9.2",
     "sigma": "3.0.3",
+    "tar": "^8.0.4",
     "tree-sitter": "0.25.1",
     "tree-sitter-bash": "0.25.1",
     "tree-sitter-powershell": "0.26.6",
     "typescript": "5.8.3",
     "wink-eng-lite-web-model": "1.8.1",
     "wink-nlp": "2.4.0",
-    "wordpos": "2.1.0"
+    "wordpos": "2.1.0",
+    "yauzl": "^3.4.0"
   },
   "devDependencies": {
     "@types/node": "22.20.3",
-    "esbuild": "0.28.2"
+    "esbuild": "0.28.2",
+    "yazl": "^3.3.1"
   }
 }

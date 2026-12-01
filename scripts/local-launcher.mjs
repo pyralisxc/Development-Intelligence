@@ -19,6 +19,7 @@ async function removeAccountAutostart() {
 }
 
 const accountRoot = path.join(config.dataDir, 'account');
+const releaseAccountRoot = path.join(config.dataDir, 'release-account');
 function workbenchOrigin(value) {
   const url = new URL(value);
   if (url.origin !== value || url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Use an HTTPS Workbench origin or a local loopback address');
@@ -82,6 +83,19 @@ async function checkOlderConnections() {
     try { process.kill(pid, 0); throw new Error('A computer connection is already active. Pause it before connecting another Workbench.'); }
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
+}
+if (command === 'release-signin' || command === 'release-signout' || command === 'release-check') {
+  const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+  if (command === 'release-signin') {
+    if (!args[0]) throw new Error('Choose the Preview account address.');
+    await account.signInPreviewReleases(releaseAccountRoot, workbenchOrigin(args[0]), url => {
+      const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+      opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref();
+    });
+    console.log('Preview release account signed in.');
+  } else if (command === 'release-signout') { await account.signOutPreviewReleases(releaseAccountRoot); console.log('Preview release account signed out on this computer.'); }
+  else { const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); console.log(`Preview developer access is available at ${origin}.`); }
+  process.exit(0);
 }
 if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);

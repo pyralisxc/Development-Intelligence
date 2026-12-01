@@ -32,6 +32,7 @@ import { accountGithubBranches, accountGithubRepositories, accountGithubToken } 
 import { createClerkClient } from '@clerk/backend';
 import { attachPreviewAccount, hasDeveloperGrant, inspectDeveloperLink, isDeveloperOwner, issueDeveloperLinkCode, previewDeveloperAllowed, redeemDeveloperLinkCode, revokeAllDeveloperLinks, revokeDeveloperLink, setDeveloperGrant, unlinkPreviewAccount } from './accounts/developerAccess.js';
 import { renderDeveloperAccess } from './accounts/developerView.js';
+import { latestLocalRelease } from './accounts/releases.js';
 
 const MODERN_VERSION = '2026-07-28';
 const LEGACY_VERSION = '2025-11-25';
@@ -276,6 +277,26 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
         }
         json(res, 400, { error: 'Unsupported developer access operation' });
       } catch (error) { json(res, 400, { error: error instanceof Error ? error.message : 'Developer access request failed' }); }
+      return;
+    }
+    if (requestUrl.pathname === '/account/releases/access' && req.method === 'GET') {
+      if (process.env.DEVINT_RELEASE_TRACK !== 'preview') { json(res, 404, { error: 'Not found' }); return; }
+      const identity = await authenticateAccount(req, res, { allowUnlinkedPreview: true }); if (!identity) return;
+      try { json(res, 200, { allowed: await previewDeveloperAllowed(identity.userId) }); }
+      catch { json(res, 503, { error: 'Preview developer access cannot currently be verified' }); }
+      return;
+    }
+    if (requestUrl.pathname === '/account/releases/latest' && req.method === 'GET') {
+      const track = process.env.DEVINT_RELEASE_TRACK;
+      if (track !== 'main' && track !== 'preview') { json(res, 503, { error: 'Release downloads are not configured' }); return; }
+      if (track === 'preview') {
+        const identity = await authenticateAccount(req, res, { allowUnlinkedPreview: true }); if (!identity) return;
+        try {
+          if (!await previewDeveloperAllowed(identity.userId)) { json(res, 403, { error: 'Preview downloads require linked developer access' }); return; }
+        } catch { json(res, 503, { error: 'Preview developer access cannot currently be verified' }); return; }
+      }
+      try { json(res, 200, await latestLocalRelease(track, requestUrl.searchParams.get('platform') ?? '', requestUrl.searchParams.get('architecture') ?? '')); }
+      catch { json(res, 503, { error: 'Release downloads are temporarily unavailable' }); }
       return;
     }
     if (requestUrl.pathname === '/account/client-config' && req.method === 'GET') {

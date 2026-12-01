@@ -3,7 +3,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [preview]
+    branches: [main, preview]
 permissions:
   contents: read
 concurrency:
@@ -73,6 +73,15 @@ jobs:
           retention-days: 7
           include-hidden-files: true
           if-no-files-found: warn
+      - name: Exercise local release handoff on Windows
+        shell: pwsh
+        run: |
+          node scripts/check-local-release.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-local-authorization.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-local-release-handoff.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve local Windows distribution
         uses: actions/upload-artifact@v4
         with:
@@ -80,3 +89,23 @@ jobs:
           path: .package-build/local-windows/*.zip
           retention-days: 7
           if-no-files-found: error
+      - name: Publish Preview release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_PREVIEW_RELEASE_BLOB_TOKEN }}
+          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_PREVIEW_RELEASE_SIGNING_KEY }}
+        shell: pwsh
+        run: |
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN -or -not $env:DEVINT_RELEASE_SIGNING_KEY) { Write-Host 'Preview release publishing is not configured.'; exit 0 }
+          node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish Main release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_MAIN_RELEASE_BLOB_TOKEN }}
+          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_MAIN_RELEASE_SIGNING_KEY }}
+        shell: pwsh
+        run: |
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN -or -not $env:DEVINT_RELEASE_SIGNING_KEY) { Write-Host 'Main release publishing is not configured.'; exit 0 }
+          node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

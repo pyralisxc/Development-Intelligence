@@ -12,6 +12,23 @@ const token = randomBytes(32).toString('base64url');
 const esc = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const settingsRoot = process.env.DEVINT_INSTALL_ROOT || home;
 const settings = async () => JSON.parse(await fs.readFile(path.join(settingsRoot, 'local-settings.json'), 'utf8'));
+const releaseSettingsPath = path.join(settingsRoot, 'release-settings.json');
+async function releaseTrack() {
+  try { const value = JSON.parse(await fs.readFile(releaseSettingsPath, 'utf8')); if (!['main', 'preview'].includes(value.track)) throw new Error('Invalid release track'); return value.track; }
+  catch (error) { if (error.code === 'ENOENT') return 'main'; throw error; }
+}
+async function setReleaseTrack(track) {
+  if (!['main', 'preview'].includes(track)) throw new Error('Choose Main or Preview.');
+  const write = async () => {
+    const temporary = `${releaseSettingsPath}.${randomBytes(12).toString('hex')}.tmp`;
+    try { await fs.writeFile(temporary, JSON.stringify({ track }) + '\n', { flag: 'wx', mode: 0o600 }); await fs.rename(temporary, releaseSettingsPath); }
+    finally { await fs.rm(temporary, { force: true }); }
+  };
+  if (process.env.DEVINT_INSTALL_ROOT) {
+    const { withReleaseLease } = await import(pathToFileURL(path.join(home, 'scripts', 'local-release-state.mjs')).href);
+    await withReleaseLease(settingsRoot, write, 'preparation');
+  } else await write();
+}
 const command = path.join(home, 'local-launcher.mjs');
 function startWorkbench() {
   const child = spawn(process.execPath, [command, 'open', '--local'], { detached: true, stdio: 'ignore', windowsHide: true });
@@ -46,6 +63,29 @@ async function changeConnection(item, action) {
   if (code !== 0) throw new Error(message.trim() || 'Could not start this connection.');
   return message.trim() || 'Connection requested.';
 }
+async function releaseAccount(config) {
+  if (!config.dataDir) return null;
+  const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+  try { return await account.previewReleaseAccountOrigin(path.join(config.dataDir, 'release-account')); }
+  catch (error) { if (error.code === 'ENOENT') return null; throw error; }
+}
+async function releaseCommand(action) {
+  const child = spawn(process.execPath, [command, action], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  let message = '';
+  for (const stream of [child.stdout, child.stderr]) stream.on('data', chunk => { message = (message + String(chunk)).slice(-4000); });
+  const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+  if (code !== 0) throw new Error(message.trim() || 'Release account operation failed.');
+  return message.trim();
+}
+function startReleaseTask(operation, argument, unguarded = false) {
+  const options = { ...process.env };
+  if (unguarded) {
+    const guard = `--import=${pathToFileURL(path.join(settingsRoot, 'local-process-guard.mjs')).href}`;
+    options.NODE_OPTIONS = (options.NODE_OPTIONS || '').replaceAll(guard, '').trim();
+  }
+  const child = spawn(process.execPath, [path.join(home, 'scripts', 'local-release-task.mjs'), operation, settingsRoot, String(argument)], { env: options, detached: true, stdio: 'ignore', windowsHide: true });
+  child.on('error', () => {}); child.unref();
+}
 const server = createServer(async (req, res) => {
   const origin = `http://127.0.0.1:${server.address().port}`;
   if (req.headers.host !== `127.0.0.1:${server.address().port}` || req.url !== `/${token}`) { res.writeHead(404); res.end(); return; }
@@ -55,6 +95,54 @@ const server = createServer(async (req, res) => {
     for await (const chunk of req) { body += chunk; if (body.length > 1024) { res.writeHead(413); res.end(); return; } }
     const action = new URLSearchParams(body).get('action');
     if (action === 'open') { startWorkbench(); res.writeHead(303, { location: `/${token}`, 'cache-control': 'no-store' }); res.end(); return; }
+    if (['release-download', 'release-apply-confirm', 'release-rollback-confirm', 'release-apply', 'release-rollback'].includes(action)) {
+      try {
+        await fs.access(path.join(settingsRoot, 'release-state.json'));
+        await fs.access(path.join(settingsRoot, 'release-trust.json'));
+        if (action === 'release-apply-confirm' || action === 'release-rollback-confirm') {
+          const rollback = action === 'release-rollback-confirm';
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
+          res.end(`<h1>${rollback ? 'Return to the previous release?' : 'Apply the prepared release?'}</h1><p>DI home will close. Close local Workbenches and pause connected computers first; a running DI process prevents the change. Your projects and graph data remain in their data directory.</p><form method="post"><button name="action" value="${rollback ? 'release-rollback' : 'release-apply'}">Continue</button></form><p><a href="/${token}">Cancel</a></p>`); return;
+        }
+        if (action === 'release-download') {
+          startReleaseTask('prepare', await releaseTrack());
+          res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
+          res.end(`<p>Release preparation started. Return to DI home and refresh to check its status.</p><p><a href="/${token}">Return to DI home</a></p>`); return;
+        }
+        startReleaseTask(action === 'release-apply' ? 'apply' : 'rollback', process.pid, true);
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
+        res.end('DI home is closing. Reopen it from your application menu to see the result.'); server.close(); return;
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
+        res.end(`<p>${esc(error.message)}</p><p><a href="/${token}">Return to DI home</a></p>`); return;
+      }
+    }
+    if (['release-signin', 'release-signout', 'release-track'].includes(action)) {
+      try {
+        let message;
+        if (action === 'release-signin') {
+          const value = new URLSearchParams(body).get('origin') || '';
+          const destination = new URL(value);
+          if (destination.origin !== value || destination.protocol !== 'https:' || destination.username || destination.password) throw new Error('Enter the HTTPS Preview account address.');
+          const child = spawn(process.execPath, [command, 'release-signin', value], { detached: true, stdio: 'ignore', windowsHide: true });
+          child.on('error', () => {}); child.unref();
+          message = 'Preview sign-in started. Complete it in your browser, then return here and refresh.';
+        } else if (action === 'release-signout') {
+          await releaseCommand('release-signout'); await setReleaseTrack('main');
+          message = 'Signed out of the Preview release account. This installation now selects Main releases.';
+        } else {
+          const selected = new URLSearchParams(body).get('track');
+          if (selected === 'preview') await releaseCommand('release-check');
+          await setReleaseTrack(selected);
+          message = `Selected ${selected === 'preview' ? 'Preview' : 'Main'} releases.`;
+        }
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
+        res.end(`<p>${esc(message)}</p><p><a href="/${token}">Return to DI home</a></p>`); return;
+      } catch (error) {
+        res.writeHead(400, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'" });
+        res.end(`<p>${esc(error.message)}</p><p><a href="/${token}">Return to DI home</a></p>`); return;
+      }
+    }
     if (action === 'connect' || action === 'pause' || action === 'unlink' || action === 'unlink-confirm') {
       try {
         const origin = new URLSearchParams(body).get('origin');
@@ -76,14 +164,18 @@ const server = createServer(async (req, res) => {
     res.writeHead(400); res.end(); return;
   }
   if (req.method !== 'GET') { res.writeHead(405); res.end(); return; }
-  let config, version, release, linked;
+  let config, version, release, linked, track, releaseOrigin, releaseStatus, updateAvailable = false;
   try { config = await settings(); } catch { config = {}; }
   try { version = JSON.parse(await fs.readFile(path.join(home, 'package.json'), 'utf8')).version; } catch { version = null; }
   try { release = JSON.parse((await fs.readFile(path.join(home, 'release.json'), 'utf8')).replace(/^\uFEFF/u, '')); } catch { release = null; }
   try { linked = await connections(config); } catch { linked = [{ error: true }]; }
+  try { track = await releaseTrack(); } catch { track = null; }
+  try { releaseOrigin = await releaseAccount(config); } catch { releaseOrigin = undefined; }
+  try { await fs.access(path.join(settingsRoot, 'release-state.json')); await fs.access(path.join(settingsRoot, 'release-trust.json')); updateAvailable = true; } catch { /* Legacy or unconfigured installation. */ }
+  try { releaseStatus = JSON.parse(await fs.readFile(path.join(settingsRoot, 'release-operation.json'), 'utf8')); } catch { releaseStatus = null; }
   const accountRows = linked.map(item => item.error ? '<p>Could not read a local account link. Check local permissions and retry.</p>' : item.pending ? '<p>Account access was revoked. Local link removal is waiting for its connection to stop; refresh this page afterward.</p>' : `<p><a href="${esc(item.origin)}">${esc(item.origin)}</a> — ${item.running ? 'Connection process running; online status not checked' : 'Not running on this computer'}</p><form method="post"><input type="hidden" name="origin" value="${esc(item.origin)}"><button name="action" value="connect">Connect</button> <button name="action" value="pause">Pause</button> <button name="action" value="unlink-confirm">Unlink</button></form>`).join('');
   res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'content-security-policy': "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" });
-  res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Development Intelligence</title><style>body{font:16px/1.5 system-ui,sans-serif;background:#101927;color:#eef4fa;margin:0}main{max-width:52rem;margin:auto;padding:3rem 1.2rem}section{background:#1a293b;border:1px solid #354a61;border-radius:12px;padding:1.2rem;margin:1rem 0}h1,h2{margin:.2rem 0 .6rem}button{background:#b9e6f5;border:0;border-radius:8px;color:#102337;font-weight:700;padding:.8rem 1rem;cursor:pointer}a{color:#b9e6f5}.muted{color:#b9c9d8}</style></head><body><main><h1>Development Intelligence</h1><p class="muted">This computer</p><section><h2>Local Workbench</h2><p>Open DI on this computer. Local work is available without signing in.</p><form method="post"><button name="action" value="open">Open local Workbench</button></form></section><section><h2>Workbench connections</h2>${accountRows || '<p>No Workbench is linked. Choose Link a computer from your account Workbench.</p>'}<p class="muted">Current work may finish before a paused connection stops. Opening local DI does not start a connection.</p></section><section><h2>Local installation</h2><p>Version: ${version ? esc(version) : 'Unavailable'}</p><p>Build: ${release?.sourceRevision ? esc(release.sourceRevision.slice(0,12)) : 'Not recorded'}</p><p>Build channel: ${release?.track ? esc(release.track) : 'Not recorded'}</p><p>Project: ${config.project ? esc(config.project) : 'No project selected'}</p><p class="muted">Manage local projects, graph builds and settings in the Workbench.</p></section><form method="post"><button name="action" value="close">Close DI home</button></form></main></body></html>`);
+  res.end(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Development Intelligence</title><style>body{font:16px/1.5 system-ui,sans-serif;background:#101927;color:#eef4fa;margin:0}main{max-width:52rem;margin:auto;padding:3rem 1.2rem}section{background:#1a293b;border:1px solid #354a61;border-radius:12px;padding:1.2rem;margin:1rem 0}h1,h2{margin:.2rem 0 .6rem}button{background:#b9e6f5;border:0;border-radius:8px;color:#102337;font-weight:700;padding:.8rem 1rem;cursor:pointer}a{color:#b9e6f5}.muted{color:#b9c9d8}</style></head><body><main><h1>Development Intelligence</h1><p class="muted">This computer</p><section><h2>Local Workbench</h2><p>Open DI on this computer. Local work is available without signing in.</p><form method="post"><button name="action" value="open">Open local Workbench</button></form></section><section><h2>Workbench connections</h2>${accountRows || '<p>No Workbench is linked. Choose Link a computer from your account Workbench.</p>'}<p class="muted">Current work may finish before a paused connection stops. Opening local DI does not start a connection.</p></section><section><h2>Software releases</h2>${updateAvailable ? `<p role="status">${releaseStatus?.message ? esc(releaseStatus.message) : 'Choose a track, then download a release.'}${releaseStatus?.state === 'ready' ? ' ' + esc(releaseStatus.track) + ' ' + esc(releaseStatus.version) + ' (' + esc(String(releaseStatus.sourceRevision || '').slice(0, 12)) + ')' : ''}</p><form method="post"><button name="action" value="release-download">Download selected release</button></form>${releaseStatus?.state === 'ready' ? '<form method="post"><button name="action" value="release-apply-confirm">Apply prepared release</button></form>' : ''}<form method="post"><button name="action" value="release-rollback-confirm">Return to previous release</button></form>` : '<p>Updates are not yet configured for this installation.</p>'}<p>Selected track: ${track === 'preview' ? 'Preview' : track === 'main' ? 'Main' : 'Unavailable'}</p><p>${releaseOrigin === undefined ? 'Could not read Preview release sign-in.' : releaseOrigin ? 'Preview release account: ' + esc(releaseOrigin) + ' (access not yet checked)' : 'Not signed in for Preview releases.'}</p><form method="post"><label>Release track <select name="track"><option value="main" ${track === 'main' ? 'selected' : ''}>Main</option><option value="preview" ${track === 'preview' ? 'selected' : ''}>Preview</option></select></label> <button name="action" value="release-track">Select track</button></form><p class="muted">Preview releases require a developer grant and explicitly linked Main and Preview accounts. Release sign-in does not connect this computer.</p><form method="post"><label>Preview account address <input type="url" name="origin" required value="https://development-intelligence-git-preview-pyralis-projects.vercel.app"></label> <button name="action" value="release-signin">Sign in for Preview</button></form>${releaseOrigin ? '<form method="post"><button name="action" value="release-signout">Sign out of Preview releases</button></form>' : ''}</section><section><h2>Local installation</h2><p>Version: ${version ? esc(version) : 'Unavailable'}</p><p>Build: ${release?.sourceRevision ? esc(release.sourceRevision.slice(0,12)) : 'Not recorded'}</p><p>Build channel: ${release?.track ? esc(release.track) : 'Not recorded'}</p><p>Project: ${config.project ? esc(config.project) : 'No project selected'}</p><p class="muted">Manage local projects, graph builds and settings in the Workbench.</p></section><form method="post"><button name="action" value="close">Close DI home</button></form></main></body></html>`);
 });
 server.listen(0, '127.0.0.1', () => {
   const url = `http://127.0.0.1:${server.address().port}/${token}`;

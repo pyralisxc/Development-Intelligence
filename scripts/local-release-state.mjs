@@ -26,9 +26,10 @@ export async function readReleaseState(root) {
 }
 
 /** The OS releases this installation's update lease even if its holder crashes. */
-export async function withReleaseLease(root, operation) {
+export async function withReleaseLease(root, operation, kind = 'activation') {
   const resolved = await fs.realpath(root);
-  const digest = createHash('sha256').update(process.platform === 'win32' ? resolved.toLowerCase() : resolved).digest();
+  if (!['activation', 'preparation', 'task'].includes(kind)) throw new Error('Invalid release operation');
+  const digest = createHash('sha256').update(`${kind}:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`).digest();
   const port = 49152 + digest.readUInt16BE(2) % 16384;
   const server = createServer(socket => socket.destroy());
   await new Promise((resolve, reject) => {
@@ -79,7 +80,7 @@ export async function stageReleaseDirectory(root, source, release) {
       throw new Error('Package data compatibility does not match signed metadata');
     }
   }
-  for (const file of ['package.json', 'dist/src/graphCli.js', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'node_modules']) {
+  for (const file of ['package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'node_modules', release.platform === 'win32' ? 'runtime/node.exe' : 'runtime/node']) {
     await fs.access(path.join(input, file));
   }
   const versions = path.join(base, 'versions');
@@ -133,12 +134,17 @@ export async function writeReleaseState(root, state) {
   }
 }
 
-async function versionManifest(root, id) {
+export async function releaseDirectory(root, id) {
   if (!versionName.test(id)) throw new Error('Invalid staged release identity');
   const versions = await fs.realpath(path.join(root, 'versions'));
   const engine = await fs.realpath(path.join(versions, id));
   const relative = path.relative(versions, engine);
   if (!relative || relative.startsWith('..' + path.sep) || relative === '..' || path.isAbsolute(relative)) throw new Error('Staged release is outside the version store');
+  return engine;
+}
+
+async function versionManifest(root, id) {
+  const engine = await releaseDirectory(root, id);
   return JSON.parse((await fs.readFile(path.join(engine, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
 }
 

@@ -13,6 +13,7 @@ import { withDirectoryLock } from '../util/fs.js';
 
 type Discovery = { authorization_endpoint: string; token_endpoint: string };
 type DeviceCredentials = { origin: string; clientId: string; tokenEndpoint: string; refreshToken: string; computerId: string; secret: string };
+type ReleaseCredentials = { origin: string; clientId: string; tokenEndpoint: string; refreshToken: string };
 
 function trustedUrl(raw: string, allowLocal = false): URL {
   const url = new URL(raw);
@@ -70,8 +71,9 @@ async function workspace(origin: string, token: string, data: unknown): Promise<
   return result;
 }
 
-/** Link with browser sign-in and a loopback PKCE callback; no code is typed by the user. */
-export async function linkComputer(home: string, workbench: string, openVerification?: (url: string) => void): Promise<void> {
+/** Use a verified provider and loopback PKCE flow for a local account operation. */
+async function authorizeInBrowser(workbench: string, openVerification: ((url: string) => void) | undefined,
+  complete: (origin: string, config: { issuer: string; clientId: string }, discovery: Discovery, tokens: any) => Promise<string>): Promise<void> {
   const origin = trustedUrl(workbench, true).origin;
   const configResponse = await fetch(new URL('/account/client-config', origin), { redirect: 'error' });
   if (!configResponse.ok) throw new Error('This Workbench does not yet offer computer linking');
@@ -83,7 +85,7 @@ export async function linkComputer(home: string, workbench: string, openVerifica
   for (const endpoint of [discovery.authorization_endpoint, discovery.token_endpoint]) {
     if (trustedUrl(endpoint).origin !== issuer.origin) throw new Error('Unexpected Clerk authorization endpoint');
   }
-  if (!openVerification) throw new Error('Open this link from DI on the computer you want to connect');
+  if (!openVerification) throw new Error('Start sign-in from DI on this computer');
   const redirectUri = 'http://127.0.0.1:49177/di-auth/callback';
   const state = randomBytes(32).toString('base64url');
   const verifier = randomBytes(32).toString('base64url');
@@ -100,31 +102,86 @@ export async function linkComputer(home: string, workbench: string, openVerifica
     const rawError = incoming.searchParams.get('error');
     const oauthError = rawError && /^[a-z_]{1,60}$/u.test(rawError) ? rawError : null;
     if (!code || rawError) {
-      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('Sign-in did not complete. Return to DI and try again.'); rejectCode(new Error(oauthError ? `Computer sign-in did not complete (${oauthError})` : 'Computer sign-in did not complete')); return;
+      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('Sign-in did not complete. Return to DI and try again.'); rejectCode(new Error(oauthError ? `Sign-in did not complete (${oauthError})` : 'Sign-in did not complete')); return;
     }
     if (callbackResponse) { res.writeHead(409); res.end('This sign-in is already being completed.'); return; }
     callbackResponse = res;
     resolveCode(code);
   });
   await new Promise<void>((resolve, reject) => { callback.once('error', reject); callback.listen(49177, '127.0.0.1', () => { callback.off('error', reject); resolve(); }); });
-  const timer = setTimeout(() => rejectCode(new Error('Computer sign-in timed out; start linking again')), 10 * 60_000);
+  const timer = setTimeout(() => rejectCode(new Error('Sign-in timed out; start again')), 10 * 60_000);
   try {
     const authorization = trustedUrl(discovery.authorization_endpoint);
     authorization.search = new URLSearchParams({ client_id: config.clientId, response_type: 'code', redirect_uri: redirectUri, scope: 'openid profile offline_access', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
-    console.log('Continue sign-in in your browser to link this computer.');
+    console.log('Continue sign-in in your browser.');
     openVerification(authorization.href);
     const code = await codePromise;
     const tokens = await postForm(discovery.token_endpoint, { client_id: config.clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier });
-    if (tokens.error || !tokens.access_token || !tokens.refresh_token) throw new Error(`Computer authorization did not complete: ${tokens.error || 'missing credentials'}`);
-    const linked = await workspace(origin, tokens.access_token, { action: 'link-computer', computer: { name: os.hostname(), platform: `${os.platform()} ${os.arch()}` } });
-    await save(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token, computerId: linked.computer.id, secret: linked.secret });
+    if (tokens.error || !tokens.access_token || !tokens.refresh_token) throw new Error(`Authorization did not complete: ${tokens.error || 'missing credentials'}`);
+    const message = await complete(origin, config, discovery, tokens);
     callbackResponse?.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-    callbackResponse?.end('<!doctype html><title>Development Intelligence</title><script>history.replaceState(null, "", "/di-auth/callback")</script><p>Computer linked. Return to the Workbench and select Refresh computers. Connect it when you are ready to use it.</p>');
-    console.log(`Linked ${linked.computer.name} to ${origin}.`);
+    callbackResponse?.end(`<!doctype html><title>Development Intelligence</title><script>history.replaceState(null, "", "/di-auth/callback")</script><p>${message}</p>`);
   } catch (error) {
-    if (callbackResponse && !callbackResponse.headersSent) { callbackResponse.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); callbackResponse.end('Computer linking did not complete. Return to the Workbench and try again.'); }
+    if (callbackResponse && !callbackResponse.headersSent) { callbackResponse.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); callbackResponse.end('Sign-in did not complete. Return to DI and try again.'); }
     throw error;
   } finally { clearTimeout(timer); callback.close(); }
+}
+
+/** Link with browser sign-in and a loopback PKCE callback; no code is typed by the user. */
+export async function linkComputer(home: string, workbench: string, openVerification?: (url: string) => void): Promise<void> {
+  await authorizeInBrowser(workbench, openVerification, async (origin, config, discovery, tokens) => {
+    const linked = await workspace(origin, tokens.access_token, { action: 'link-computer', computer: { name: os.hostname(), platform: `${os.platform()} ${os.arch()}` } });
+    await save(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token, computerId: linked.computer.id, secret: linked.secret });
+    console.log(`Linked ${linked.computer.name} to ${origin}.`);
+    return 'Computer linked. Return to the Workbench and select Refresh computers. Connect it when you are ready to use it.';
+  });
+}
+
+function releaseCredentialFile(home: string): string { return path.join(home, 'preview-release-account.json'); }
+export async function previewReleaseAccountOrigin(home: string): Promise<string> {
+  const credentials = JSON.parse(protect(await fs.readFile(releaseCredentialFile(home), 'utf8'), true)) as ReleaseCredentials;
+  return trustedUrl(credentials.origin, true).origin;
+}
+async function saveReleaseCredentials(home: string, credentials: ReleaseCredentials): Promise<void> {
+  await fs.mkdir(home, { recursive: true, mode: 0o700 });
+  const target = releaseCredentialFile(home), temporary = `${target}.${randomBytes(12).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(temporary, protect(JSON.stringify(credentials)), { flag: 'wx', mode: 0o600 });
+    await fs.rename(temporary, target);
+    if (process.platform !== 'win32') await fs.chmod(target, 0o600);
+  } finally { await fs.rm(temporary, { force: true }); }
+}
+
+/** Preview release sign-in is independent of computer linking and connection. */
+export async function signInPreviewReleases(home: string, workbench: string, openVerification?: (url: string) => void): Promise<void> {
+  await authorizeInBrowser(workbench, openVerification, async (origin, config, discovery, tokens) => {
+    const response = await fetch(new URL('/account/releases/access', origin), { headers: { authorization: `Bearer ${tokens.access_token}` }, redirect: 'error', signal: AbortSignal.timeout(20_000) });
+    if (!response.ok || (await response.json() as { allowed?: boolean }).allowed !== true) throw new Error('This Preview account is not linked to an owner-granted Main developer account');
+    await withDirectoryLock(path.join(home, '.release-credential.lock'), () => saveReleaseCredentials(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token }));
+    return 'Preview release sign-in complete. Return to the DI launcher.';
+  });
+}
+
+export async function signOutPreviewReleases(home: string): Promise<void> {
+  await withDirectoryLock(path.join(home, '.release-credential.lock'), async () => { await fs.rm(releaseCredentialFile(home), { force: true }); });
+}
+
+export async function previewReleaseAccess(home: string): Promise<{ origin: string; accessToken: string }> {
+  return withDirectoryLock(path.join(home, '.release-credential.lock'), async () => {
+    const credentials = JSON.parse(protect(await fs.readFile(releaseCredentialFile(home), 'utf8'), true)) as ReleaseCredentials;
+    const origin = trustedUrl(credentials.origin, true).origin;
+    const tokens = await postForm(credentials.tokenEndpoint, { client_id: credentials.clientId, grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
+    if (tokens.error || !tokens.access_token) throw new Error('Preview release sign-in expired; sign in again');
+    if (tokens.refresh_token) { credentials.refreshToken = tokens.refresh_token; await saveReleaseCredentials(home, credentials); }
+    return { origin, accessToken: tokens.access_token };
+  });
+}
+
+export async function checkPreviewReleaseAccess(home: string): Promise<string> {
+  const { origin, accessToken } = await previewReleaseAccess(home);
+  const response = await fetch(new URL('/account/releases/access', origin), { headers: { authorization: `Bearer ${accessToken}` }, redirect: 'error', signal: AbortSignal.timeout(20_000) });
+  if (!response.ok || (await response.json() as { allowed?: boolean }).allowed !== true) throw new Error('Preview developer access is unavailable or has been removed');
+  return origin;
 }
 
 /** The linked desktop opens the same account Workbench used by the browser. */
