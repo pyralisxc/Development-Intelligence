@@ -29,6 +29,9 @@ import { hostedTransferStatus, startHostedTransfer, stopHostedTransfer } from '.
 import { renderAccountWorkbench } from './accounts/view.js';
 import { renderLanding, renderRoadmap, renderRequestAccess, renderAbout } from './landing/view.js';
 import { accountGithubBranches, accountGithubRepositories, accountGithubToken } from './accounts/github.js';
+import { createClerkClient } from '@clerk/backend';
+import { attachPreviewAccount, hasDeveloperGrant, inspectDeveloperLink, isDeveloperOwner, issueDeveloperLinkCode, previewDeveloperAllowed, redeemDeveloperLinkCode, revokeAllDeveloperLinks, revokeDeveloperLink, setDeveloperGrant, unlinkPreviewAccount } from './accounts/developerAccess.js';
+import { renderDeveloperAccess } from './accounts/developerView.js';
 
 const MODERN_VERSION = '2026-07-28';
 const LEGACY_VERSION = '2025-11-25';
@@ -221,6 +224,58 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
     if (requestUrl.pathname === '/account' && req.method === 'GET') {
       try { const branchHost = process.env.VERCEL_ENV === 'production' ? undefined : process.env.VERCEL_BRANCH_URL?.trim(); const origin = branchHost ? `https://${branchHost}` : accountOrigin(req); const page = renderAccountWorkbench(process.env.CLERK_PUBLISHABLE_KEY?.trim() ?? '', origin); res.writeHead(200, htmlHeaders()); res.end(page); }
       catch { json(res, 503, { error: 'Account sign-in is not configured' }); }
+      return;
+    }
+    if (requestUrl.pathname === '/account/developer-access' && req.method === 'GET') {
+      const mode = process.env.DEVINT_DEVELOPER_ACCESS_MODE;
+      if (mode !== 'main' && mode !== 'preview') { json(res, 503, { error: 'Developer access is not configured' }); return; }
+      try { res.writeHead(200, htmlHeaders()); res.end(renderDeveloperAccess(process.env.CLERK_PUBLISHABLE_KEY?.trim() ?? '', mode)); }
+      catch { json(res, 503, { error: 'Account sign-in is not configured' }); }
+      return;
+    }
+    if (requestUrl.pathname === '/account/developer-link/exchange' && req.method === 'POST') {
+      if (process.env.DEVINT_DEVELOPER_ACCESS_MODE !== 'main') { json(res, 404, { error: 'Not found' }); return; }
+      try {
+        const body = await readJson(req);
+        if (body.action === 'redeem') { json(res, 200, { link: await redeemDeveloperLinkCode(body.value, body.nonce) }); return; }
+        if (body.action === 'inspect') { json(res, 200, { allowed: await inspectDeveloperLink(body.value) }); return; }
+        if (body.action === 'revoke') { await revokeDeveloperLink(body.value); json(res, 200, { revoked: true }); return; }
+        json(res, 400, { error: 'Unsupported developer access operation' });
+      } catch { json(res, 400, { error: 'Invalid or unavailable developer link' }); }
+      return;
+    }
+    if (requestUrl.pathname === '/account/developer-link' && req.method === 'POST') {
+      try {
+        const mode = process.env.DEVINT_DEVELOPER_ACCESS_MODE;
+        if (mode !== 'main' && mode !== 'preview') { json(res, 503, { error: 'Developer access is not configured' }); return; }
+        const identity = await authenticateAccount(req, res, { allowUnlinkedPreview: true }); if (!identity) return;
+        if (identity.tokenType !== 'session_token' || req.headers.origin !== accountOrigin(req)) { json(res, 403, { error: 'Use the signed-in account page' }); return; }
+        const body = await readJson(req);
+        if (mode === 'main') {
+          if (body.action === 'status') { json(res, 200, { owner: isDeveloperOwner(identity.userId) }); return; }
+          if (body.action === 'issue') { json(res, 200, { code: await issueDeveloperLinkCode(identity.userId) }); return; }
+          if (body.action === 'unlink-all') { await revokeAllDeveloperLinks(identity.userId); json(res, 200, { unlinked: true }); return; }
+          if (!isDeveloperOwner(identity.userId)) { json(res, 403, { error: 'Only the owner can manage developer grants' }); return; }
+          const secretKey = process.env.CLERK_SECRET_KEY?.trim(), publishableKey = process.env.CLERK_PUBLISHABLE_KEY?.trim();
+          if (!secretKey || !publishableKey) throw new Error('Account identity is not configured');
+          const client = createClerkClient({ secretKey, publishableKey });
+          if (body.action === 'search') {
+            if (typeof body.query !== 'string' || body.query.trim().length < 2 || body.query.length > 100) throw new Error('Enter at least two characters');
+            const users = await client.users.getUserList({ query: body.query.trim(), limit: 20 });
+            json(res, 200, { users: await Promise.all(users.data.map(async user => ({ id: user.id, label: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.username || user.emailAddresses[0]?.emailAddress || user.id, granted: await hasDeveloperGrant(user.id) }))) }); return;
+          }
+          if (body.action === 'grant') {
+            if (typeof body.userId !== 'string' || typeof body.enabled !== 'boolean') throw new Error('Choose a Main account and grant action');
+            const target = await client.users.getUser(body.userId);
+            await setDeveloperGrant(target.id, body.enabled); json(res, 200, { saved: true }); return;
+          }
+        } else {
+          if (body.action === 'attach') { if (typeof body.code !== 'string') throw new Error('Enter the Main linking code'); await attachPreviewAccount(identity.userId, body.code.trim()); json(res, 200, { linked: true }); return; }
+          if (body.action === 'status') { json(res, 200, { allowed: await previewDeveloperAllowed(identity.userId) }); return; }
+          if (body.action === 'unlink') { await unlinkPreviewAccount(identity.userId); json(res, 200, { unlinked: true }); return; }
+        }
+        json(res, 400, { error: 'Unsupported developer access operation' });
+      } catch (error) { json(res, 400, { error: error instanceof Error ? error.message : 'Developer access request failed' }); }
       return;
     }
     if (requestUrl.pathname === '/account/client-config' && req.method === 'GET') {
