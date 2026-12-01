@@ -7,7 +7,8 @@ import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 
 const home = path.dirname(fileURLToPath(import.meta.url));
-const config = JSON.parse(await fs.readFile(path.join(home, 'local-settings.json'), 'utf8'));
+const settingsPath = path.join(process.env.DEVINT_INSTALL_ROOT || home, 'local-settings.json');
+const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
 const [command = 'help', ...args] = process.argv.slice(2);
 async function removeAccountAutostart() {
   const startupDir = process.platform === 'win32'
@@ -158,7 +159,7 @@ const argv = command === 'oss-evidence' || command === 'joern-build'
   ? [path.join(home, 'scripts', 'run-oss-understanding.mjs'), ...args, '--repo-path', config.repoPath, '--project', config.project,
     ...(command === 'joern-build' ? ['--activate-working-data-dir', config.dataDir, '--retain', String(config.retain)] : [])]
   : [path.join(home, 'dist', 'src', 'graphCli.js'), commands[command], ...forwardedArgs, ...defaults];
-const env = { ...process.env, DEVINT_SCRATCH_DIR: config.scratchDir, DEVINT_LOCAL_GRAPH_CACHE_SIZE: String(config.cacheSize ?? 3), DEVINT_LOCAL_SETTINGS: path.join(home, 'local-settings.json'),
+const env = { ...process.env, DEVINT_SCRATCH_DIR: config.scratchDir, DEVINT_LOCAL_GRAPH_CACHE_SIZE: String(config.cacheSize ?? 3), DEVINT_LOCAL_SETTINGS: settingsPath,
   ...(config.graphWorkerHeapMB ? { DEVINT_GRAPH_WORKER_HEAP_MB: String(config.graphWorkerHeapMB) } : {}),
   ...(config.scipHeapMB ? { DEVINT_SCIP_HEAP_MB: String(config.scipHeapMB) } : {}) };
 if (command === 'open') {

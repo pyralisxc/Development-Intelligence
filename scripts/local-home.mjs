@@ -10,7 +10,8 @@ import { spawn } from 'node:child_process';
 const home = path.dirname(fileURLToPath(import.meta.url));
 const token = randomBytes(32).toString('base64url');
 const esc = value => String(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
-const settings = async () => JSON.parse(await fs.readFile(path.join(home, 'local-settings.json'), 'utf8'));
+const settingsRoot = process.env.DEVINT_INSTALL_ROOT || home;
+const settings = async () => JSON.parse(await fs.readFile(path.join(settingsRoot, 'local-settings.json'), 'utf8'));
 const command = path.join(home, 'local-launcher.mjs');
 function startWorkbench() {
   const child = spawn(process.execPath, [command, 'open', '--local'], { detached: true, stdio: 'ignore', windowsHide: true });
