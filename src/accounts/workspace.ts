@@ -280,9 +280,19 @@ export class WorkspaceStore {
 
   /** Pausing preserves the account-owned computer and its graph settings. */
   async pauseComputer(computerId: unknown): Promise<void> {
-    const key = id(computerId), channel = this.computerChannel(key);
-    const changed = await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; local item=cjson.decode(raw); if item.state~='linked' then return 0 end; item.connection='paused'; redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(item)); redis.call('PUBLISH',KEYS[2],cjson.encode({type='pause'})); return 1`, [this.key('computers'), channel], [key]);
-    if (changed !== 1) invalid('Choose a linked computer');
+    await this.setComputerPaused(computerId, null);
+  }
+
+  /** A device may pause only its own account association. */
+  async pauseComputerFromDevice(computerId: unknown, secret: unknown): Promise<void> {
+    const digest = typeof secret === 'string' ? createHash('sha256').update(secret).digest('hex') : '';
+    await this.setComputerPaused(computerId, digest);
+  }
+
+  private async setComputerPaused(computerId: unknown, digest: string | null): Promise<void> {
+    const key = id(computerId);
+    const changed = await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; if ARGV[2]=='device' then local secret=redis.call('HGET',KEYS[2],ARGV[1]); if not secret or secret~=ARGV[3] then return 0 end end; local item=cjson.decode(raw); if item.state~='linked' then return 0 end; item.connection='paused'; redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(item)); redis.call('PUBLISH',KEYS[3],cjson.encode({type='pause'})); return 1`, [this.key('computers'), this.key('computer-secrets'), this.computerChannel(key)], [key, digest === null ? 'account' : 'device', digest ?? '']);
+    if (changed !== 1) throw Object.assign(new Error('Computer is not linked to this account'), { status: 403 });
   }
 
   /** A connected computer receives work notifications without polling the queue. */
@@ -337,9 +347,16 @@ export class WorkspaceStore {
     return typeof result === 'string' ? JSON.parse(result) as Computer : result as unknown as Computer;
   }
   async revokeComputer(computerId: unknown): Promise<BuildJob[]> {
+    return await this.revokeComputerInternal(computerId, null);
+  }
+  async revokeComputerFromDevice(computerId: unknown, secret: unknown): Promise<BuildJob[]> {
+    const digest = typeof secret === 'string' ? createHash('sha256').update(secret).digest('hex') : '';
+    return await this.revokeComputerInternal(computerId, digest);
+  }
+  private async revokeComputerInternal(computerId: unknown, digest: string | null): Promise<BuildJob[]> {
     const computerKey = id(computerId);
-    const revoked = await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; local computer=cjson.decode(raw); computer.state='revoked'; redis.call('HDEL',KEYS[2],ARGV[1]); redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(computer)); redis.call('PUBLISH',KEYS[3],cjson.encode({type='pause'})); return 1`, [this.key('computers'), this.key('computer-secrets'), this.computerChannel(computerKey)], [computerKey]);
-    if (revoked !== 1) invalid('Computer does not exist');
+    const revoked = await this.redis.eval<unknown[], number>(`local raw=redis.call('HGET',KEYS[1],ARGV[1]); if not raw then return 0 end; if ARGV[2]=='device' then local secret=redis.call('HGET',KEYS[2],ARGV[1]); if not secret or secret~=ARGV[3] then return 0 end end; local computer=cjson.decode(raw); computer.state='revoked'; redis.call('HDEL',KEYS[2],ARGV[1]); redis.call('HSET',KEYS[1],ARGV[1],cjson.encode(computer)); redis.call('PUBLISH',KEYS[3],cjson.encode({type='pause'})); return 1`, [this.key('computers'), this.key('computer-secrets'), this.computerChannel(computerKey)], [computerKey, digest === null ? 'account' : 'device', digest ?? '']);
+    if (revoked !== 1) { if (digest !== null) throw Object.assign(new Error('Computer is not linked to this account'), { status: 403 }); invalid('Computer does not exist'); }
     const queue = this.key(`queue:${computerKey}`), ids = await this.redis.zrange<string[]>(queue, 0, -1);
     const transfers: BuildJob[] = [];
     for (const jobId of ids) {

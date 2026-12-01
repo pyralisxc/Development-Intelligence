@@ -82,7 +82,7 @@ async function checkOlderConnections() {
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
 }
-if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
+if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
   const at = args.indexOf('--workbench');
   if (at >= 0 && !args[at + 1]) throw new Error('Provide a Workbench URL after --workbench.');
@@ -119,12 +119,16 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
     try { await account.computerHeartbeat(stateDir); }
     catch (error) { if (error.code === 'ENOENT') console.log('This installation is not linked to a Workbench.'); else throw error; }
   }
+  else if (command === 'account-pause') await account.pauseLocalComputer(stateDir);
+  else if (command === 'account-unlink') await account.unlinkComputer(stateDir);
   else if (command === 'account-autostart') {
     if (args[0] !== 'off') throw new Error('Automatic computer startup is no longer supported. Start the connection when needed.');
     await removeAccountAutostart();
     console.log('Removed the previous automatic startup entry.');
   }
   else {
+    if (!await account.completePendingUnlink(stateDir)) throw new Error('This computer is being unlinked. Wait for its connection to stop.');
+    try { await fs.access(path.join(stateDir, 'linked-account.json')); } catch (error) { if (error.code === 'ENOENT') throw new Error('This installation is not linked to this Workbench.'); throw error; }
     const slot = await claimConnectionSlot();
     await checkOlderConnections();
     const lockPath = path.join(stateDir, 'computer.lock');
@@ -143,7 +147,7 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
 }
 const commands = { capacity: 'working-capacity', build: 'working-build', 'build-revision': 'revision-build', history: 'working-history', storage: 'working-storage', reindex: 'working-reindex', activate: 'working-activate', unpin: 'working-unpin', backup: 'working-backup', restore: 'working-restore', compare: 'working-compare', parity: 'working-parity', query: 'working-query', serve: 'working-serve', mcp: 'working-mcp', open: 'working-serve', 'oss-evidence': 'oss-evidence', 'joern-build': 'joern-build' };
 if (!commands[command]) {
-  console.log('DI local: link --workbench URL | unlink-local | account-status | account-run | account-autostart off | capacity | build [--target NAME] | build-revision --ref REF [--target NAME] | history | storage | reindex [--target NAME] | activate --graph-id ID | compare [--base NAME --target NAME] | parity --base NAME [--target NAME] | query --question TEXT [--target NAME] [--text | --details] | oss-evidence [producer options] | serve | open [--local] | mcp');
+  console.log('DI local: link --workbench URL | unlink-local | account-unlink | account-status | account-pause | account-run | account-autostart off | capacity | build [--target NAME] | build-revision --ref REF [--target NAME] | history | storage | reindex [--target NAME] | activate --graph-id ID | compare [--base NAME --target NAME] | parity --base NAME [--target NAME] | query --question TEXT [--target NAME] [--text | --details] | oss-evidence [producer options] | serve | open [--local] | mcp');
   console.log('Options: --repo-path PATH --project NAME --data-dir PATH --retain COUNT --port PORT; query: --max-passes COUNT');
   process.exit(command === 'help' ? 0 : 2);
 }
