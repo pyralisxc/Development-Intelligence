@@ -143,6 +143,7 @@ export async function createHostedGraphSession(
   const { executeAccountGraphJob } = await import('./localComputer.js');
   return new HostedGraphSession(identity, async job => {
     const graph = { ...job.graph, buildComputer: 'hosted', storage: { computer: 'hosted', location: options.dataDir }, query: { computer: 'hosted', location: options.dataDir } };
-    return await executeAccountGraphJob({ ...job, graph }, options.scratchDir, 3, async () => null, async progress => await options.report?.(job.id, progress));
+    return await executeAccountGraphJob({ ...job, graph }, options.scratchDir, 3, async () => null,
+      options.report ? async progress => await options.report!(job.id, progress) : undefined);
   }, options.onIdle, options.idleMs);
 }

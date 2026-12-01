@@ -172,7 +172,7 @@ export async function executeAccountGraphJob(
   scratchDir: string,
   retain: number,
   githubToken: () => Promise<string | null>,
-  report: (progress: unknown) => Promise<unknown>,
+  report: ((progress: unknown) => Promise<unknown>) | undefined,
   assertClaim?: () => Promise<void>,
 ): Promise<unknown> {
   let temporary: string | null = null;
@@ -194,7 +194,7 @@ export async function executeAccountGraphJob(
         const { localSourceGraphHistory } = await import('../intelligence/localGraphStore.js');
         const catalog = await localSourceGraphHistory(staging, job.project.id);
         if (typeof built.graphId !== 'string' || !catalog?.entries.some(entry => entry.graphId === built.graphId)) throw new Error('The staged graph build is incomplete');
-        await report({ stage: 'resuming-staged-graph' }); return built;
+        await report?.({ stage: 'resuming-staged-graph' }); return built;
       }
     }
     let root = job.graph.source.location;
@@ -211,7 +211,7 @@ export async function executeAccountGraphJob(
       ref ||= 'HEAD';
     }
     let activeProgress: unknown = { stage: job.kind === 'question' || job.kind === 'investigation' ? 'querying-snapshot' : 'building' };
-    renewal = setInterval(() => { void report(activeProgress).catch(() => {}); }, 60_000);
+    if (report) renewal = setInterval(() => { void report(activeProgress).catch(() => {}); }, 60_000);
     let lastProgress = 0;
     let result: unknown;
     if (job.kind === 'question' || job.kind === 'investigation') {
@@ -222,7 +222,7 @@ export async function executeAccountGraphJob(
       const catalog = await localSourceGraphHistory(graphDirectory, job.project.id);
       if (!catalog?.entries.some(entry => entry.graphId === job.graphId)) throw new Error('The selected graph snapshot is no longer available at the query service location. Reopen the graph and run the request again.');
       activeProgress = { stage: 'querying-snapshot', graphId: job.graphId, location: graphDirectory };
-      await report(activeProgress);
+      await report?.(activeProgress);
       const repository = job.graph.source.kind === 'git' ? trustedUrl(root).href : pathToFileURL(path.resolve(root)).href;
       process.env.DEVINT_PROJECTS_JSON = JSON.stringify({ [job.project.id]: { repository, defaultRef: 'HEAD', revisionPolicy: 'repository-history' } });
       if (job.kind === 'question') {
@@ -270,7 +270,7 @@ export async function executeAccountGraphJob(
       result = await runLocalGraphWorker({ kind: 'local', project: job.project.id, root, dataDir,
         scratchDir, retain, target: job.snapshotStaging && job.claimId ? `.di-account-stage-${job.graph.id}-${job.claimId}` : job.graph.name, ...(job.snapshotStaging ? { stageOnly: true } : {}), ...(ref ? { ref } : {}) }, progress => {
         activeProgress = progress;
-        if (Date.now() - lastProgress >= 5000) { lastProgress = Date.now(); void report(progress).catch(() => {}); }
+        if (report && Date.now() - lastProgress >= 5000) { lastProgress = Date.now(); void report(progress).catch(() => {}); }
       });
       if (job.claimScopedTransfer && sharedScratch && job.claimId && job.graph.transfer?.kind === 'shared-folder') {
         const { backupLocalSourceGraphs } = await import('../intelligence/localGraphStore.js');
