@@ -6,7 +6,8 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 
-const home = path.dirname(fileURLToPath(import.meta.url));
+const launcherHome = path.dirname(fileURLToPath(import.meta.url));
+const home = process.env.DEVINT_ENGINE_ROOT || launcherHome;
 const settingsPath = path.join(process.env.DEVINT_INSTALL_ROOT || home, 'local-settings.json');
 const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
 const [command = 'help', ...args] = process.argv.slice(2);
@@ -85,7 +86,7 @@ async function checkOlderConnections() {
   }
 }
 if (command === 'release-signin' || command === 'release-signout' || command === 'release-check') {
-  const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+  const account = await import(pathToFileURL(path.join(launcherHome, 'dist', 'launcher', 'release-auth.mjs')).href);
   if (command === 'release-signin') {
     if (!args[0]) throw new Error('Choose the Preview account address.');
     await account.signInPreviewReleases(releaseAccountRoot, workbenchOrigin(args[0]), url => {

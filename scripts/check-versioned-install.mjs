@@ -1,15 +1,15 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, mkdir, copyFile, writeFile, readFile, rm } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';import os from 'node:os';
 import { readReleaseState } from './local-release-state.mjs';
 const temporary=await mkdtemp(path.join(os.tmpdir(),'di-install-check-'));
 try {
- const source=path.join(temporary,'bundle');for(const dir of ['dist/src','scripts','runtime','node_modules'])await mkdir(path.join(source,dir),{recursive:true});
- const release={version:'2.9.0',sourceRevision:'a'.repeat(40),track:'main',sequence:1,platform:process.platform,architecture:process.arch,data:{readMin:1,readMax:1,write:1}};
+ const source=path.join(temporary,'bundle');for(const dir of ['dist/src','dist/launcher','scripts','runtime','node_modules'])await mkdir(path.join(source,dir),{recursive:true});
+ await writeFile(path.join(source,'dist/launcher/release-auth.mjs'),'export {}');
+ const release={version:'2.9.0',sourceRevision:'a'.repeat(40),track:'main',sequence:1,minimumLauncher:1,launcherVersion:1,minimumBootstrap:1,engineAPI:1,launcherEngineMin:1,launcherEngineMax:1,platform:process.platform,architecture:process.arch,data:{readMin:1,readMax:1,write:1}};
  await writeFile(path.join(source,'release.json'),JSON.stringify(release));await writeFile(path.join(source,'package.json'),'{"type":"module"}');await writeFile(path.join(source,'package-lock.json'),'{}');
- const key=generateKeyPairSync('ed25519').publicKey.export({type:'spki',format:'pem'});await writeFile(path.join(source,'release-trust.json'),JSON.stringify({format:1,mainOrigin:'https://main.test',keys:{main:key}}));
+ await writeFile(path.join(source,'release-trust.json'),JSON.stringify({format:2,mainOrigin:'https://main.test',previewOrigin:'https://preview.test'}));
  for(const f of ['graphCli.js','http.js'])await writeFile(path.join(source,'dist','src',f),'');
  for(const f of ['install-local.mjs','local-release-state.mjs','local-bootstrap.mjs','local-process-guard.mjs'])await copyFile(path.join('scripts',f),path.join(source,'scripts',f));
  await writeFile(path.join(source,'scripts','local-home.mjs'),'');await writeFile(path.join(source,'scripts','local-launcher.mjs'),'console.log(JSON.stringify(process.argv.slice(2)))');

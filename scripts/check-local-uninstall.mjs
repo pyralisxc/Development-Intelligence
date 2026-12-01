@@ -18,7 +18,7 @@ try {
     for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs']) await writeFile(path.join(app, file), '');
     await writeFile(path.join(data, 'graph'), 'keep'); await writeFile(path.join(repo, 'source'), 'keep');
     await writeFile(path.join(app, 'local-settings.json'), JSON.stringify({ installDir: app, dataDir: data, scratchDir: scratch, repoPath: repo, desktopDir: desktop }));
-    await writeReleaseState(app, { format: 1, current: id, previous: null, dataFormat: 1, highest: { main: 1, preview: 0 } });
+    await writeReleaseState(app, { format: 1, current: id, launcher: id, previous: null, dataFormat: 1, highest: { main: 1, preview: 0 } });
     if (active) { await mkdir(path.join(app, 'running')); await writeFile(path.join(app, 'running', 'a'.repeat(32) + '.json'), JSON.stringify({ pid: process.pid })); }
     const home = spawn(process.execPath, ['-e', 'setTimeout(()=>{},250)'], { windowsHide: true });
     const helper = spawn(process.execPath, ['scripts/local-uninstall-helper.mjs', app, String(home.pid)], { cwd: process.cwd(), stdio: 'inherit', windowsHide: true });

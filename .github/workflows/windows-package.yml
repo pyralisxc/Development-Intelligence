@@ -6,6 +6,7 @@ on:
     branches: [main, preview]
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: windows-package-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -27,6 +28,8 @@ jobs:
           dotnet-version: 8.0.x
       - name: Install build dependencies
         run: npm ci --no-audit --no-fund
+      - name: Verify keyless workflow signing
+        run: node scripts/check-release-sigstore.mjs
       - name: Prepare pinned MSI compiler in disposable runner
         run: |
           dotnet tool install --global wix --version 5.0.2
@@ -96,13 +99,12 @@ jobs:
           $originalTrust = if (Test-Path $trust) { [IO.File]::ReadAllBytes($trust) } else { $null }
           try {
             @'
-          const fs = require('fs'), path = require('path'), crypto = require('crypto');
+          const fs = require('fs'), path = require('path');
           const bundle = process.argv[2], file = path.join(bundle, 'release.json');
           const meta = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
           meta.track = 'main'; meta.sequence = 1; meta.sourceRevision = 'a'.repeat(40);
           fs.writeFileSync(file, JSON.stringify(meta));
-          const key = crypto.generateKeyPairSync('ed25519').publicKey.export({ type: 'spki', format: 'pem' });
-          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 1, mainOrigin: 'https://main.test', keys: { main: key } }));
+          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
           '@ | node - $bundle
             if ($LASTEXITCODE -ne 0) { throw 'Could not prepare versioned installation fixture.' }
             & "$bundle/Install-Local.ps1" -Versioned -InstallDir "$env:RUNNER_TEMP/di-versioned" -DataDir "$env:RUNNER_TEMP/di-versioned-data" -ScratchDir "$env:RUNNER_TEMP/di-versioned-scratch" -DesktopDir "$env:RUNNER_TEMP/di-versioned-shortcuts" -NonInteractive
@@ -124,19 +126,17 @@ jobs:
         if: github.event_name == 'push' && github.ref == 'refs/heads/preview'
         env:
           DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_PREVIEW_RELEASE_BLOB_TOKEN }}
-          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_PREVIEW_RELEASE_SIGNING_KEY }}
         shell: pwsh
         run: |
-          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN -or -not $env:DEVINT_RELEASE_SIGNING_KEY) { Write-Host 'Preview release publishing is not configured.'; exit 0 }
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN) { Write-Host 'Preview release publishing is not configured.'; exit 0 }
           node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Publish Main release when configured
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_MAIN_RELEASE_BLOB_TOKEN }}
-          DEVINT_RELEASE_SIGNING_KEY: ${{ secrets.DI_MAIN_RELEASE_SIGNING_KEY }}
         shell: pwsh
         run: |
-          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN -or -not $env:DEVINT_RELEASE_SIGNING_KEY) { Write-Host 'Main release publishing is not configured.'; exit 0 }
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN) { Write-Host 'Main release publishing is not configured.'; exit 0 }
           node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

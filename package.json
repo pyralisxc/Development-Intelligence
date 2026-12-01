@@ -10,9 +10,10 @@
   "scripts": {
     "build:server": "tsc -p tsconfig.json",
     "build:server:runtime": "tsc -p tsconfig.runtime.json",
+    "build:launcher": "esbuild src/accounts/localReleaseAuth.ts --bundle --platform=node --format=esm --target=node22 --outfile=dist/launcher/release-auth.mjs",
     "build:runtime": "npm run build:server:runtime && npm run build:viewer",
     "build:viewer": "esbuild src/viewerClient.ts --bundle --platform=browser --format=iife --target=es2022 --loader:.css=text --outfile=dist/public/viewer.js",
-    "build": "npm run build:server && npm run build:viewer",
+    "build": "npm run build:server && npm run build:launcher && npm run build:viewer",
     "verify:hosted": "node scripts/verify-hosted-production.mjs",
     "vcr:plan": "npm run build:server && node scripts/vcr-image-maintenance.mjs",
     "graph:seal": "node dist/src/graphCli.js seal",

@@ -45,7 +45,7 @@ await withReleaseLease(base, async () => {
     }
   } catch (error) {
     // Never persist provider responses, credentials, URLs or raw exceptions.
-    const known = error instanceof Error && /^(Close the local Workbench|Preview developer access|Preview sign-in belongs|The previous release cannot|No previous release|This update cannot|This release is older|Release verification is not configured|Release information is unavailable|The launcher did not close|The candidate|Select the prepared release track)/u.test(error.message);
+    const known = error instanceof Error && /^(Close the local Workbench|Preview developer access|Preview sign-in belongs|The previous release cannot|No previous release|This update cannot|This release is older|This release needs a newer launcher|Release verification is not configured|Release information is unavailable|The launcher did not close|The candidate|Select the prepared release track)/u.test(error.message);
     await status({ operation, state: 'failed', message: known ? error.message : 'The release operation failed. Check the selected account and try again.' });
   }
 }, 'task');

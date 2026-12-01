@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign, createHash } from 'node:crypto';
+import { generateKeyPairSync, sign, verify, createHash } from 'node:crypto';
 import { mkdtemp, mkdir, writeFile, readFile, copyFile, cp, symlink, rm } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import { createWriteStream } from 'node:fs';
@@ -22,14 +22,14 @@ try {
   await mkdir(app);
   async function packageDirectory(name, char, track = 'main') {
     const source = path.join(root, name);
-    for (const dir of ['dist/src/accounts', 'scripts', 'node_modules', 'runtime']) await mkdir(path.join(source, dir), { recursive: true });
+    for (const dir of ['dist/src/accounts', 'dist/launcher', 'scripts', 'node_modules', 'runtime']) await mkdir(path.join(source, dir), { recursive: true });
     await copyFile(process.execPath, path.join(source, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node'));
-    const release = { sourceRevision: char.repeat(40), track, sequence: char === 'b' ? 2 : 1, version: '2.9.0', platform: process.platform, architecture: process.arch, data: { readMin: 1, readMax: 1, write: 1 } };
+    const release = { sourceRevision: char.repeat(40), track, sequence: char === 'b' ? 2 : 1, minimumLauncher: 1, launcherVersion: 1, minimumBootstrap: 1, engineAPI: 1, launcherEngineMin: 1, launcherEngineMax: 1, version: '2.9.0', platform: process.platform, architecture: process.arch, data: { readMin: 1, readMax: 1, write: 1 } };
     await writeFile(path.join(source, 'release.json'), JSON.stringify(release));
     await writeFile(path.join(source, 'package.json'), '{"type":"module"}');
     for (const file of ['dist/src/graphCli.js', 'scripts/local-home.mjs']) await writeFile(path.join(source, file), '');
     await writeFile(path.join(source, 'dist/src/http.js'), `import { createServer } from 'node:http'; export function createDevelopmentIntelligenceServer() { return createServer((_req, res) => res.end('ok')) }`);
-    await writeFile(path.join(source, 'dist/src/accounts/localComputer.js'), `export async function checkPreviewReleaseAccess() { if (!globalThis.testPreviewAllowed) throw Error('Preview access removed'); return 'https://preview.test' }`);
+    await writeFile(path.join(source, 'dist/launcher/release-auth.mjs'), `export async function checkPreviewReleaseAccess() { if (!globalThis.testPreviewAllowed) throw Error('Preview access removed'); return 'https://preview.test' }`);
     await writeFile(path.join(source, 'scripts/local-launcher.mjs'), `import { spawn } from 'node:child_process';
 if (process.argv[2] === 'hold') { console.log('ready ' + process.pid); setInterval(() => {}, 1000) }
 else if (process.argv[2] === 'detach') {
@@ -76,19 +76,25 @@ else if (process.argv[2] === 'detach') {
   }
   await rollbackRelease(app);
   assert.equal((await readReleaseState(app)).current, prior);
+  assert.equal((await readReleaseState(app)).launcher, candidate);
   await assert.rejects(activateStagedRelease(app, candidate, { ...release, sequence: 1 }), /older than the highest/);
   assert.equal(compatibleRelease({ data: { readMin: 1, readMax: 2, write: 2 } }, 1, priorRelease), false);
   const bytes = Buffer.from('release bytes'), file = path.join(root, 'archive');
   await writeFile(file, bytes);
   const { publicKey, privateKey } = generateKeyPairSync('ed25519');
+  const fixtureSigner = async bytes => ({ fixtureSignature: sign(null, bytes, privateKey).toString('base64url') });
+  const fixtureSignatureVerifier = async (bundle, bytes) => { if (!verify(null, bytes, publicKey, Buffer.from(bundle.fixtureSignature || '', 'base64url'))) throw new Error('Invalid fixture signature'); };
+  const fixtureVerifier = (item, target, now = Date.now(), allowExpired = false) => verifyReleaseEnvelope(item, target, now, allowExpired, fixtureSignatureVerifier);
   const payload = Buffer.from(JSON.stringify({ ...release, format: 1, sha256: createHash('sha256').update(bytes).digest('hex'), size: bytes.length, sequence: 2, issuedAt: Date.now(), expiresAt: Date.now() + 60_000 }));
-  const envelope = { payload: payload.toString('base64url'), signature: sign(null, payload, privateKey).toString('base64url') };
-  const key = publicKey.export({ type: 'spki', format: 'pem' });
-  const target = { track: 'main', platform: process.platform, architecture: process.arch, minimumSequence: 2 };
-  const verified = verifyReleaseEnvelope(envelope, key, target);
+  const envelope = { payload: payload.toString('base64url'), bundle: await fixtureSigner(payload) };
+  const target = { track: 'main', platform: process.platform, architecture: process.arch, minimumSequence: 2, bootstrapVersion: 1 };
+  const verified = await fixtureVerifier(envelope, target);
   await verifyReleasePackage(file, verified);
-  assert.throws(() => verifyReleaseEnvelope(envelope, key, { ...target, track: 'preview' }));
-  assert.throws(() => verifyReleaseEnvelope(envelope, key, { ...target, minimumSequence: 3 }));
+  await assert.rejects(fixtureVerifier(envelope, { ...target, track: 'preview' }));
+  await assert.rejects(fixtureVerifier(envelope, { ...target, minimumSequence: 3 }));
+  const incompatiblePayload = Buffer.from(JSON.stringify({ ...JSON.parse(payload.toString('utf8')), minimumBootstrap: 2 }));
+  await assert.rejects(fixtureVerifier({ payload: incompatiblePayload.toString('base64url'), bundle: await fixtureSigner(incompatiblePayload) }, target));
+  await assert.rejects(fixtureVerifier({ ...envelope, bundle: { fixtureSignature: '' } }, target));
   await writeFile(file, Buffer.alloc(bytes.length, 0));
   await assert.rejects(verifyReleasePackage(file, verified));
   process.env.DEVINT_RELEASE_BLOB_TOKEN = 'test-only';
@@ -126,11 +132,11 @@ else if (process.argv[2] === 'detach') {
     await writeFile(file, JSON.stringify({ ...release, sequence: Number(sequence) })); releaseFiles.set(sequence, file);
   }
   await writeFile(file, bytes);
-  const publishEnv = { DEVINT_RELEASE_BLOB_TOKEN: 'test-only', DEVINT_RELEASE_SIGNING_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+  const publishEnv = { DEVINT_RELEASE_BLOB_TOKEN: 'test-only',
     GITHUB_REF: 'refs/heads/main', GITHUB_SHA: release.sourceRevision, GITHUB_RUN_NUMBER: '2' };
-  await publishLocalRelease({ archive: file, metadataPath: releaseFile, env: publishEnv, storage: publisherStore });
-  await Promise.all(['3', '4'].map(sequence => publishLocalRelease({ archive: file, metadataPath: releaseFiles.get(sequence), env: { ...publishEnv, GITHUB_RUN_NUMBER: sequence }, storage: publisherStore })));
-  await publishLocalRelease({ archive: file, metadataPath: releaseFiles.get('1'), env: { ...publishEnv, GITHUB_RUN_NUMBER: '1' }, storage: publisherStore });
+  await publishLocalRelease({ archive: file, metadataPath: releaseFile, env: publishEnv, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier });
+  await Promise.all(['3', '4'].map(sequence => publishLocalRelease({ archive: file, metadataPath: releaseFiles.get(sequence), env: { ...publishEnv, GITHUB_RUN_NUMBER: sequence }, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier })));
+  await publishLocalRelease({ archive: file, metadataPath: releaseFiles.get('1'), env: { ...publishEnv, GITHUB_RUN_NUMBER: '1' }, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier });
   const latestName = `releases/main/${process.platform}/${process.arch}/latest.json`;
   const published = JSON.parse(objects.get(latestName).body.toString('utf8'));
   assert.equal(JSON.parse(Buffer.from(published.payload, 'base64url').toString('utf8')).sequence, 4);
@@ -181,48 +187,56 @@ else if (process.argv[2] === 'detach') {
   if (process.platform === 'win32') {
     const fullZip = new yazl.ZipFile();
     fullZip.addEmptyDirectory('Development-Intelligence-Local/node_modules/');
-    for (const name of ['release.json', 'package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'runtime/node.exe']) {
+    for (const name of ['release.json', 'package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'dist/launcher/release-auth.mjs', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'runtime/node.exe']) {
       fullZip.addFile(path.join(fullBundle, name), `Development-Intelligence-Local/${name}`);
     }
     fullZip.end(); await pipeline(fullZip.outputStream, createWriteStream(fullArchive));
   } else await createTar({ cwd: fullRoot, file: fullArchive, gzip: true }, ['Development-Intelligence-Local']);
   const fullBytes = await readFile(fullArchive), fullPayload = Buffer.from(JSON.stringify({ ...release, format: 1, sequence: 5,
     sha256: createHash('sha256').update(fullBytes).digest('hex'), size: fullBytes.length, issuedAt: Date.now(), expiresAt: Date.now() + 60_000 }));
-  const fullEnvelope = { payload: fullPayload.toString('base64url'), signature: sign(null, fullPayload, privateKey).toString('base64url') };
-  await writeFile(path.join(app, 'release-trust.json'), JSON.stringify({ format: 1, mainOrigin: 'https://main.test', keys: { main: key } }));
+  const fullEnvelope = { payload: fullPayload.toString('base64url'), bundle: await fixtureSigner(fullPayload) };
+  await writeFile(path.join(app, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
   try {
     globalThis.fetch = async input => new URL(input).hostname === 'main.test'
       ? Response.json({ envelope: fullEnvelope, downloadUrl: 'https://test.private.blob.vercel-storage.com/package' }) : new Response(fullBytes);
-    const prepared = await prepareLocalRelease(app, 'main');
+    const prepared = await prepareLocalRelease(app, 'main', undefined, fixtureVerifier);
     assert.equal(prepared.sourceRevision, release.sourceRevision);
     assert.equal((await readReleaseState(app)).current, prior);
     assert.equal(JSON.parse(await readFile(path.join(app, 'pending-release.json'), 'utf8')).envelope.payload, fullEnvelope.payload);
     await writeFile(path.join(app, 'release-settings.json'), JSON.stringify({ track: 'preview' }));
-    await assert.rejects(applyPendingLocalRelease(app), /Select the prepared release track/);
+    await assert.rejects(applyPendingLocalRelease(app, fixtureVerifier), /Select the prepared release track/);
     await writeFile(path.join(app, 'release-settings.json'), JSON.stringify({ track: 'main' }));
-    const applied = await applyPendingLocalRelease(app);
+    const applied = await applyPendingLocalRelease(app, fixtureVerifier);
     assert.equal(applied.sourceRevision, release.sourceRevision);
     assert.notEqual((await readReleaseState(app)).current, prior);
-    assert.equal((await prepareLocalRelease(app, 'main')).upToDate, true);
+    assert.equal((await prepareLocalRelease(app, 'main', undefined, fixtureVerifier)).upToDate, true);
+    const activatedState = await readReleaseState(app);
     await rollbackRelease(app);
-    assert.equal((await readReleaseState(app)).current, prior);
+    const rolledBackState = await readReleaseState(app);
+    assert.equal(rolledBackState.current, prior);
+    assert.equal(rolledBackState.launcher, activatedState.launcher);
+    const launcherManifestPath = path.join(app, 'versions', rolledBackState.launcher, 'release.json');
+    const launcherManifest = JSON.parse(await readFile(launcherManifestPath, 'utf8'));
+    await writeFile(launcherManifestPath, JSON.stringify({ ...launcherManifest, launcherEngineMin: 2, launcherEngineMax: 2 }));
+    await assert.rejects(rollbackRelease(app), /incompatible launcher/);
+    await writeFile(launcherManifestPath, JSON.stringify(launcherManifest));
     const [previewId, previewRelease] = await packageDirectory('preview-package', 'c', 'preview');
     const previewPayload = Buffer.from(JSON.stringify({ ...previewRelease, format: 1, sequence: 1, sha256: 'd'.repeat(64), size: 1, issuedAt: Date.now(), expiresAt: Date.now() + 60_000 }));
-    const previewEnvelope = { payload: previewPayload.toString('base64url'), signature: sign(null, previewPayload, privateKey).toString('base64url') };
-    await writeFile(path.join(app, 'release-trust.json'), JSON.stringify({ format: 1, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test', keys: { main: key, preview: key } }));
+    const previewEnvelope = { payload: previewPayload.toString('base64url'), bundle: await fixtureSigner(previewPayload) };
+    await writeFile(path.join(app, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
     await writeFile(path.join(app, 'local-settings.json'), JSON.stringify({ dataDir: root }));
     await writeFile(path.join(app, 'release-settings.json'), JSON.stringify({ track: 'preview' }));
     await writeFile(path.join(app, 'pending-release.json'), JSON.stringify({ format: 1, id: previewId, envelope: previewEnvelope }));
     globalThis.testPreviewAllowed = false;
-    await assert.rejects(applyPendingLocalRelease(app), /Preview access removed/);
+    await assert.rejects(applyPendingLocalRelease(app, fixtureVerifier), /Preview access removed/);
     assert.equal((await readReleaseState(app)).current, prior);
     globalThis.testPreviewAllowed = true;
     const previewHttp = path.join(app, 'versions', previewId, 'dist', 'src', 'http.js');
     await writeFile(previewHttp, 'throw Error("unhealthy candidate")');
-    await assert.rejects(applyPendingLocalRelease(app), /candidate could not start/);
+    await assert.rejects(applyPendingLocalRelease(app, fixtureVerifier), /candidate could not start/);
     assert.equal((await readReleaseState(app)).current, prior);
     await copyFile(path.join(app, 'versions', prior, 'dist', 'src', 'http.js'), previewHttp);
-    await applyPendingLocalRelease(app);
+    await applyPendingLocalRelease(app, fixtureVerifier);
     assert.equal((await readReleaseState(app)).current, previewId);
     await rollbackRelease(app);
   } finally { globalThis.fetch = originalFetch; }

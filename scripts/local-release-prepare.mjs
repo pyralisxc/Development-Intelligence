@@ -2,7 +2,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { readReleaseState, releaseDirectory, stageReleaseDirectory, withReleaseLease } from './local-release-state.mjs';
+import { BOOTSTRAP_API_VERSION, readReleaseState, releaseDirectory, stageReleaseDirectory, withReleaseLease } from './local-release-state.mjs';
 import { verifyReleaseEnvelope } from './local-release-verification.mjs';
 import { downloadRelease, extractRelease } from './local-release-download.mjs';
 
@@ -21,17 +21,17 @@ async function boundedJson(response) {
 }
 
 /** Download and stage without changing the currently active engine or data. */
-export async function prepareLocalRelease(root, track, progress = async () => {}) {
+export async function prepareLocalRelease(root, track, progress = async () => {}, verifier = verifyReleaseEnvelope) {
   if (!['main', 'preview'].includes(track)) throw new Error('Choose Main or Preview releases');
   return withReleaseLease(root, async () => {
-    const base = await fs.realpath(root), state = await readReleaseState(base), engine = await releaseDirectory(base, state.current);
+    const base = await fs.realpath(root), state = await readReleaseState(base), engine = await releaseDirectory(base, state.current), launcher = await releaseDirectory(base, state.launcher);
     const trust = JSON.parse(await fs.readFile(path.join(base, 'release-trust.json'), 'utf8'));
-    if (trust?.format !== 1 || typeof trust.keys?.[track] !== 'string') throw new Error('Release verification is not configured for this track');
+    if (trust?.format !== 2) throw new Error('Release verification is not configured for this installation');
     let origin, accessToken;
     if (track === 'main') origin = trustedOrigin(trust.mainOrigin);
     else {
       const settings = JSON.parse(await fs.readFile(path.join(base, 'local-settings.json'), 'utf8'));
-      const account = await import(pathToFileURL(path.join(engine, 'dist', 'src', 'accounts', 'localComputer.js')).href);
+      const account = await import(pathToFileURL(path.join(launcher, 'dist', 'launcher', 'release-auth.mjs')).href);
       const access = await account.previewReleaseAccess(path.join(settings.dataDir, 'release-account'));
       origin = trustedOrigin(access.origin); accessToken = access.accessToken;
       if (origin !== trustedOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service');
@@ -40,7 +40,7 @@ export async function prepareLocalRelease(root, track, progress = async () => {}
     endpoint.search = new URLSearchParams({ platform: process.platform, architecture: process.arch }).toString();
     const response = await fetch(endpoint, { headers: accessToken ? { authorization: `Bearer ${accessToken}` } : {}, redirect: 'error', signal: AbortSignal.timeout(30_000) });
     const result = await boundedJson(response);
-    const release = verifyReleaseEnvelope(result.envelope, trust.keys[track], { track, platform: process.platform, architecture: process.arch, minimumSequence: state.highest[track] });
+    const release = await verifier(result.envelope, { track, platform: process.platform, architecture: process.arch, minimumSequence: state.highest[track], bootstrapVersion: BOOTSTRAP_API_VERSION });
     const current = JSON.parse((await fs.readFile(path.join(engine, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
     if (current.track === track && current.sourceRevision === release.sourceRevision && current.sequence === release.sequence) {
       await fs.rm(path.join(base, 'pending-release.json'), { force: true });

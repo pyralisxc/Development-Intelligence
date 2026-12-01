@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdtemp, access, rm } from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { signInPreviewReleases, previewReleaseAccess, checkPreviewReleaseAccess, signOutPreviewReleases, linkComputer } from '../dist/src/accounts/localComputer.js';
+import { signInPreviewReleases, previewReleaseAccess, checkPreviewReleaseAccess, signOutPreviewReleases } from '../dist/launcher/release-auth.mjs';
+import { linkComputer } from '../dist/src/accounts/localComputer.js';
 
 // Exercise the real loopback callback and protected local storage while the
 // identity provider and account service are simulated and contain no users.

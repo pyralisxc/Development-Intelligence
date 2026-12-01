@@ -7,6 +7,7 @@ import { createServer } from 'node:net';
 // directories are immutable; changing the record never modifies user data.
 const versionName = /^[a-f0-9]{40}-[a-f0-9]{16}$/u;
 const stateName = 'release-state.json';
+export const BOOTSTRAP_API_VERSION = 1;
 
 function statePath(root) { return path.join(root, stateName); }
 async function versionStore(root) {
@@ -25,7 +26,7 @@ async function renameWithRetry(source, destination) {
   }
 }
 function checkState(state) {
-  if (!state || state.format !== 1 || !versionName.test(state.current) ||
+  if (!state || state.format !== 1 || !versionName.test(state.current) || !versionName.test(state.launcher) ||
       (state.previous !== null && !versionName.test(state.previous)) ||
       state.current === state.previous ||
       !Number.isSafeInteger(state.dataFormat) || state.dataFormat < 1 ||
@@ -87,7 +88,7 @@ export async function stageReleaseDirectory(root, source, release) {
   }
   if (!/^[a-f0-9]{40}$/u.test(release?.sourceRevision ?? '')) throw new Error('Invalid release revision');
   const manifest = JSON.parse((await fs.readFile(path.join(input, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
-  for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
+  for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture', 'minimumLauncher', 'launcherVersion', 'minimumBootstrap', 'engineAPI', 'launcherEngineMin', 'launcherEngineMax']) {
     if (manifest[field] !== release[field]) throw new Error(`Package ${field} does not match signed metadata`);
   }
   for (const field of ['readMin', 'readMax', 'write']) {
@@ -95,7 +96,7 @@ export async function stageReleaseDirectory(root, source, release) {
       throw new Error('Package data compatibility does not match signed metadata');
     }
   }
-  for (const file of ['package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'node_modules', release.platform === 'win32' ? 'runtime/node.exe' : 'runtime/node']) {
+  for (const file of ['package.json', 'dist/src/graphCli.js', 'dist/src/http.js', 'dist/launcher/release-auth.mjs', 'scripts/local-home.mjs', 'scripts/local-launcher.mjs', 'node_modules', release.platform === 'win32' ? 'runtime/node.exe' : 'runtime/node']) {
     await fs.access(path.join(input, file));
   }
   const checkLinks = async directory => {
@@ -170,7 +171,7 @@ export async function releaseDirectory(root, id) {
   return engine;
 }
 
-async function versionManifest(root, id) {
+export async function versionManifest(root, id) {
   const engine = await releaseDirectory(root, id);
   return JSON.parse((await fs.readFile(path.join(engine, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
 }
@@ -182,16 +183,20 @@ export async function initializeReleaseState(root, id, release, dataFormat) {
     try { await fs.access(statePath(root)); throw new Error('This installation already has a release record'); }
     catch (error) { if (error.code !== 'ENOENT') throw error; }
     const staged = await versionManifest(root, id);
-    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
+    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture', 'minimumLauncher', 'launcherVersion', 'minimumBootstrap', 'engineAPI', 'launcherEngineMin', 'launcherEngineMax']) {
       if (staged[field] !== release[field]) throw new Error('Staged release identity changed');
     }
     for (const field of ['readMin', 'readMax', 'write']) {
       if (!Number.isSafeInteger(staged.data?.[field]) || staged.data[field] !== release.data?.[field]) throw new Error('Staged release compatibility changed');
     }
     if (!['main', 'preview'].includes(release.track) || !Number.isSafeInteger(release.sequence) || release.sequence < 1 ||
+        !Number.isSafeInteger(release.minimumLauncher) || release.minimumLauncher < 1 || !Number.isSafeInteger(release.launcherVersion) || release.launcherVersion < release.minimumLauncher ||
+        !Number.isSafeInteger(release.minimumBootstrap) || release.minimumBootstrap < 1 || release.minimumBootstrap > BOOTSTRAP_API_VERSION ||
+        !Number.isSafeInteger(release.engineAPI) || !Number.isSafeInteger(release.launcherEngineMin) || !Number.isSafeInteger(release.launcherEngineMax) ||
+        release.launcherEngineMin < 1 || release.engineAPI < release.launcherEngineMin || release.engineAPI > release.launcherEngineMax ||
         !Number.isSafeInteger(dataFormat) || dataFormat < staged.data.readMin || dataFormat > staged.data.readMax ||
         staged.data.write < dataFormat || staged.data.write > staged.data.readMax) throw new Error('This release cannot safely use the installation data');
-    const state = { format: 1, current: id, previous: null, dataFormat: staged.data.write, highest: { main: 0, preview: 0, [release.track]: release.sequence } };
+    const state = { format: 1, current: id, launcher: id, previous: null, dataFormat: staged.data.write, highest: { main: 0, preview: 0, [release.track]: release.sequence } };
     await writeReleaseState(root, state);
     return state;
   });
@@ -204,15 +209,19 @@ export async function activateStagedRelease(root, id, release) {
     const state = await readReleaseState(root);
     if (state.current === id) throw new Error('This release is already active');
     if (!['main', 'preview'].includes(release.track) || !Number.isSafeInteger(release.sequence) || release.sequence < state.highest[release.track]) throw new Error('This release is older than the highest verified release for its track');
+    if (!Number.isSafeInteger(release.minimumLauncher) || release.minimumLauncher < 1 || !Number.isSafeInteger(release.launcherVersion) || release.launcherVersion < release.minimumLauncher ||
+        !Number.isSafeInteger(release.minimumBootstrap) || release.minimumBootstrap < 1 || release.minimumBootstrap > BOOTSTRAP_API_VERSION ||
+        !Number.isSafeInteger(release.engineAPI) || !Number.isSafeInteger(release.launcherEngineMin) || !Number.isSafeInteger(release.launcherEngineMax) ||
+        release.launcherEngineMin < 1 || release.engineAPI < release.launcherEngineMin || release.engineAPI > release.launcherEngineMax) throw new Error('This release needs a compatible launcher bootstrap');
     const staged = await versionManifest(root, id), current = await versionManifest(root, state.current);
-    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture']) {
+    for (const field of ['sourceRevision', 'version', 'track', 'sequence', 'platform', 'architecture', 'minimumLauncher', 'launcherVersion', 'minimumBootstrap', 'engineAPI', 'launcherEngineMin', 'launcherEngineMax']) {
       if (staged[field] !== release[field]) throw new Error('Staged release identity changed');
     }
     for (const field of ['readMin', 'readMax', 'write']) {
       if (staged.data?.[field] !== release.data?.[field]) throw new Error('Staged release compatibility changed');
     }
     if (!compatibleRelease(staged, state.dataFormat, current)) throw new Error('This update cannot preserve a compatible rollback');
-    const next = { format: 1, current: id, previous: state.current, dataFormat: staged.data.write, highest: { ...state.highest, [release.track]: release.sequence } };
+    const next = { format: 1, current: id, launcher: id, previous: state.current, dataFormat: staged.data.write, highest: { ...state.highest, [release.track]: release.sequence } };
     await writeReleaseState(root, next);
     return next;
   });
@@ -223,11 +232,14 @@ export async function rollbackRelease(root) {
     await assertNoRunningEngines(root);
     const state = await readReleaseState(root);
     if (!state.previous) throw new Error('No previous release is available');
-    const prior = await versionManifest(root, state.previous), range = prior.data;
+    const prior = await versionManifest(root, state.previous), launcher = await versionManifest(root, state.launcher), range = prior.data;
+    if (!Number.isSafeInteger(prior.minimumLauncher) || !Number.isSafeInteger(launcher.launcherVersion) || launcher.launcherVersion < prior.minimumLauncher ||
+        !Number.isSafeInteger(prior.engineAPI) || !Number.isSafeInteger(launcher.launcherEngineMin) || !Number.isSafeInteger(launcher.launcherEngineMax) ||
+        prior.engineAPI < launcher.launcherEngineMin || prior.engineAPI > launcher.launcherEngineMax) throw new Error('The previous release needs an incompatible launcher');
     if (!range || !Number.isSafeInteger(range.readMin) || !Number.isSafeInteger(range.readMax) ||
         !Number.isSafeInteger(range.write) || state.dataFormat < range.readMin || state.dataFormat > range.readMax ||
         range.write < state.dataFormat || range.write > range.readMax) throw new Error('The previous release cannot safely read the current data format');
-    const next = { format: 1, current: state.previous, previous: state.current, dataFormat: range.write, highest: state.highest };
+    const next = { format: 1, current: state.previous, launcher: state.launcher, previous: state.current, dataFormat: range.write, highest: state.highest };
     await writeReleaseState(root, next);
     return next;
   });

@@ -3,8 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { createPublicKey, randomUUID } from 'node:crypto';
-import { stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
+import { randomUUID } from 'node:crypto';
+import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -64,11 +64,16 @@ if (versioned) {
   const trust = JSON.parse(await fs.readFile(path.join(source, 'release-trust.json'), 'utf8'));
   if (!['main', 'preview'].includes(initialRelease.track) || !Number.isSafeInteger(initialRelease.sequence) || initialRelease.sequence < 1 ||
       initialRelease.platform !== process.platform || initialRelease.architecture !== process.arch ||
-      trust?.format !== 1 || typeof trust.keys?.[initialRelease.track] !== 'string') throw new Error('This package is not configured as a versioned release for this computer.');
+      !Number.isSafeInteger(initialRelease.minimumLauncher) || initialRelease.minimumLauncher < 1 ||
+      !Number.isSafeInteger(initialRelease.launcherVersion) || initialRelease.launcherVersion < initialRelease.minimumLauncher ||
+      !Number.isSafeInteger(initialRelease.minimumBootstrap) || initialRelease.minimumBootstrap < 1 || initialRelease.minimumBootstrap > BOOTSTRAP_API_VERSION ||
+    !Number.isSafeInteger(initialRelease.engineAPI) || !Number.isSafeInteger(initialRelease.launcherEngineMin) || !Number.isSafeInteger(initialRelease.launcherEngineMax) || initialRelease.launcherEngineMin < 1 || initialRelease.engineAPI < initialRelease.launcherEngineMin || initialRelease.engineAPI > initialRelease.launcherEngineMax ||
+      trust?.format !== 2) throw new Error('This package is not configured as a versioned release for this computer.');
   try {
-    if (createPublicKey(trust.keys[initialRelease.track]).asymmetricKeyType !== 'ed25519') throw new Error();
-    const origin = new URL(initialRelease.track === 'main' ? trust.mainOrigin : trust.previewOrigin);
-    if (origin.protocol !== 'https:' || origin.origin !== (initialRelease.track === 'main' ? trust.mainOrigin : trust.previewOrigin)) throw new Error();
+    for (const value of [trust.mainOrigin, trust.previewOrigin]) {
+      const origin = new URL(value);
+      if (origin.protocol !== 'https:' || origin.origin !== value || origin.username || origin.password) throw new Error();
+    }
   } catch { throw new Error('The package release trust configuration is invalid.'); }
   initialId = await stageReleaseDirectory(installDir, source, initialRelease);
   for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs', 'local-release-state.mjs']) await fs.copyFile(path.join(source, 'scripts', file), path.join(installDir, file));

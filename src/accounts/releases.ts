@@ -24,7 +24,7 @@ export async function latestLocalRelease(track: Track, platform: string, archite
   let envelope: any, release: any;
   try {
     envelope = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (typeof envelope.payload !== 'string' || !/^[A-Za-z0-9_-]{1,32768}$/u.test(envelope.payload) || typeof envelope.signature !== 'string') throw new Error();
+    if (typeof envelope.payload !== 'string' || !/^[A-Za-z0-9_-]{1,32768}$/u.test(envelope.payload) || !envelope.bundle || typeof envelope.bundle !== 'object') throw new Error();
     release = JSON.parse(Buffer.from(envelope.payload, 'base64url').toString('utf8'));
   } catch { throw new Error('Release metadata is invalid'); }
   if (release?.track !== track || release.platform !== platform || release.architecture !== architecture ||
