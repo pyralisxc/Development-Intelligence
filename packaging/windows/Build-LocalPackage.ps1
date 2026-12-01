@@ -12,7 +12,13 @@ try {
   Copy-Item -Recurse (Join-Path $root 'dist') $bundle
   Copy-Item -Recurse (Join-Path $root 'node_modules') $bundle
   Copy-Item (Join-Path $root 'package.json'), (Join-Path $root 'package-lock.json') $bundle
-  Copy-Item (Join-Path $root 'scripts\install-local.mjs'), (Join-Path $root 'scripts\local-launcher.mjs'), (Join-Path $root 'scripts\run-oss-understanding.mjs'), (Join-Path $root 'scripts\node-test-events-reporter.mjs') (Join-Path $bundle 'scripts')
+  $revision = (& git rev-parse HEAD).Trim()
+  if ($LASTEXITCODE -ne 0 -or $revision -notmatch '^[0-9a-f]{40}$') { throw 'Could not determine the package source revision.' }
+  $track = if ($env:GITHUB_REF -eq 'refs/heads/preview') { 'preview' } elseif ($env:GITHUB_REF -eq 'refs/heads/main') { 'main' } else { 'development' }
+  if (& git status --porcelain --untracked-files=normal) { $revision = $null; $track = 'development' }
+  $version = (Get-Content (Join-Path $root 'package.json') -Raw | ConvertFrom-Json).version
+  @{ version = $version; sourceRevision = $revision; track = $track; platform = 'win32'; architecture = 'x64' } | ConvertTo-Json | Set-Content (Join-Path $bundle 'release.json') -Encoding utf8
+  Copy-Item (Join-Path $root 'scripts\install-local.mjs'), (Join-Path $root 'scripts\local-launcher.mjs'), (Join-Path $root 'scripts\local-home.mjs'), (Join-Path $root 'scripts\run-oss-understanding.mjs'), (Join-Path $root 'scripts\node-test-events-reporter.mjs') (Join-Path $bundle 'scripts')
   Copy-Item (Get-Command node).Source (Join-Path $bundle 'runtime\node.exe')
   Copy-Item (Join-Path $PSScriptRoot 'Install-Local.ps1'), (Join-Path $PSScriptRoot 'Install-Local.cmd') $bundle
   $zip = Join-Path $out 'Development-Intelligence-Local-win-x64.zip'

@@ -204,9 +204,9 @@ async function main(): Promise<void> {
     }
   } else if (command === 'working-serve' || command === 'working-mcp') {
     const dataDir = arg('--data-dir');
-    if (!dataDir || !project) throw new Error(`${command} requires --data-dir and --project`);
+    if (!dataDir || (command === 'working-mcp' && !project)) throw new Error(`${command} requires --data-dir${command === 'working-mcp' ? ' and --project' : ''}`);
     process.env.DEVINT_LOCAL_GRAPH_DIR = path.resolve(dataDir);
-    process.env.DEVINT_PROJECTS_JSON = JSON.stringify({ [project]: { repository: pathToFileURL(path.resolve(root)).href, defaultRef: 'HEAD', revisionPolicy: 'repository-history' } });
+    process.env.DEVINT_PROJECTS_JSON = JSON.stringify(project ? { [project]: { repository: pathToFileURL(path.resolve(root)).href, defaultRef: 'HEAD', revisionPolicy: 'repository-history' } } : {});
     if (command === 'working-mcp') await import('./stdio.js');
     else {
       process.env.DEVINT_AUTH_MODE = 'none';
