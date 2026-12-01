@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, access, rm } from 'node:fs/promises';
+import { mkdtemp, access, rm, mkdir, copyFile, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import { signInPreviewReleases, previewReleaseAccess, checkPreviewReleaseAccess, signOutPreviewReleases } from '../dist/launcher/release-auth.mjs';
@@ -46,5 +47,20 @@ try {
   await linkComputer(computer, 'https://preview.test', open);
   assert.equal(linked, 1);
   await access(path.join(computer, 'linked-account.json'));
+  // A release sign-in must be initiated against the installation's configured
+  // Preview origin before opening a browser or accepting any credentials.
+  const launcher = path.join(root, 'launcher');
+  await mkdir(path.join(launcher, 'dist', 'launcher'), { recursive: true });
+  await copyFile(path.join('scripts', 'local-launcher.mjs'), path.join(launcher, 'local-launcher.mjs'));
+  await writeFile(path.join(launcher, 'local-settings.json'), JSON.stringify({ dataDir: root }));
+  await writeFile(path.join(launcher, 'release-trust.json'), JSON.stringify({ format: 2, previewOrigin: 'https://preview.test' }));
+  await writeFile(path.join(launcher, 'dist', 'launcher', 'release-auth.mjs'), 'export async function signInPreviewReleases(_home, origin) { console.log(origin) }');
+  const cli = [path.join(launcher, 'local-launcher.mjs'), 'release-signin'];
+  const denied = spawnSync(process.execPath, [...cli, 'https://other.test'], { encoding: 'utf8', windowsHide: true });
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /configured release service/);
+  const accepted = spawnSync(process.execPath, cli, { encoding: 'utf8', windowsHide: true });
+  assert.equal(accepted.status, 0, accepted.stderr);
+  assert.match(accepted.stdout, /https:\/\/preview\.test/);
   console.log('Preview release sign-in and computer linking remain independent.');
 } finally { await rm(root, { recursive: true, force: true }); }
