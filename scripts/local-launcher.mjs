@@ -88,14 +88,16 @@ async function checkOlderConnections() {
 if (command === 'release-signin' || command === 'release-signout' || command === 'release-check') {
   const account = await import(pathToFileURL(path.join(launcherHome, 'dist', 'launcher', 'release-auth.mjs')).href);
   if (command === 'release-signin') {
-    if (!args[0]) throw new Error('Choose the Preview account address.');
-    await account.signInPreviewReleases(releaseAccountRoot, workbenchOrigin(args[0]), url => {
+    const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8'));
+    const origin = workbenchOrigin(trust.previewOrigin);
+    if (trust.format !== 2 || (args[0] && workbenchOrigin(args[0]) !== origin)) throw new Error('Preview sign-in must use this installation’s configured release service.');
+    await account.signInPreviewReleases(releaseAccountRoot, origin, url => {
       const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
       opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref();
     });
     console.log('Preview release account signed in.');
   } else if (command === 'release-signout') { await account.signOutPreviewReleases(releaseAccountRoot); console.log('Preview release account signed out on this computer.'); }
-  else { const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); console.log(`Preview developer access is available at ${origin}.`); }
+  else { const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8')); const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); if (trust.format !== 2 || origin !== workbenchOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service'); console.log(`Preview developer access is available at ${origin}.`); }
   process.exit(0);
 }
 if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
