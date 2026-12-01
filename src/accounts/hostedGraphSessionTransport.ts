@@ -31,7 +31,7 @@ export class HostedGraphSessionTransport {
     try {
       await sandbox.mkDir(dir);
       await sandbox.writeFiles([{ path: '/tmp/di-session-identity.json', content: JSON.stringify({ identity, callback }), mode: 0o600 }]);
-      const command = await sandbox.runCommand({ cmd: 'bash', detached: true, args: ['-lc', 'npm ci --no-audit --no-fund && npm run build:server:runtime && node dist/src/accounts/hostedGraphSessionEntry.js /tmp/di-session-identity.json /tmp/di-graph-session /data/graphs /tmp/di-scratch'], env: { DEVINT_GRAPH_READ_ONLY_SNAPSHOT: '1' } });
+      const command = await sandbox.runCommand({ cmd: 'node', detached: true, args: ['dist/src/accounts/hostedGraphSessionEntry.js', '/tmp/di-session-identity.json', '/tmp/di-graph-session', '/data/graphs', '/tmp/di-scratch'], env: { DEVINT_GRAPH_READ_ONLY_SNAPSHOT: '1' } });
       return { name, command: command.cmdId, identity: { ...identity } };
     } catch (error) { await sandbox.stop().catch(() => {}); throw error; }
   }
