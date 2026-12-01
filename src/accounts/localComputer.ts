@@ -9,6 +9,7 @@ import { runChecked } from '../util/process.js';
 import { runLocalGraphWorker } from '../intelligence/canonicalReconcileWorker.js';
 import type { BuildJob, BrowseJob } from './workspace.js';
 import { gitAuth } from '../source/gitAuth.js';
+import { withDirectoryLock } from '../util/fs.js';
 
 type Discovery = { authorization_endpoint: string; token_endpoint: string };
 type DeviceCredentials = { origin: string; clientId: string; tokenEndpoint: string; refreshToken: string; computerId: string; secret: string };
@@ -37,10 +38,28 @@ async function save(home: string, data: DeviceCredentials): Promise<void> {
 }
 async function read(home: string): Promise<DeviceCredentials> { return JSON.parse(protect(await fs.readFile(file(home), 'utf8'), true)) as DeviceCredentials; }
 async function postForm(url: string, form: Record<string, string>): Promise<any> {
-  const response = await fetch(trustedUrl(url), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'error' });
+  const response = await fetch(trustedUrl(url), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'error', signal: AbortSignal.timeout(30_000) });
   const result = await response.json() as any;
   if (!response.ok && !result.error) throw new Error(`Authorization request failed (${response.status})`);
   return result;
+}
+async function refreshCredentials(home: string): Promise<{ credentials: DeviceCredentials; tokens: any }> {
+  const lock = path.join(home, '.credential-refresh.lock');
+  for (let attempt = 0; attempt < 80; attempt++) {
+    try {
+      return await withDirectoryLock(lock, async () => {
+        const credentials = await read(home);
+        const tokens = await postForm(credentials.tokenEndpoint, { client_id: credentials.clientId, grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
+        if (tokens.error || !tokens.access_token) throw new Error('Computer authorization expired; link this computer again');
+        if (tokens.refresh_token) { credentials.refreshToken = tokens.refresh_token; await save(home, credentials); }
+        return { credentials, tokens };
+      });
+    } catch (error) {
+      if (!(error instanceof Error) || !error.message.startsWith('Operation already in progress')) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+  }
+  throw new Error('Another account operation is still refreshing credentials. Try again.');
 }
 async function workspace(origin: string, token: string, data: unknown): Promise<any> {
   const response = await fetch(new URL('/account/workspace', trustedUrl(origin, true)), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data), redirect: 'error' });
@@ -131,9 +150,8 @@ export async function prepareComputerLink(home: string, workbench: string): Prom
     try { process.kill(pid, 0); return 'linked'; }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
   }
-  const tokens = await postForm(credentials.tokenEndpoint, { client_id: credentials.clientId, grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
-  if (tokens.error || !tokens.access_token) throw new Error('This installation’s sign-in expired. Run di-local unlink-local, then link it again from your Workbench.');
-  if (tokens.refresh_token) { credentials.refreshToken = tokens.refresh_token; await save(home, credentials); }
+  const refreshed = await refreshCredentials(home), tokens = refreshed.tokens;
+  if (refreshed.credentials.origin !== credentials.origin || refreshed.credentials.computerId !== credentials.computerId || refreshed.credentials.secret !== credentials.secret) throw new Error('This computer link changed; try again.');
   try {
     await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret });
     return 'linked';
@@ -158,12 +176,49 @@ export async function forgetLocalComputer(home: string): Promise<void> {
 }
 
 export async function computerHeartbeat(home: string): Promise<void> {
-  const credentials = await read(home);
-  const tokens = await postForm(credentials.tokenEndpoint, { client_id: credentials.clientId, grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
-  if (tokens.error || !tokens.access_token) throw new Error('Computer authorization expired; link this computer again');
-  if (tokens.refresh_token) { credentials.refreshToken = tokens.refresh_token; await save(home, credentials); }
+  const { credentials, tokens } = await refreshCredentials(home);
   const computer = await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret });
   console.log(`${computer.name} is linked to ${credentials.origin}; connection ${computer.connection === 'active' ? 'was started (availability not checked)' : 'is paused'}.`);
+}
+
+export async function pauseLocalComputer(home: string): Promise<void> {
+  const { credentials, tokens } = await refreshCredentials(home);
+  await workspace(credentials.origin, tokens.access_token, { action: 'computer-pause', computerId: credentials.computerId, secret: credentials.secret });
+  console.log('Pause requested. Current work may finish before the connection stops.');
+}
+
+/** Complete a confirmed remote unlink once the local worker has stopped. */
+export async function completePendingUnlink(home: string): Promise<boolean> {
+  const pending = path.join(home, 'unlink-pending');
+  let expected: string;
+  try { expected = (await fs.readFile(pending, 'utf8')).trim(); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true; throw error; }
+  if (!/^[a-f0-9]{64}$/u.test(expected)) throw new Error('Local unlink cleanup needs attention; its pending record is invalid.');
+  try {
+    return await withDirectoryLock(path.join(home, '.credential-refresh.lock'), async () => {
+      let credentials: DeviceCredentials | null;
+      try { credentials = await read(home); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') credentials = null; else throw error; }
+      if (credentials && credentialIdentity(credentials) === expected) await forgetLocalComputer(home);
+      // A newer link must never be removed by an older unlink's cleanup.
+      await fs.rm(pending, { force: true });
+      return true;
+    });
+  } catch (error) {
+    if (error instanceof Error && (error.message === 'Pause the computer connection before removing its local link.' || error.message.startsWith('Operation already in progress'))) return false;
+    throw error;
+  }
+}
+
+function credentialIdentity(credentials: DeviceCredentials): string {
+  return createHash('sha256').update(JSON.stringify([credentials.origin, credentials.computerId, credentials.secret])).digest('hex');
+}
+
+/** Revoke the account association before removing its local credential. */
+export async function unlinkComputer(home: string): Promise<void> {
+  const { credentials, tokens } = await refreshCredentials(home);
+  await workspace(credentials.origin, tokens.access_token, { action: 'computer-unlink', computerId: credentials.computerId, secret: credentials.secret });
+  await fs.writeFile(path.join(home, 'unlink-pending'), credentialIdentity(credentials) + '\n', { mode: 0o600 });
+  if (await completePendingUnlink(home)) console.log('Computer unlinked. Local graph files remain.');
+  else console.log('Account access revoked. Local link removal will finish after the connection stops and DI home is reopened. Graph files remain.');
 }
 
 /** Execute the same account graph job on a linked computer or hosted runtime. */
@@ -363,15 +418,15 @@ async function watchAccountWork(origin: string, token: string, computerId: strin
 
 /** An explicitly connected computer uses the same graph worker as the CLI and Workbench. */
 export async function runComputer(home: string, scratchDir: string, retain: number): Promise<void> {
-  const credentials = await read(home);
+  let credentials = await read(home);
   let accessToken = '', expiresAt = 0;
   let refreshing: Promise<void> | null = null;
   const ensureAccess = async () => {
     if (Date.now() >= expiresAt) {
       refreshing ??= (async () => {
-        const tokens = await postForm(credentials.tokenEndpoint, { client_id: credentials.clientId, grant_type: 'refresh_token', refresh_token: credentials.refreshToken });
-        if (tokens.error || !tokens.access_token) throw new Error('Computer authorization expired; link this computer again');
-        if (tokens.refresh_token) { credentials.refreshToken = tokens.refresh_token; await save(home, credentials); }
+        const refreshed = await refreshCredentials(home), tokens = refreshed.tokens;
+        if (refreshed.credentials.origin !== credentials.origin || refreshed.credentials.computerId !== credentials.computerId || refreshed.credentials.secret !== credentials.secret) throw new Error('This computer link changed; reconnect it explicitly.');
+        credentials = refreshed.credentials;
         accessToken = tokens.access_token; expiresAt = Date.now() + Math.max(1, Number(tokens.expires_in ?? 60) - 15) * 1000;
       })().finally(() => { refreshing = null; });
       await refreshing;

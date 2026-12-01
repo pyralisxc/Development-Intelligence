@@ -383,6 +383,7 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
         if (body.action === 'pause-computer' && identity.tokenType === 'session_token') { await store.pauseComputer(body.computerId); json(res, 200, { paused: true }); return; }
         if (body.action === 'probe-computer' && identity.tokenType === 'session_token') { json(res, 200, { online: await store.probeComputer(body.computerId) }); return; }
         if (body.action === 'computer-connect' && identity.tokenType === 'oauth_token') { json(res, 200, await store.connectComputer(body.computerId, body.secret)); return; }
+        if (body.action === 'computer-pause' && identity.tokenType === 'oauth_token') { await store.pauseComputerFromDevice(body.computerId, body.secret); json(res, 200, { paused: true }); return; }
         if (body.action === 'computer-probe-response' && identity.tokenType === 'oauth_token') { await store.answerComputerProbe(body.computerId, body.secret, body.nonce); json(res, 200, { answered: true }); return; }
         if (body.action === 'computer-heartbeat' && identity.tokenType === 'oauth_token') { json(res, 200, await store.heartbeat(body.computerId, body.secret)); return; }
         if (body.action === 'computer-claim-build' && identity.tokenType === 'oauth_token') { json(res, 200, await store.claimBuild(body.computerId, body.secret, body.snapshotStaging === true, body.sharedTransferV2 === true, body.snapshotHandoffVersion === 1 ? 1 : 0, body.removalVersion === 1 ? 1 : 0)); return; }
@@ -413,8 +414,8 @@ export function createDevelopmentIntelligenceServer(options: { hostedProvider?: 
           if (source.protocol !== 'https:' || source.hostname !== 'github.com' || source.username || source.password) { json(res, 403, { error: 'GitHub credentials require a GitHub source' }); return; }
           json(res, 200, { token: await accountGithubToken(identity.userId) }); return;
         }
-        if (body.action === 'revoke-computer' && identity.tokenType === 'session_token') {
-          const transfers = await store.revokeComputer(body.computerId);
+        if ((body.action === 'revoke-computer' && identity.tokenType === 'session_token') || (body.action === 'computer-unlink' && identity.tokenType === 'oauth_token')) {
+          const transfers = body.action === 'computer-unlink' ? await store.revokeComputerFromDevice(body.computerId, body.secret) : await store.revokeComputer(body.computerId);
           for (const job of transfers) if (job.transferGraphId) {
             try { await stopHostedTransfer(job, job.transferGraphId); await store.releaseHostedTransfer(job); }
             catch { /* Its claim is revoked; the receiver also stops on its lease check. */ }
