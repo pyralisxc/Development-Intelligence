@@ -44,7 +44,7 @@ export async function readReleaseState(root) {
 /** The OS releases this installation's update lease even if its holder crashes. */
 export async function withReleaseLease(root, operation, kind = 'activation') {
   const resolved = await fs.realpath(root);
-  if (!['activation', 'preparation', 'task'].includes(kind)) throw new Error('Invalid release operation');
+  if (!['activation', 'preparation', 'task', 'authentication'].includes(kind)) throw new Error('Invalid release operation');
   const digest = createHash('sha256').update(`${kind}:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`).digest('hex');
   // Local sockets are released on exit and cannot collide with network ports.
   const address = process.platform === 'win32' ? `\\\\.\\pipe\\di-release-${digest}` : `\0di-release-${digest}`;

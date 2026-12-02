@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, access, rm, mkdir, copyFile, writeFile } from 'node:fs/promises';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 import { signInPreviewReleases, previewReleaseAccess, checkPreviewReleaseAccess, signOutPreviewReleases } from '../dist/launcher/release-auth.mjs';
@@ -51,10 +51,13 @@ try {
   // Preview origin before opening a browser or accepting any credentials.
   const launcher = path.join(root, 'launcher');
   await mkdir(path.join(launcher, 'dist', 'launcher'), { recursive: true });
+  await mkdir(path.join(launcher, 'scripts'));
   await copyFile(path.join('scripts', 'local-launcher.mjs'), path.join(launcher, 'local-launcher.mjs'));
+  await copyFile(path.join('scripts', 'local-release-state.mjs'), path.join(launcher, 'scripts', 'local-release-state.mjs'));
   await writeFile(path.join(launcher, 'local-settings.json'), JSON.stringify({ dataDir: root }));
   await writeFile(path.join(launcher, 'release-trust.json'), JSON.stringify({ format: 2, previewOrigin: 'https://preview.test' }));
-  await writeFile(path.join(launcher, 'dist', 'launcher', 'release-auth.mjs'), 'export async function signInPreviewReleases(_home, origin) { console.log(origin) }');
+  await writeFile(path.join(launcher, 'dist', 'launcher', 'release-auth.mjs'), `export async function signInPreviewReleases(_home, origin) { console.log(origin); if (process.env.DI_TEST_HOLD) await new Promise(() => {}) }
+export async function signOutPreviewReleases() {}`);
   const cli = [path.join(launcher, 'local-launcher.mjs'), 'release-signin'];
   const denied = spawnSync(process.execPath, [...cli, 'https://other.test'], { encoding: 'utf8', windowsHide: true });
   assert.notEqual(denied.status, 0);
@@ -62,5 +65,15 @@ try {
   const accepted = spawnSync(process.execPath, cli, { encoding: 'utf8', windowsHide: true });
   assert.equal(accepted.status, 0, accepted.stderr);
   assert.match(accepted.stdout, /https:\/\/preview\.test/);
+  const env = { ...process.env, DEVINT_INSTALL_ROOT: launcher, DI_TEST_HOLD: '1' };
+  const pending = spawn(process.execPath, cli, { env, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  try {
+    await new Promise((resolve, reject) => { pending.stdout.once('data', resolve); pending.once('error', reject); pending.once('exit', () => reject(new Error('Sign-in exited early'))); });
+    const concurrent = spawnSync(process.execPath, [cli[0], 'release-signout'], { env, encoding: 'utf8', windowsHide: true });
+    assert.notEqual(concurrent.status, 0);
+    assert.match(concurrent.stderr, /sign-in or sign-out is in progress/);
+  } finally { pending.kill(); await new Promise(resolve => pending.once('exit', resolve)); }
+  const signout = spawnSync(process.execPath, [cli[0], 'release-signout'], { env, encoding: 'utf8', windowsHide: true });
+  assert.equal(signout.status, 0, signout.stderr);
   console.log('Preview release sign-in and computer linking remain independent.');
 } finally { await rm(root, { recursive: true, force: true }); }

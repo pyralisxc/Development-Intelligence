@@ -87,16 +87,26 @@ async function checkOlderConnections() {
 }
 if (command === 'release-signin' || command === 'release-signout' || command === 'release-check') {
   const account = await import(pathToFileURL(path.join(launcherHome, 'dist', 'launcher', 'release-auth.mjs')).href);
+  const accountOperation = async operation => {
+    const root = process.env.DEVINT_INSTALL_ROOT;
+    if (!root) return operation();
+    const { withReleaseLease } = await import(pathToFileURL(path.join(launcherHome, 'scripts', 'local-release-state.mjs')).href);
+    try { return await withReleaseLease(root, operation, 'authentication'); }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('lease is in use')) throw new Error('Another Preview sign-in or sign-out is in progress.');
+      throw error;
+    }
+  };
   if (command === 'release-signin') {
     const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8'));
     const origin = workbenchOrigin(trust.previewOrigin);
     if (trust.format !== 2 || (args[0] && workbenchOrigin(args[0]) !== origin)) throw new Error('Preview sign-in must use this installation’s configured release service.');
-    await account.signInPreviewReleases(releaseAccountRoot, origin, url => {
+    await accountOperation(() => account.signInPreviewReleases(releaseAccountRoot, origin, url => {
       const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
       opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref();
-    });
+    }));
     console.log('Preview release account signed in.');
-  } else if (command === 'release-signout') { await account.signOutPreviewReleases(releaseAccountRoot); console.log('Preview release account signed out on this computer.'); }
+  } else if (command === 'release-signout') { await accountOperation(() => account.signOutPreviewReleases(releaseAccountRoot)); console.log('Preview release account signed out on this computer.'); }
   else { const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8')); const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); if (trust.format !== 2 || origin !== workbenchOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service'); console.log(`Preview developer access is available at ${origin}.`); }
   process.exit(0);
 }
