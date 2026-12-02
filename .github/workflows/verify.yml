@@ -1,6 +1,7 @@
 name: verify
 
 on:
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened, labeled]
   push:
@@ -32,6 +33,18 @@ jobs:
             sudo apt-get install -y redis-server redis-tools
           fi
           node scripts/check-developer-access.mjs
+      - name: Exercise local release and sign-in lifecycle
+        run: |
+          node scripts/check-local-release.mjs
+          node scripts/check-local-authorization.mjs
+          node scripts/check-local-release-handoff.mjs
+          node scripts/check-local-uninstall.mjs
+          node scripts/check-versioned-install.mjs
+          node scripts/check-legacy-process.mjs
+          node scripts/check-legacy-data.mjs
+          node scripts/check-migration-backup.mjs
+          node scripts/check-migration-swap.mjs
+          node scripts/check-migration-install.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

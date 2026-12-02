@@ -1,11 +1,13 @@
 name: windows-package
 on:
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [preview]
+    branches: [main, preview]
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: windows-package-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -27,6 +29,8 @@ jobs:
           dotnet-version: 8.0.x
       - name: Install build dependencies
         run: npm ci --no-audit --no-fund
+      - name: Verify keyless workflow signing
+        run: node scripts/check-release-sigstore.mjs
       - name: Prepare pinned MSI compiler in disposable runner
         run: |
           dotnet tool install --global wix --version 5.0.2
@@ -73,6 +77,57 @@ jobs:
           retention-days: 7
           include-hidden-files: true
           if-no-files-found: warn
+      - name: Exercise local release handoff on Windows
+        shell: pwsh
+        run: |
+          node scripts/check-local-release.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-local-authorization.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-local-release-handoff.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-local-uninstall.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-versioned-install.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-legacy-process.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-legacy-data.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-migration-backup.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-migration-swap.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-migration-install.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise the built Workbench update and rollback
+        run: node scripts/check-real-launcher-release.mjs
+      - name: Install a fresh versioned launcher
+        shell: pwsh
+        run: |
+          $bundle = Join-Path $PWD '.package-build/local-windows/Development-Intelligence-Local'
+          $metadata = Join-Path $bundle 'release.json'
+          $trust = Join-Path $bundle 'release-trust.json'
+          $originalMetadata = [IO.File]::ReadAllBytes($metadata)
+          $originalTrust = if (Test-Path $trust) { [IO.File]::ReadAllBytes($trust) } else { $null }
+          try {
+            @'
+          const fs = require('fs'), path = require('path');
+          const bundle = process.argv[2], file = path.join(bundle, 'release.json');
+          const meta = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+          meta.track = 'main'; meta.sequence = 1; meta.sourceRevision = 'a'.repeat(40);
+          fs.writeFileSync(file, JSON.stringify(meta));
+          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
+          '@ | node - $bundle
+            if ($LASTEXITCODE -ne 0) { throw 'Could not prepare versioned installation fixture.' }
+            & "$bundle/Install-Local.ps1" -Versioned -InstallDir "$env:RUNNER_TEMP/di-versioned" -DataDir "$env:RUNNER_TEMP/di-versioned-data" -ScratchDir "$env:RUNNER_TEMP/di-versioned-scratch" -DesktopDir "$env:RUNNER_TEMP/di-versioned-shortcuts" -NonInteractive
+            if ($LASTEXITCODE -ne 0) { throw 'Versioned installation failed.' }
+            $status = & "$env:RUNNER_TEMP/di-versioned/di-local.cmd" account-status 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0 -or $status -notmatch 'not linked') { throw "Unexpected versioned account status: $status" }
+          } finally {
+            [IO.File]::WriteAllBytes($metadata, $originalMetadata)
+            if ($null -eq $originalTrust) { Remove-Item -LiteralPath $trust -Force -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllBytes($trust, $originalTrust) }
+          }
       - name: Preserve local Windows distribution
         uses: actions/upload-artifact@v4
         with:
@@ -80,3 +135,21 @@ jobs:
           path: .package-build/local-windows/*.zip
           retention-days: 7
           if-no-files-found: error
+      - name: Publish Preview release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_PREVIEW_RELEASE_BLOB_TOKEN }}
+        shell: pwsh
+        run: |
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN) { Write-Host 'Preview release publishing is not configured.'; exit 0 }
+          node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Publish Main release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_MAIN_RELEASE_BLOB_TOKEN }}
+        shell: pwsh
+        run: |
+          if (-not $env:DEVINT_RELEASE_BLOB_TOKEN) { Write-Host 'Main release publishing is not configured.'; exit 0 }
+          node scripts/publish-local-release.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

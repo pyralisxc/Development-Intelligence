@@ -1,11 +1,13 @@
 name: local-linux
 on:
+  workflow_dispatch:
   pull_request:
     types: [opened, synchronize, reopened]
   push:
-    branches: [preview]
+    branches: [main, preview]
 permissions:
   contents: read
+  id-token: write
 concurrency:
   group: local-linux-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -23,8 +25,12 @@ jobs:
           node-version: 22.23.4
           cache: npm
       - run: npm ci --no-audit --no-fund
+      - name: Verify keyless workflow signing
+        run: node scripts/check-release-sigstore.mjs
       - name: Build local package
         run: bash packaging/linux/Build-LocalPackage.sh
+      - name: Exercise the built Workbench update and rollback
+        run: node scripts/check-real-launcher-release.mjs
       - name: Start without an account or project
         shell: bash
         run: |
@@ -40,6 +46,27 @@ jobs:
           done
           grep -q 'local-project' "$RUNNER_TEMP/workbench.html"
           curl -fsS http://127.0.0.1:18998/workbench/local | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{let x=JSON.parse(s);if(x.settings.project||x.job)process.exit(1)})'
+      - name: Install a fresh versioned launcher
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/Development-Intelligence-Local"
+          cp "$bundle/release.json" "$RUNNER_TEMP/original-release.json"
+          if [ -f "$bundle/release-trust.json" ]; then cp "$bundle/release-trust.json" "$RUNNER_TEMP/original-release-trust.json"; fi
+          restore() {
+            cp "$RUNNER_TEMP/original-release.json" "$bundle/release.json"
+            if [ -f "$RUNNER_TEMP/original-release-trust.json" ]; then cp "$RUNNER_TEMP/original-release-trust.json" "$bundle/release-trust.json"; else rm -f "$bundle/release-trust.json"; fi
+          }
+          trap restore EXIT
+          node - "$bundle" <<'NODE'
+          const fs = require('fs'), path = require('path');
+          const bundle = process.argv[2], meta = JSON.parse(fs.readFileSync(path.join(bundle, 'release.json'), 'utf8'));
+          meta.track = 'main'; meta.sequence = 1; meta.sourceRevision = 'a'.repeat(40);
+          fs.writeFileSync(path.join(bundle, 'release.json'), JSON.stringify(meta));
+          fs.writeFileSync(path.join(bundle, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
+          NODE
+          "$bundle/Install-Local.sh" --versioned --install-dir "$RUNNER_TEMP/di-versioned" --data-dir "$RUNNER_TEMP/di-versioned-data" --scratch-dir "$RUNNER_TEMP/di-versioned-scratch" --desktop-dir "$RUNNER_TEMP/di-versioned-shortcuts" --port 18997
+          "$RUNNER_TEMP/di-versioned/di-local" account-status | grep -q 'not linked'
       - name: Preserve local Linux distribution
         uses: actions/upload-artifact@v4
         with:
@@ -47,3 +74,25 @@ jobs:
           path: .package-build/local-linux/*.tar.gz
           retention-days: 7
           if-no-files-found: error
+      - name: Publish Preview release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/preview'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_PREVIEW_RELEASE_BLOB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$DEVINT_RELEASE_BLOB_TOKEN" ]]; then
+            echo 'Preview release publishing is not configured.'
+            exit 0
+          fi
+          node scripts/publish-local-release.mjs .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz .package-build/local-linux/release.json
+      - name: Publish Main release when configured
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DEVINT_RELEASE_BLOB_TOKEN: ${{ secrets.DI_MAIN_RELEASE_BLOB_TOKEN }}
+        shell: bash
+        run: |
+          if [[ -z "$DEVINT_RELEASE_BLOB_TOKEN" ]]; then
+            echo 'Main release publishing is not configured.'
+            exit 0
+          fi
+          node scripts/publish-local-release.mjs .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz .package-build/local-linux/release.json

@@ -6,8 +6,17 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 
-const home = path.dirname(fileURLToPath(import.meta.url));
-const config = JSON.parse(await fs.readFile(path.join(home, 'local-settings.json'), 'utf8'));
+// A launcher window can request cancellation without killing this process
+// while it owns the credential lock. Disconnect also cancels an orphaned flow.
+const releaseSignInAbort = new AbortController();
+if (process.argv[2] === 'release-signin' && process.send) {
+  process.on('message', message => { if (message?.type === 'cancel-signin') releaseSignInAbort.abort(new Error('Sign-in cancelled')); });
+  process.once('disconnect', () => releaseSignInAbort.abort(new Error('Sign-in cancelled')));
+}
+const launcherHome = path.dirname(fileURLToPath(import.meta.url));
+const home = process.env.DEVINT_ENGINE_ROOT || launcherHome;
+const settingsPath = path.join(process.env.DEVINT_INSTALL_ROOT || home, 'local-settings.json');
+const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
 const [command = 'help', ...args] = process.argv.slice(2);
 async function removeAccountAutostart() {
   const startupDir = process.platform === 'win32'
@@ -18,6 +27,7 @@ async function removeAccountAutostart() {
 }
 
 const accountRoot = path.join(config.dataDir, 'account');
+const releaseAccountRoot = path.join(config.dataDir, 'release-account');
 function workbenchOrigin(value) {
   const url = new URL(value);
   if (url.origin !== value || url.username || url.password || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Use an HTTPS Workbench origin or a local loopback address');
@@ -82,7 +92,32 @@ async function checkOlderConnections() {
     catch (error) { if (error.code !== 'ESRCH') throw error; }
   }
 }
-if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
+if (command === 'release-signin' || command === 'release-signout' || command === 'release-check') {
+  const account = await import(pathToFileURL(path.join(launcherHome, 'dist', 'launcher', 'release-auth.mjs')).href);
+  const accountOperation = async operation => {
+    const root = process.env.DEVINT_INSTALL_ROOT;
+    if (!root) return operation();
+    const { withReleaseLease } = await import(pathToFileURL(path.join(launcherHome, 'scripts', 'local-release-state.mjs')).href);
+    try { return await withReleaseLease(root, operation, 'authentication'); }
+    catch (error) {
+      if (error instanceof Error && error.message.includes('lease is in use')) throw new Error('Another Preview sign-in or sign-out is in progress.');
+      throw error;
+    }
+  };
+  if (command === 'release-signin') {
+    const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8'));
+    const origin = workbenchOrigin(trust.previewOrigin);
+    if (trust.format !== 2 || (args[0] && workbenchOrigin(args[0]) !== origin)) throw new Error('Preview sign-in must use this installation’s configured release service.');
+    await accountOperation(() => account.signInPreviewReleases(releaseAccountRoot, origin, url => {
+      const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+      opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref();
+    }, releaseSignInAbort.signal));
+    console.log('Preview release account signed in.');
+  } else if (command === 'release-signout') { await accountOperation(() => account.signOutPreviewReleases(releaseAccountRoot)); console.log('Preview release account signed out on this computer.'); }
+  else { const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8')); const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); if (trust.format !== 2 || origin !== workbenchOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service'); console.log(`Preview developer access is available at ${origin}.`); }
+  process.exit(0);
+}
+if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-check-workbench' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
   const at = args.indexOf('--workbench');
   if (at >= 0 && !args[at + 1]) throw new Error('Provide a Workbench URL after --workbench.');
@@ -119,6 +154,7 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
     try { await account.computerHeartbeat(stateDir); }
     catch (error) { if (error.code === 'ENOENT') console.log('This installation is not linked to a Workbench.'); else throw error; }
   }
+  else if (command === 'account-check-workbench') await account.computerHeartbeat(stateDir);
   else if (command === 'account-pause') await account.pauseLocalComputer(stateDir);
   else if (command === 'account-unlink') await account.unlinkComputer(stateDir);
   else if (command === 'account-autostart') {
@@ -158,7 +194,7 @@ const argv = command === 'oss-evidence' || command === 'joern-build'
   ? [path.join(home, 'scripts', 'run-oss-understanding.mjs'), ...args, '--repo-path', config.repoPath, '--project', config.project,
     ...(command === 'joern-build' ? ['--activate-working-data-dir', config.dataDir, '--retain', String(config.retain)] : [])]
   : [path.join(home, 'dist', 'src', 'graphCli.js'), commands[command], ...forwardedArgs, ...defaults];
-const env = { ...process.env, DEVINT_SCRATCH_DIR: config.scratchDir, DEVINT_LOCAL_GRAPH_CACHE_SIZE: String(config.cacheSize ?? 3), DEVINT_LOCAL_SETTINGS: path.join(home, 'local-settings.json'),
+const env = { ...process.env, DEVINT_SCRATCH_DIR: config.scratchDir, DEVINT_LOCAL_GRAPH_CACHE_SIZE: String(config.cacheSize ?? 3), DEVINT_LOCAL_SETTINGS: settingsPath,
   ...(config.graphWorkerHeapMB ? { DEVINT_GRAPH_WORKER_HEAP_MB: String(config.graphWorkerHeapMB) } : {}),
   ...(config.scipHeapMB ? { DEVINT_SCIP_HEAP_MB: String(config.scipHeapMB) } : {}) };
 if (command === 'open') {

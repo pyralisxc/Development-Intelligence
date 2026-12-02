@@ -2,33 +2,17 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawnSync } from 'node:child_process';
-import { createServer, type ServerResponse } from 'node:http';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { runChecked } from '../util/process.js';
 import { runLocalGraphWorker } from '../intelligence/canonicalReconcileWorker.js';
 import type { BuildJob, BrowseJob } from './workspace.js';
 import { gitAuth } from '../source/gitAuth.js';
 import { withDirectoryLock } from '../util/fs.js';
+import { trustedUrl, protect, postForm, authorizeInBrowser } from './localBrowserAuth.js';
 
-type Discovery = { authorization_endpoint: string; token_endpoint: string };
 type DeviceCredentials = { origin: string; clientId: string; tokenEndpoint: string; refreshToken: string; computerId: string; secret: string };
 
-function trustedUrl(raw: string, allowLocal = false): URL {
-  const url = new URL(raw);
-  if (url.username || url.password || (url.protocol !== 'https:' && !(allowLocal && url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) throw new Error('Use an HTTPS Workbench or a local loopback address');
-  return url;
-}
 function file(home: string): string { return path.join(home, 'linked-account.json'); }
-function protect(text: string, decrypt = false): string {
-  if (process.platform !== 'win32') return text;
-  const script = decrypt
-    ? '$v=[Convert]::FromBase64String([Console]::In.ReadToEnd());[Console]::Out.Write([Text.Encoding]::UTF8.GetString([Security.Cryptography.ProtectedData]::Unprotect($v,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)))'
-    : '$v=[Text.Encoding]::UTF8.GetBytes([Console]::In.ReadToEnd());[Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::Protect($v,$null,[Security.Cryptography.DataProtectionScope]::CurrentUser)))';
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `Add-Type -AssemblyName System.Security;${script}`], { input: text, encoding: 'utf8', windowsHide: true });
-  if (result.status !== 0 || !result.stdout) throw new Error('Could not access this Windows user’s protected credential store');
-  return result.stdout;
-}
 async function save(home: string, data: DeviceCredentials): Promise<void> {
   await fs.mkdir(home, { recursive: true, mode: 0o700 });
   const target = file(home), temporary = `${target}.${process.pid}.tmp`;
@@ -37,12 +21,6 @@ async function save(home: string, data: DeviceCredentials): Promise<void> {
   if (process.platform !== 'win32') await fs.chmod(target, 0o600);
 }
 async function read(home: string): Promise<DeviceCredentials> { return JSON.parse(protect(await fs.readFile(file(home), 'utf8'), true)) as DeviceCredentials; }
-async function postForm(url: string, form: Record<string, string>): Promise<any> {
-  const response = await fetch(trustedUrl(url), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'error', signal: AbortSignal.timeout(30_000) });
-  const result = await response.json() as any;
-  if (!response.ok && !result.error) throw new Error(`Authorization request failed (${response.status})`);
-  return result;
-}
 async function refreshCredentials(home: string): Promise<{ credentials: DeviceCredentials; tokens: any }> {
   const lock = path.join(home, '.credential-refresh.lock');
   for (let attempt = 0; attempt < 80; attempt++) {
@@ -61,8 +39,8 @@ async function refreshCredentials(home: string): Promise<{ credentials: DeviceCr
   }
   throw new Error('Another account operation is still refreshing credentials. Try again.');
 }
-async function workspace(origin: string, token: string, data: unknown): Promise<any> {
-  const response = await fetch(new URL('/account/workspace', trustedUrl(origin, true)), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data), redirect: 'error' });
+async function workspace(origin: string, token: string, data: unknown, signal?: AbortSignal): Promise<any> {
+  const response = await fetch(new URL('/account/workspace', trustedUrl(origin, true)), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data), redirect: 'error', ...(signal ? { signal } : {}) });
   const text = await response.text();
   let result: any;
   try { result = JSON.parse(text); } catch { throw Object.assign(new Error(`Workbench returned ${response.status}: ${text.slice(0, 200)}`), { status: response.status }); }
@@ -72,59 +50,12 @@ async function workspace(origin: string, token: string, data: unknown): Promise<
 
 /** Link with browser sign-in and a loopback PKCE callback; no code is typed by the user. */
 export async function linkComputer(home: string, workbench: string, openVerification?: (url: string) => void): Promise<void> {
-  const origin = trustedUrl(workbench, true).origin;
-  const configResponse = await fetch(new URL('/account/client-config', origin), { redirect: 'error' });
-  if (!configResponse.ok) throw new Error('This Workbench does not yet offer computer linking');
-  const config = await configResponse.json() as { issuer: string; clientId: string };
-  const issuer = trustedUrl(config.issuer);
-  const discoveryResponse = await fetch(new URL('/.well-known/openid-configuration', issuer), { redirect: 'error' });
-  if (!discoveryResponse.ok) throw new Error('Clerk authorization discovery failed');
-  const discovery = await discoveryResponse.json() as Discovery;
-  for (const endpoint of [discovery.authorization_endpoint, discovery.token_endpoint]) {
-    if (trustedUrl(endpoint).origin !== issuer.origin) throw new Error('Unexpected Clerk authorization endpoint');
-  }
-  if (!openVerification) throw new Error('Open this link from DI on the computer you want to connect');
-  const redirectUri = 'http://127.0.0.1:49177/di-auth/callback';
-  const state = randomBytes(32).toString('base64url');
-  const verifier = randomBytes(32).toString('base64url');
-  const challenge = createHash('sha256').update(verifier).digest('base64url');
-  let resolveCode!: (code: string) => void, rejectCode!: (error: Error) => void;
-  let callbackResponse: ServerResponse | undefined;
-  const codePromise = new Promise<string>((resolve, reject) => { resolveCode = resolve; rejectCode = reject; });
-  const callback = createServer((req, res) => {
-    const incoming = new URL(req.url || '/', redirectUri);
-    if (req.method !== 'GET' || incoming.pathname !== '/di-auth/callback' || incoming.searchParams.get('state') !== state) {
-      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('This sign-in request is not valid.'); return;
-    }
-    const code = incoming.searchParams.get('code');
-    const rawError = incoming.searchParams.get('error');
-    const oauthError = rawError && /^[a-z_]{1,60}$/u.test(rawError) ? rawError : null;
-    if (!code || rawError) {
-      res.writeHead(400, { 'content-type': 'text/plain', 'cache-control': 'no-store' }); res.end('Sign-in did not complete. Return to DI and try again.'); rejectCode(new Error(oauthError ? `Computer sign-in did not complete (${oauthError})` : 'Computer sign-in did not complete')); return;
-    }
-    if (callbackResponse) { res.writeHead(409); res.end('This sign-in is already being completed.'); return; }
-    callbackResponse = res;
-    resolveCode(code);
-  });
-  await new Promise<void>((resolve, reject) => { callback.once('error', reject); callback.listen(49177, '127.0.0.1', () => { callback.off('error', reject); resolve(); }); });
-  const timer = setTimeout(() => rejectCode(new Error('Computer sign-in timed out; start linking again')), 10 * 60_000);
-  try {
-    const authorization = trustedUrl(discovery.authorization_endpoint);
-    authorization.search = new URLSearchParams({ client_id: config.clientId, response_type: 'code', redirect_uri: redirectUri, scope: 'openid profile offline_access', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
-    console.log('Continue sign-in in your browser to link this computer.');
-    openVerification(authorization.href);
-    const code = await codePromise;
-    const tokens = await postForm(discovery.token_endpoint, { client_id: config.clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier });
-    if (tokens.error || !tokens.access_token || !tokens.refresh_token) throw new Error(`Computer authorization did not complete: ${tokens.error || 'missing credentials'}`);
+  await authorizeInBrowser(workbench, openVerification, async (origin, config, discovery, tokens) => {
     const linked = await workspace(origin, tokens.access_token, { action: 'link-computer', computer: { name: os.hostname(), platform: `${os.platform()} ${os.arch()}` } });
     await save(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token, computerId: linked.computer.id, secret: linked.secret });
-    callbackResponse?.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-    callbackResponse?.end('<!doctype html><title>Development Intelligence</title><script>history.replaceState(null, "", "/di-auth/callback")</script><p>Computer linked. Return to the Workbench and select Refresh computers. Connect it when you are ready to use it.</p>');
     console.log(`Linked ${linked.computer.name} to ${origin}.`);
-  } catch (error) {
-    if (callbackResponse && !callbackResponse.headersSent) { callbackResponse.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); callbackResponse.end('Computer linking did not complete. Return to the Workbench and try again.'); }
-    throw error;
-  } finally { clearTimeout(timer); callback.close(); }
+    return 'Computer linked. Return to the Workbench and select Refresh computers. Connect it when you are ready to use it.';
+  });
 }
 
 /** The linked desktop opens the same account Workbench used by the browser. */
@@ -134,6 +65,10 @@ export async function accountWorkbenchOrigin(home: string): Promise<string> {
 
 export async function accountComputerIdentity(home: string): Promise<{ origin: string; computerId: string }> {
   const credentials = await read(home);
+  for (const value of [credentials.origin, credentials.clientId, credentials.tokenEndpoint, credentials.refreshToken, credentials.computerId, credentials.secret]) {
+    if (typeof value !== 'string' || !value) throw new Error('The local computer link is incomplete; link this computer again');
+  }
+  trustedUrl(credentials.tokenEndpoint);
   return { origin: trustedUrl(credentials.origin, true).origin, computerId: credentials.computerId };
 }
 
@@ -177,7 +112,7 @@ export async function forgetLocalComputer(home: string): Promise<void> {
 
 export async function computerHeartbeat(home: string): Promise<void> {
   const { credentials, tokens } = await refreshCredentials(home);
-  const computer = await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret });
+  const computer = await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret }, AbortSignal.timeout(15_000));
   console.log(`${computer.name} is linked to ${credentials.origin}; connection ${computer.connection === 'active' ? 'was started (availability not checked)' : 'is paused'}.`);
 }
 
