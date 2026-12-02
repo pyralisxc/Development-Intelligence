@@ -10,13 +10,15 @@ import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const versioned = args.includes('--versioned');
+const migrationPreflight = args.includes('--migration-preflight');
 const noRegistration = args.includes('--no-registration');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
 if (args.includes('--help')) {
-  console.log('node scripts/install-local.mjs [--versioned] [--no-registration] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
+  console.log('node scripts/install-local.mjs [--versioned] [--migration-preflight] [--no-registration] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
   process.exit(0);
 }
 if (!['linux', 'win32'].includes(process.platform)) throw new Error('Local installation currently supports Linux and Windows');
+if (migrationPreflight && !versioned) throw new Error('Migration preflight requires --versioned.');
 const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && (nodeMinor < 23 || (nodeMinor === 23 && nodePatch < 4))) || (nodeMajor === 23 && nodeMinor < 4)) throw new Error('Node.js 22.23.4 or 23.4 (or a later supported version) is required to install');
 const appData = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
@@ -46,11 +48,26 @@ if ((repoPath && !project) || (!repoPath && project) || !Number.isSafeInteger(re
 if (installDir === source || installDir === dataDir || source.startsWith(`${installDir}${path.sep}`)) throw new Error('Choose an install directory separate from the source and data directories');
 if (versioned) {
   if (priorExists) {
+    if (migrationPreflight) {
+      try { await fs.access(path.join(installDir, 'release-state.json')); throw new Error('This installation already uses versioned releases.'); }
+      catch (error) { if (error.code !== 'ENOENT') throw error; }
+      if (typeof prior.installDir !== 'string' || !path.isAbsolute(prior.installDir) || typeof prior.dataDir !== 'string' || !path.isAbsolute(prior.dataDir)) throw new Error('The existing installation does not identify its installation and data locations.');
+      const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+      if (normalize(await fs.realpath(prior.installDir)) !== normalize(await fs.realpath(installDir)) || normalize(await fs.realpath(prior.dataDir)) !== normalize(await fs.realpath(dataDir))) throw new Error('Migration preflight must use the existing installation and its configured data location.');
+      await assertLegacyProcessesStopped([installDir]);
+      const { validateLegacyDataSnapshot } = await import('./local-legacy-data-check.mjs');
+      const { linkedComputers, ...graphs } = await validateLegacyDataSnapshot(dataDir, source);
+      await assertLegacyProcessesStopped([installDir]);
+      console.log(JSON.stringify({ migrationAvailable: false, observedLegacyProcesses: 'stopped', graphs, linkedComputers,
+        notice: 'This read-only observation holds no lock. Migration is not yet available, and the installation and data were not changed.' }, null, 2));
+      process.exit(0);
+    }
     let preflight = '';
     try { await assertLegacyProcessesStopped([installDir]); }
     catch (error) { preflight = error instanceof Error ? ` ${error.message}.` : ''; }
     throw new Error(`Migration for existing installations is not available yet.${preflight} No installation or data files were changed.`);
   }
+  if (migrationPreflight) throw new Error('No existing installation was found for migration preflight.');
   const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
   if (within(installDir, dataDir) || within(dataDir, installDir) || within(installDir, scratchDir) || within(scratchDir, installDir)) throw new Error('Choose separate installation, data and scratch directories.');
   const existingInstall = await fs.readdir(installDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });

@@ -12,6 +12,7 @@ param(
   [int]$Port = 0,
   [switch]$SkipInitialBuild,
   [switch]$Versioned,
+  [switch]$MigrationPreflight,
   [switch]$NoRegistration,
   [switch]$NonInteractive
 )
@@ -19,7 +20,7 @@ $ErrorActionPreference = 'Stop'
 $bundle = if (Test-Path (Join-Path $PSScriptRoot 'scripts\install-local.mjs')) { $PSScriptRoot } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $node = Join-Path $bundle 'runtime\node.exe'
 $installer = Join-Path $bundle 'scripts\install-local.mjs'
-if (-not $NonInteractive) {
+if (-not $NonInteractive -and -not $MigrationPreflight) {
   if (-not $InstallDir) { $InstallDir = Read-Host 'Install directory (Enter uses Local AppData)' }
   if (-not $DataDir) { $DataDir = Read-Host 'Graph data directory (Enter uses Local AppData)' }
   if (-not $ScratchDir) { $ScratchDir = Read-Host 'Scratch directory (Enter uses the graph data directory)' }
@@ -28,7 +29,8 @@ if (-not $NonInteractive) {
   if (-not $Port) { $value = Read-Host 'Workbench port (Enter keeps the default)'; if ($value) { $Port = [int]$value } }
 }
 $arguments = @($installer)
-if ($Versioned) { $arguments += '--versioned' }
+if ($Versioned -or $MigrationPreflight) { $arguments += '--versioned' }
+if ($MigrationPreflight) { $arguments += '--migration-preflight' }
 if ($NoRegistration) { $arguments += '--no-registration' }
 if ($RepoPath) { $arguments += @('--repo-path', $RepoPath) }
 if ($Retain) { $arguments += @('--retain', "$Retain") }
@@ -44,6 +46,7 @@ if ($DesktopDir) { $arguments += @('--desktop-dir', $DesktopDir) }
 $result = & $node @arguments
 if ($LASTEXITCODE -ne 0) { throw "Local installation failed (exit $LASTEXITCODE)." }
 $result | ForEach-Object { Write-Host $_ }
+if ($MigrationPreflight) { return }
 $installed = ($result -join "`n") | ConvertFrom-Json
 if ($RepoPath -and -not $SkipInitialBuild) {
   Write-Host 'Building the current local files. This may take time for a large repository.'

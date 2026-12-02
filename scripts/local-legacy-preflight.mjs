@@ -34,12 +34,16 @@ foreach ($item in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'")) {
 }
 if ($found) { [Console]::Out.Write('running') } elseif ($unknown) { [Console]::Out.Write('unknown') } else { [Console]::Out.Write('stopped') }`;
     const shell = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-    const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
-      env: { ...process.env, DI_LEGACY_SCAN_ROOTS: JSON.stringify(normalized), DI_LEGACY_SCAN_SELF: String(process.pid) }, encoding: 'utf8', windowsHide: true, timeout: 15_000,
-    });
-    if (result.status !== 0 || !['running', 'stopped', 'unknown'].includes(result.stdout)) throw new Error('Could not verify whether the old DI installation is stopped');
-    if (result.stdout === 'unknown') throw new Error('Could not verify whether the old DI installation is stopped');
-    found = result.stdout === 'running';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = spawnSync(shell, ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], {
+        env: { ...process.env, DI_LEGACY_SCAN_ROOTS: JSON.stringify(normalized), DI_LEGACY_SCAN_SELF: String(process.pid) }, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+      });
+      if (result.status !== 0 || !['running', 'stopped', 'unknown'].includes(result.stdout)) throw new Error('Could not verify whether the old DI installation is stopped');
+      if (result.stdout === 'unknown' && attempt < 2) continue;
+      if (result.stdout === 'unknown') throw new Error('Could not verify whether the old DI installation is stopped');
+      found = result.stdout === 'running';
+      break;
+    }
   } else if (process.platform === 'linux') {
     let entries;
     try { entries = await fs.readdir('/proc'); } catch { throw new Error('Could not verify whether the old DI installation is stopped'); }

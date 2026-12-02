@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, cp, copyFile, writeFile, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, cp, copyFile, writeFile, readFile, rm, readdir } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { stageReleaseDirectory, activateStagedRelease, rollbackRelease, readReleaseState } from './local-release-state.mjs';
 import { probeStagedRelease } from './local-release-probe.mjs';
+import { validateLegacyDataSnapshot } from './local-legacy-data-check.mjs';
 
 // Exercise the built application, rather than the tiny simulated server used
 // by the release-feed fixture. Everything lives in a disposable directory.
@@ -37,6 +38,40 @@ try {
   const originalHistory = run('history');
   assert.equal(originalHistory.status, 0, originalHistory.stderr);
   assert.match(originalHistory.stdout, /graphId/);
+  const snapshot = path.join(root, 'snapshot');
+  await mkdir(snapshot);
+  await cp(path.join(data, 'source-graphs'), path.join(snapshot, 'source-graphs'), { recursive: true });
+  const priorReadOnly = process.env.DEVINT_GRAPH_READ_ONLY_SNAPSHOT;
+  assert.deepEqual(await validateLegacyDataSnapshot(snapshot, source), { projects: 1, generations: 1, linkedComputers: 0 });
+  assert.equal(process.env.DEVINT_GRAPH_READ_ONLY_SNAPSHOT, priorReadOnly);
+  const [projectDirectory] = (await readdir(path.join(snapshot, 'source-graphs'))).filter(name => /^[a-f0-9]{64}$/u.test(name));
+  const graphDirectory = path.join(snapshot, 'source-graphs', projectDirectory);
+  const catalog = JSON.parse(await readFile(path.join(graphDirectory, 'catalog.json'), 'utf8'));
+  const generationDirectory = path.join(graphDirectory, catalog.entries[0].generation);
+  const manifestPath = path.join(generationDirectory, 'manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  assert.ok(manifest.parts.length);
+  const partPath = path.join(generationDirectory, manifest.parts[0].file), bytes = await readFile(partPath);
+  await writeFile(partPath, Buffer.concat([bytes, Buffer.from(' ')]));
+  await assert.rejects(validateLegacyDataSnapshot(snapshot, source), /part changed/);
+  await writeFile(partPath, bytes);
+  const originalSchema = manifest.graph.schemaVersion;
+  manifest.graph.schemaVersion = 999;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  await assert.rejects(validateLegacyDataSnapshot(snapshot, source), /legacy graph schema/);
+  manifest.graph.schemaVersion = originalSchema;
+  await writeFile(manifestPath, JSON.stringify(manifest));
+  const legacy = path.join(root, 'legacy');
+  await mkdir(legacy);
+  await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ installDir: legacy, dataDir: snapshot, scratchDir: path.join(root, 'legacy-scratch') }));
+  await writeFile(path.join(legacy, 'sentinel'), 'keep');
+  const preflight = spawnSync(process.execPath, [path.join(source, 'scripts', 'install-local.mjs'), '--versioned', '--migration-preflight', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
+  assert.equal(preflight.status, 0, preflight.stderr);
+  const observed = JSON.parse(preflight.stdout);
+  assert.equal(observed.migrationAvailable, false);
+  assert.deepEqual(observed.graphs, { projects: 1, generations: 1 });
+  assert.equal(observed.linkedComputers, 0);
+  assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');
   await writeFile(path.join(data, 'sentinel'), 'preserve');
   const old = await readReleaseState(app), next = { ...release, sourceRevision: 'b'.repeat(40), sequence: 2 };
   await writeFile(path.join(source, 'release.json'), JSON.stringify(next));

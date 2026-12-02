@@ -65,6 +65,10 @@ export async function accountWorkbenchOrigin(home: string): Promise<string> {
 
 export async function accountComputerIdentity(home: string): Promise<{ origin: string; computerId: string }> {
   const credentials = await read(home);
+  for (const value of [credentials.origin, credentials.clientId, credentials.tokenEndpoint, credentials.refreshToken, credentials.computerId, credentials.secret]) {
+    if (typeof value !== 'string' || !value) throw new Error('The local computer link is incomplete; link this computer again');
+  }
+  trustedUrl(credentials.tokenEndpoint);
   return { origin: trustedUrl(credentials.origin, true).origin, computerId: credentials.computerId };
 }
 
