@@ -26,5 +26,10 @@ try {
   $zip = Join-Path $out 'Development-Intelligence-Local-win-x64.zip'
   if (Test-Path $zip) { Remove-Item $zip }
   Compress-Archive -Path $bundle -DestinationPath $zip -CompressionLevel Optimal
+  $setup = Join-Path $out 'Development-Intelligence-Local-Setup-UNSIGNED.exe'
+  $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+  & $compiler /nologo /target:exe '/reference:System.IO.Compression.dll' "/resource:$zip,DI_LOCAL_PACKAGE" "/out:$setup" (Join-Path $PSScriptRoot 'LocalSetup.cs')
+  if ($LASTEXITCODE -ne 0) { throw 'Local setup bootstrap compilation failed.' }
   Write-Host "Local Windows package: $zip"
+  Write-Host "Unsigned local setup for testing: $setup"
 } finally { Pop-Location }

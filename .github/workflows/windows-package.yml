@@ -14,7 +14,7 @@ concurrency:
 jobs:
   windows-lifecycle:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
@@ -62,6 +62,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP/di-local/di-local.cmd" compare --limit 1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Exercise local setup bootstrap
+        run: node scripts/check-windows-local-setup.mjs --real-package .package-build/local-windows/Development-Intelligence-Local-win-x64.zip
+      - name: Preserve unsigned local setup for review
+        uses: actions/upload-artifact@v4
+        with:
+          name: local-setup-UNSIGNED-${{ github.event.pull_request.head.sha || github.sha }}
+          path: .package-build/local-windows/Development-Intelligence-Local-Setup-UNSIGNED.exe
+          retention-days: 7
+          if-no-files-found: error
       - name: Preserve exact Windows package
         if: always()
         uses: actions/upload-artifact@v4
