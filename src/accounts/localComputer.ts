@@ -39,8 +39,8 @@ async function refreshCredentials(home: string): Promise<{ credentials: DeviceCr
   }
   throw new Error('Another account operation is still refreshing credentials. Try again.');
 }
-async function workspace(origin: string, token: string, data: unknown): Promise<any> {
-  const response = await fetch(new URL('/account/workspace', trustedUrl(origin, true)), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data), redirect: 'error' });
+async function workspace(origin: string, token: string, data: unknown, signal?: AbortSignal): Promise<any> {
+  const response = await fetch(new URL('/account/workspace', trustedUrl(origin, true)), { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(data), redirect: 'error', ...(signal ? { signal } : {}) });
   const text = await response.text();
   let result: any;
   try { result = JSON.parse(text); } catch { throw Object.assign(new Error(`Workbench returned ${response.status}: ${text.slice(0, 200)}`), { status: response.status }); }
@@ -112,7 +112,7 @@ export async function forgetLocalComputer(home: string): Promise<void> {
 
 export async function computerHeartbeat(home: string): Promise<void> {
   const { credentials, tokens } = await refreshCredentials(home);
-  const computer = await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret });
+  const computer = await workspace(credentials.origin, tokens.access_token, { action: 'computer-heartbeat', computerId: credentials.computerId, secret: credentials.secret }, AbortSignal.timeout(15_000));
   console.log(`${computer.name} is linked to ${credentials.origin}; connection ${computer.connection === 'active' ? 'was started (availability not checked)' : 'is paused'}.`);
 }
 
