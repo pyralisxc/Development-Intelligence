@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, copyFile, writeFile, readFile, readdir, rm, access } from 'node:fs/promises';
+import { mkdtemp, mkdir, copyFile, writeFile, readFile, readdir, rm, access, realpath } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { readReleaseState } from './local-release-state.mjs';
 
-const root = await mkdtemp(path.join(os.tmpdir(), 'di-migration-install-'));
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'di-migration-install-')));
 let home;
 try {
   const source = path.join(root, 'bundle'), legacy = path.join(root, 'legacy'), data = path.join(root, 'data'), scratch = path.join(root, 'scratch');

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, mkdir, copyFile, writeFile, readFile, access, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, copyFile, writeFile, readFile, access, rm, realpath } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,7 +19,7 @@ if (process.argv[2] === '--interrupt-staging') {
     process.exit(73);
   });
 }
-const root = await mkdtemp(path.join(os.tmpdir(), 'di-migration-swap-'));
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'di-migration-swap-')));
 try {
   async function fixture(name) {
     const parent = path.join(root, name); await mkdir(parent);

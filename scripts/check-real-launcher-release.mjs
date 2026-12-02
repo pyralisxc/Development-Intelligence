@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, cp, copyFile, writeFile, readFile, rm, readdir } from 'node:fs/promises';
+import { mkdtemp, mkdir, cp, copyFile, writeFile, readFile, rm, readdir, realpath } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,7 +10,7 @@ import { protect } from '../dist/src/accounts/localBrowserAuth.js';
 
 // Exercise the built application, rather than the tiny simulated server used
 // by the release-feed fixture. Everything lives in a disposable directory.
-const root = await mkdtemp(path.join(os.tmpdir(), 'di-real-release-'));
+const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'di-real-release-')));
 try {
   const source = path.join(root, 'bundle'), app = path.join(root, 'app'), data = path.join(root, 'data'), repository = path.join(root, 'project');
   await mkdir(repository);
