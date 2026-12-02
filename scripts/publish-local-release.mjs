@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, promises as fs } from 'node:fs';
 import { get, put } from '@vercel/blob';
 import { pathToFileURL } from 'node:url';
@@ -29,9 +29,19 @@ if (!stat.isFile() || !Number.isSafeInteger(size) || size < 1 || size > 4 * 1024
 const hash = createHash('sha256');
 for await (const chunk of createReadStream(archive)) hash.update(chunk);
 const sha256 = hash.digest('hex');
-const payload = Buffer.from(JSON.stringify({ format: 1, track, platform: packageMetadata.platform, architecture: packageMetadata.architecture,
-  version: packageMetadata.version, sourceRevision: revision, minimumLauncher: packageMetadata.minimumLauncher, launcherVersion: packageMetadata.launcherVersion, minimumBootstrap: packageMetadata.minimumBootstrap, engineAPI: packageMetadata.engineAPI, launcherEngineMin: packageMetadata.launcherEngineMin, launcherEngineMax: packageMetadata.launcherEngineMax, data, sequence, sha256, size, issuedAt: Date.now(), expiresAt: Date.now() + 365 * 24 * 60 * 60_000 }));
-const envelope = { payload: payload.toString('base64url'), bundle: await signer(payload) };
+let envelope;
+for (let attempt = 0; attempt < 3; attempt++) {
+  const issuedAt = Date.now();
+  const payload = Buffer.from(JSON.stringify({ format: 1, track, platform: packageMetadata.platform, architecture: packageMetadata.architecture,
+    version: packageMetadata.version, sourceRevision: revision, minimumLauncher: packageMetadata.minimumLauncher, launcherVersion: packageMetadata.launcherVersion, minimumBootstrap: packageMetadata.minimumBootstrap, engineAPI: packageMetadata.engineAPI, launcherEngineMin: packageMetadata.launcherEngineMin, launcherEngineMax: packageMetadata.launcherEngineMax, data, sequence, sha256, size, issuedAt, expiresAt: issuedAt + 365 * 24 * 60 * 60_000, nonce: randomBytes(16).toString('base64url') }));
+  try { envelope = { payload: payload.toString('base64url'), bundle: await signer(payload) }; break; }
+  catch (error) {
+    // A transparency-log write can succeed even if its response is lost. A
+    // fresh signed payload avoids retrying the identical log entry; the normal
+    // verifier still checks the completed bundle and exact workflow identity.
+    if (error?.code !== 'TLOG_CREATE_ENTRY_ERROR' || error?.cause?.statusCode !== 409 || attempt === 2) throw error;
+  }
+}
 const target = { track, platform: packageMetadata.platform, architecture: packageMetadata.architecture, minimumSequence: 0, bootstrapVersion: Number.MAX_SAFE_INTEGER };
 await verifier(envelope, target);
 return { envelope, packageMetadata, track, sequence, revision, sha256, target };
