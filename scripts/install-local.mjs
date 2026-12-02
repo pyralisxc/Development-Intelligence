@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
+import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -44,7 +45,10 @@ const desktopDir = path.resolve(option('--desktop-dir', prior.desktopDir || (pro
 if ((repoPath && !project) || (!repoPath && project) || !Number.isSafeInteger(retain) || retain < 1 || !Number.isSafeInteger(cacheSize) || cacheSize < 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Specify a project only with a repository, positive retention, a non-negative cache size and a port from 1 to 65535');
 if (installDir === source || installDir === dataDir || source.startsWith(`${installDir}${path.sep}`)) throw new Error('Choose an install directory separate from the source and data directories');
 if (versioned) {
-  if (priorExists) throw new Error('Existing installations need the migration path; this option creates a new installation.');
+  if (priorExists) {
+    await assertLegacyProcessesStopped([installDir]);
+    throw new Error('Existing installations need the migration path; this option creates a new installation.');
+  }
   const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
   if (within(installDir, dataDir) || within(dataDir, installDir) || within(installDir, scratchDir) || within(scratchDir, installDir)) throw new Error('Choose separate installation, data and scratch directories.');
   const existingInstall = await fs.readdir(installDir).catch(error => { if (error.code === 'ENOENT') return []; throw error; });

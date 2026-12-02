@@ -40,6 +40,7 @@ jobs:
           node scripts/check-local-release-handoff.mjs
           node scripts/check-local-uninstall.mjs
           node scripts/check-versioned-install.mjs
+          node scripts/check-legacy-process.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

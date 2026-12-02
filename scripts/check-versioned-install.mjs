@@ -11,7 +11,7 @@ try {
  await writeFile(path.join(source,'release.json'),JSON.stringify(release));await writeFile(path.join(source,'package.json'),'{"type":"module"}');await writeFile(path.join(source,'package-lock.json'),'{}');
  await writeFile(path.join(source,'release-trust.json'),JSON.stringify({format:2,mainOrigin:'https://main.test',previewOrigin:'https://preview.test'}));
  for(const f of ['graphCli.js','http.js'])await writeFile(path.join(source,'dist','src',f),'');
- for(const f of ['install-local.mjs','local-release-state.mjs','local-bootstrap.mjs','local-process-guard.mjs'])await copyFile(path.join('scripts',f),path.join(source,'scripts',f));
+ for(const f of ['install-local.mjs','local-release-state.mjs','local-legacy-preflight.mjs','local-bootstrap.mjs','local-process-guard.mjs'])await copyFile(path.join('scripts',f),path.join(source,'scripts',f));
  await writeFile(path.join(source,'scripts','local-home.mjs'),'');await writeFile(path.join(source,'scripts','local-launcher.mjs'),'console.log(JSON.stringify(process.argv.slice(2)))');
  await copyFile(process.execPath,path.join(source,'runtime',process.platform==='win32'?'node.exe':'node'));
  const app=path.join(temporary,'app'),data=path.join(temporary,'data'),scratch=path.join(temporary,'scratch');
