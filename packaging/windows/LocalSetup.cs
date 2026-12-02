@@ -104,6 +104,33 @@ internal static class LocalSetup
         return result.ToString();
     }
 
+    private static bool SelectOperation(string[] args, List<string> selected)
+    {
+        // Explicit command-line options retain their existing behavior. The
+        // menu is for someone opening setup directly from their desktop.
+        if (args.Length != 0) { selected.AddRange(args); return true; }
+        Console.WriteLine("1. Install DI on this computer");
+        Console.WriteLine("2. Inspect an existing installation before migration");
+        Console.WriteLine("3. Migrate an existing installation");
+        Console.WriteLine("4. Recover an interrupted migration");
+        Console.WriteLine("5. Exit");
+        while (true)
+        {
+            Console.Write("Choose an option (Enter installs a fresh copy): ");
+            string choice = Console.ReadLine();
+            if (choice == null || choice == "5") return false;
+            if (choice == "" || choice == "1") return true;
+            string operation = choice == "2" ? "-MigrationPreflight" : choice == "3" ? "-Migrate" : choice == "4" ? "-RecoverMigration" : null;
+            if (operation == null) { Console.WriteLine("Choose a number from 1 to 5."); continue; }
+            Console.Write("Existing install directory (Enter uses the default): ");
+            string directory = Console.ReadLine();
+            if (directory == null) return false;
+            selected.Add(operation);
+            if (!String.IsNullOrWhiteSpace(directory)) { selected.Add("-InstallDir"); selected.Add(directory); }
+            return true;
+        }
+    }
+
     private static string PrivateTemporaryDirectory()
     {
         string parent = Path.GetFullPath(Path.GetTempPath());
@@ -171,6 +198,8 @@ internal static class LocalSetup
         {
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
+            var selected = new List<string>();
+            if (!SelectOperation(args, selected)) return 0;
             temporary = PrivateTemporaryDirectory();
             Console.WriteLine("Preparing Development Intelligence setup...");
             ExtractPackage(temporary);
@@ -183,7 +212,7 @@ internal static class LocalSetup
             if (installer.Length >= 260) throw new IOException("The temporary directory path is too long for Windows PowerShell. Choose a shorter TEMP directory and try again.");
             string shell = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "WindowsPowerShell", "v1.0", "powershell.exe");
             var command = new StringBuilder("-NoProfile -ExecutionPolicy Bypass -File ").Append(Quote(installer)).Append(" -Versioned");
-            foreach (string argument in args) command.Append(' ').Append(Quote(argument));
+            foreach (string argument in selected) command.Append(' ').Append(Quote(argument));
             using (var child = Process.Start(new ProcessStartInfo(shell, command.ToString()) { UseShellExecute = false }))
             {
                 if (child == null) throw new IOException("Could not start the installer.");

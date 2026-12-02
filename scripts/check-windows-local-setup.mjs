@@ -14,10 +14,10 @@ const source = path.resolve('packaging/windows/LocalSetup.cs'), packageRoot = 'D
 try {
   const scratch = path.join(root, 'scratch'); await mkdir(scratch);
   const sentinel = path.join(root, 'installed.txt');
-  const script = `param([switch]$Versioned, [string]$InstallDir, [switch]$NonInteractive)
+  const script = `param([switch]$Versioned, [string]$InstallDir, [switch]$NonInteractive, [switch]$MigrationPreflight, [switch]$Migrate, [switch]$RecoverMigration)
 $ErrorActionPreference='Stop'
 if (-not $Versioned) { exit 19 }
-[IO.File]::WriteAllText($env:DI_SETUP_TEST_SENTINEL, $InstallDir)
+[IO.File]::WriteAllText($env:DI_SETUP_TEST_SENTINEL, $(if ($MigrationPreflight) { 'preflight:' + $InstallDir } elseif ($Migrate) { 'migrate:' + $InstallDir } elseif ($RecoverMigration) { 'recover:' + $InstallDir } else { $InstallDir }))
 if ($env:DI_SETUP_TEST_LEAVE -eq '1') { [IO.File]::WriteAllText((Join-Path $PSScriptRoot 'user-created.txt'), 'preserve') }
 if ($env:DI_SETUP_TEST_FAIL -eq '1') { exit 17 }
 `;
@@ -51,6 +51,17 @@ if ($env:DI_SETUP_TEST_FAIL -eq '1') { exit 17 }
   assert.equal(success.status, 0, success.stderr); assert.equal(await readFile(sentinel, 'utf8'), 'C:\\example folder\\');
   assert.deepEqual(await readdir(scratch), []);
   await rm(sentinel);
+  for (const [choice, expected] of [['2', 'preflight'], ['3', 'migrate'], ['4', 'recover']]) {
+    const selected = spawnSync(exe, [], { input: `${choice}\nC:\\existing DI\n`, encoding: 'utf8', windowsHide: true, timeout: 120_000,
+      env: { ...process.env, TEMP: scratch, TMP: scratch, DI_SETUP_TEST_SENTINEL: sentinel } });
+    assert.equal(selected.status, 0, selected.stderr);
+    assert.equal(await readFile(sentinel, 'utf8'), `${expected}:C:\\existing DI`);
+    assert.deepEqual(await readdir(scratch), []); await rm(sentinel);
+  }
+  const cancelled = spawnSync(exe, [], { input: '5\n', encoding: 'utf8', windowsHide: true, timeout: 120_000,
+    env: { ...process.env, TEMP: scratch, TMP: scratch, DI_SETUP_TEST_SENTINEL: sentinel } });
+  assert.equal(cancelled.status, 0); await assert.rejects(access(sentinel), { code: 'ENOENT' });
+  assert.deepEqual(await readdir(scratch), []);
   const failed = run(exe, { DI_SETUP_TEST_FAIL: '1' }); assert.equal(failed.status, 17); assert.deepEqual(await readdir(scratch), []);
   await rm(sentinel);
   const retained = run(exe, { DI_SETUP_TEST_LEAVE: '1' }); assert.equal(retained.status, 0, retained.stderr);
