@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createWriteStream } from 'node:fs';
-import { access, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdtemp, mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import os from 'node:os';
@@ -75,7 +75,32 @@ if ($env:DI_SETUP_TEST_FAIL -eq '1') { exit 17 }
   const link = await zipFile('link', [{ name: `${packageRoot}/Install-Local.ps1`, text: script }, { name: `${packageRoot}/link`, text: 'target', mode: 0o120777 }]);
   const linkResult = run(compile('link', link)); assert.notEqual(linkResult.status, 0); assert.match(linkResult.stderr, /unsupported entry/i); await assert.rejects(access(sentinel), { code: 'ENOENT' });
   if (process.argv[2] === '--real-package') {
-    const archive = path.resolve(process.argv[3]), actual = compile('real-package', archive);
+    // Pull-request artifacts identify themselves as development builds. Use a
+    // disposable copy with release-shaped metadata to exercise the versioned
+    // path; never change or publish the original artifact.
+    const archive = path.join(root, 'release-fixture.zip');
+    await copyFile(path.resolve(process.argv[3]), archive);
+    const fixture = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', `
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+Add-Type -AssemblyName System.IO.Compression
+$zip = [IO.Compression.ZipFile]::Open($env:DI_SETUP_FIXTURE_ARCHIVE, [IO.Compression.ZipArchiveMode]::Update)
+try {
+  $entry = $zip.GetEntry('Development-Intelligence-Local/release.json')
+  if (-not $entry) { throw 'Package release metadata is missing.' }
+  $stream = $entry.Open()
+  try {
+    $reader = [IO.StreamReader]::new($stream, [Text.Encoding]::UTF8, $true, 1024, $true)
+    try { $metadata = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+    $metadata.track = 'preview'; $metadata.sequence = 1; $metadata.sourceRevision = 'a' * 40
+    $stream.SetLength(0); $stream.Position = 0
+    $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false), 1024, $true)
+    try { $writer.Write(($metadata | ConvertTo-Json -Depth 10)); $writer.Flush() } finally { $writer.Dispose() }
+  } finally { $stream.Dispose() }
+} finally { $zip.Dispose() }
+`], { encoding: 'utf8', windowsHide: true, timeout: 300_000, env: { ...process.env, DI_SETUP_FIXTURE_ARCHIVE: archive } });
+    assert.equal(fixture.status, 0, fixture.stderr);
+    const actual = compile('real-package', archive);
     const app = path.join(root, 'real-app'), data = path.join(root, 'real-data'), scratchDir = path.join(root, 'real-scratch');
     const installed = spawnSync(actual, ['-NonInteractive', '-NoRegistration', '-InstallDir', app, '-DataDir', data, '-ScratchDir', scratchDir], {
       encoding: 'utf8', windowsHide: true, timeout: 900_000, env: { ...process.env, TEMP: scratch, TMP: scratch },
@@ -84,7 +109,7 @@ if ($env:DI_SETUP_TEST_FAIL -eq '1') { exit 17 }
     const state = JSON.parse(await readFile(path.join(app, 'release-state.json'), 'utf8'));
     const settings = JSON.parse(await readFile(path.join(app, 'local-settings.json'), 'utf8'));
     assert.ok(state.current); assert.equal(settings.dataDir, data); assert.equal(settings.scratchDir, scratchDir);
-    console.log('The real Preview package installed through the unsigned setup into disposable locations.');
+    console.log('The full package with disposable Preview metadata installed through the unsigned setup.');
     const legacy = path.join(root, 'legacy install'), legacyData = path.join(root, 'legacy-data');
     await mkdir(legacy); await mkdir(legacyData);
     await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ installDir: legacy, dataDir: legacyData, scratchDir: path.join(root, 'legacy-scratch') }));
