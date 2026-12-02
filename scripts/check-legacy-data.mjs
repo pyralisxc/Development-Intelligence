@@ -56,7 +56,9 @@ try {
   const preflight = spawnSync(process.execPath, [path.join(candidate, 'scripts', 'install-local.mjs'), '--versioned', '--migration-preflight', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
   assert.equal(preflight.status, 0, preflight.stderr);
   const observed = JSON.parse(preflight.stdout);
-  assert.equal(observed.migrationAvailable, false);
+  assert.equal(observed.migrationAvailable, true);
+  assert.match(observed.notice, /close DI on every computer/i);
+  assert.match(observed.notice, /holds no lock/i);
   assert.deepEqual(observed.graphs, { projects: 1, generations: 1 });
   assert.equal(observed.linkedComputers, 1);
   assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');
@@ -69,7 +71,7 @@ try {
     await copyFile(path.join('packaging', 'windows', 'Install-Local.ps1'), wrapper);
     const windows = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', wrapper, '-MigrationPreflight', '-InstallDir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
     assert.equal(windows.status, 0, windows.stderr);
-    assert.equal(JSON.parse(windows.stdout).migrationAvailable, false);
+    assert.equal(JSON.parse(windows.stdout).migrationAvailable, true);
     assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');
   }
   assert.equal(await readFile(credentialPath, 'utf8'), protectedCredential);

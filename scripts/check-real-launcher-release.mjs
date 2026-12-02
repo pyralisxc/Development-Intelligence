@@ -74,7 +74,7 @@ try {
   const preflight = spawnSync(process.execPath, [path.join(source, 'scripts', 'install-local.mjs'), '--versioned', '--migration-preflight', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
   assert.equal(preflight.status, 0, preflight.stderr);
   const observed = JSON.parse(preflight.stdout);
-  assert.equal(observed.migrationAvailable, false);
+  assert.equal(observed.migrationAvailable, true);
   assert.deepEqual(observed.graphs, { projects: 1, generations: 1 });
   assert.equal(observed.linkedComputers, 1);
   assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');

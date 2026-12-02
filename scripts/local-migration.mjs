@@ -8,9 +8,9 @@ import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
 const inside = (parent, child) => { const rel = path.relative(normalize(parent), normalize(child)); return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)); };
 async function exists(file) { try { await fs.lstat(file); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
-async function prepareCandidate(source, stage, data, scratch) {
+async function prepareCandidate(source, stage, data, scratch, original, id) {
   const installer = path.join(source, 'scripts', 'install-local.mjs');
-  const child = spawn(process.execPath, [installer, '--versioned', '--no-registration', '--install-dir', stage, '--data-dir', data, '--scratch-dir', scratch], { stdio: 'ignore', windowsHide: true });
+  const child = spawn(process.execPath, [installer, '--versioned', '--no-registration', '--install-dir', stage, '--data-dir', data, '--scratch-dir', scratch, '--migration-stage-root', original, '--migration-stage-id', id], { stdio: 'ignore', windowsHide: true });
   const exit = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => child.kill(), 15 * 60_000);
     child.once('error', error => { clearTimeout(timer); reject(error); });
@@ -19,12 +19,7 @@ async function prepareCandidate(source, stage, data, scratch) {
   if (exit !== 0) throw new Error('The candidate installation could not be prepared. The existing installation was not changed.');
 }
 async function compatibilityEntrypoints(stage) {
-  // Existing shortcuts and protocol handlers point to these stable root paths.
-  await fs.writeFile(path.join(stage, 'local-home.mjs'), "process.argv.splice(2, 0, 'home'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
-  // Old login entries invoke this exact path with account-run. They may still
-  // exist after the swap, so never let that legacy entry start a connection.
-  // Explicit commands use the new di-local entry point instead.
-  await fs.writeFile(path.join(stage, 'local-launcher.mjs'), "if (process.argv[2] === 'account-run') { console.error('Start connections manually from DI home or di-local.'); process.exit(1); }\nprocess.argv.splice(2, 0, 'command'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
+  // Existing protocol registrations point to this stable root path.
   if (process.platform === 'win32') {
     await fs.writeFile(path.join(stage, 'protocol-link.ps1'), 'param([string]$Link)\r\n& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "local-bootstrap.mjs") command protocol-link $Link\r\nRead-Host "Press Enter to close"\r\n', { flag: 'wx' });
   } else {
@@ -70,7 +65,7 @@ export async function migrateLegacyInstallation({ installDirectory, sourceDirect
     await beginLegacyPreparationUnderLease(lease, { installDirectory: paths.root, dataDirectory: data, id });
     for (const directory of temporary) { await fs.mkdir(directory); created.push(directory); }
     await progress({ phase: 'preparing' });
-    await prepareCandidate(source, paths.stage, dummyData, dummyScratch);
+    await prepareCandidate(source, paths.stage, dummyData, dummyScratch, paths.root, id);
     await compatibilityEntrypoints(paths.stage);
     await fs.writeFile(path.join(paths.stage, '.di-migration-pending'), JSON.stringify({ format: 1, id }), { flag: 'wx', mode: 0o600 });
     result = await commitLegacySwapUnderLease(lease, { installDirectory: paths.root, stageDirectory: paths.stage, id }, { progress });

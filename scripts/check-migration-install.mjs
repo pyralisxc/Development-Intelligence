@@ -17,7 +17,7 @@ try {
   for (const name of ['install-local.mjs', 'local-release-state.mjs', 'local-legacy-preflight.mjs', 'local-legacy-data-check.mjs', 'local-migration-backup.mjs', 'local-migration-swap.mjs', 'local-migration.mjs', 'local-release-probe.mjs', 'local-bootstrap.mjs', 'local-process-guard.mjs', 'local-home.mjs', 'local-launcher.mjs']) await copyFile(path.join('scripts', name), path.join(source, 'scripts', name));
   await writeFile(path.join(source, 'package.json'), '{"type":"module","version":"2.9.0"}');
   await writeFile(path.join(source, 'package-lock.json'), '{}');
-  await writeFile(path.join(source, 'release.json'), JSON.stringify({ version: '2.9.0', sourceRevision: 'a'.repeat(40), track: 'main', sequence: 1, platform: process.platform, architecture: process.arch,
+  await writeFile(path.join(source, 'release.json'), JSON.stringify({ version: '2.9.0', sourceRevision: 'a'.repeat(40), track: 'preview', sequence: 1, platform: process.platform, architecture: process.arch,
     minimumLauncher: 1, launcherVersion: 1, minimumBootstrap: 1, engineAPI: 1, launcherEngineMin: 1, launcherEngineMax: 1, data: { readMin: 1, readMax: 1, write: 1 } }));
   await writeFile(path.join(source, 'release-trust.json'), JSON.stringify({ format: 2, mainOrigin: 'https://main.test', previewOrigin: 'https://preview.test' }));
   await writeFile(path.join(source, 'dist/src/graphCli.js'), "console.log('history-ok')");
@@ -58,6 +58,7 @@ try {
   home = spawn(process.execPath, [path.join(legacy, 'local-home.mjs'), '--print-url'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   const url = await new Promise((resolve, reject) => { home.stdout.once('data', chunk => resolve(String(chunk).trim())); home.once('error', reject); home.once('exit', () => reject(new Error('Migrated home exited early'))); });
   const page = await fetch(url); assert.equal(page.status, 200); const html = await page.text(); assert.match(html, /Local Workbench/); assert.match(html, /Check Workbench/);
+  assert.match(html, /Selected track: Main/); assert.match(html, /Build channel: preview/); assert.match(html, /Not signed in for Preview releases/);
   const check = () => fetch(url, { method: 'POST', headers: { origin: new URL(url).origin, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ action: 'check', origin: 'https://preview.test' }) });
   const offline = await check(); assert.equal(offline.status, 400); assert.doesNotMatch(await offline.text(), /Workbench reached/);
   await writeFile(path.join(account, 'reachable'), 'yes');

@@ -69,8 +69,14 @@ try {
   assert.equal(stagingRecovery.retainedStage, staging.stageDirectory);
   assert.equal(await readFile(path.join(staging.installDirectory, 'legacy-marker'), 'utf8'), 'old installation');
   await access(path.join(staging.stageDirectory, '.di-migration-pending'));
+  const forgedStage = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--versioned', '--no-registration', '--install-dir', staging.stageDirectory, '--data-dir', `${staging.stageDirectory}-data`, '--scratch-dir', `${staging.stageDirectory}-scratch`, '--migration-stage-root', staging.installDirectory, '--migration-stage-id', staging.id], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+  assert.notEqual(forgedStage.status, 0); assert.match(forgedStage.stderr, /migration preparation record is invalid/i);
   await withLegacyMigrationLease(staging.installDirectory, async () => {
     await assert.rejects(recoverLegacySwap(staging.installDirectory), /lease is in use/);
+    const competingInstall = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--no-registration', '--install-dir', staging.installDirectory], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+    assert.notEqual(competingInstall.status, 0);
+    assert.match(competingInstall.stderr, /lease is in use/);
+    assert.equal(await readFile(path.join(staging.installDirectory, 'legacy-marker'), 'utf8'), 'old installation');
   });
   const gated = spawnSync(process.execPath, [path.join(ok.stageDirectory, 'local-bootstrap.mjs'), 'command', 'history'], { encoding: 'utf8', windowsHide: true });
   assert.notEqual(gated.status, 0);
@@ -105,6 +111,11 @@ try {
     assert.equal(child.status, 73, `${phase}: ${child.stderr}`);
     let result;
     if (phase === 'old-renamed') {
+      const ordinaryInstall = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--no-registration', '--install-dir', item.installDirectory], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+      assert.notEqual(ordinaryInstall.status, 0);
+      assert.match(ordinaryInstall.stderr, /migration is incomplete/i);
+      await assert.rejects(access(item.installDirectory), { code: 'ENOENT' });
+      assert.equal(await readFile(path.join(item.paths.previous, 'legacy-marker'), 'utf8'), 'old installation');
       let command;
       for (let attempt = 0; ; attempt++) {
         command = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--recover-migration', '--install-dir', item.installDirectory], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
