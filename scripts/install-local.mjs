@@ -46,8 +46,10 @@ if ((repoPath && !project) || (!repoPath && project) || !Number.isSafeInteger(re
 if (installDir === source || installDir === dataDir || source.startsWith(`${installDir}${path.sep}`)) throw new Error('Choose an install directory separate from the source and data directories');
 if (versioned) {
   if (priorExists) {
-    await assertLegacyProcessesStopped([installDir]);
-    throw new Error('Existing installations need the migration path; this option creates a new installation.');
+    let preflight = '';
+    try { await assertLegacyProcessesStopped([installDir]); }
+    catch (error) { preflight = error instanceof Error ? ` ${error.message}.` : ''; }
+    throw new Error(`Migration for existing installations is not available yet.${preflight} No installation or data files were changed.`);
   }
   const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
   if (within(installDir, dataDir) || within(dataDir, installDir) || within(installDir, scratchDir) || within(scratchDir, installDir)) throw new Error('Choose separate installation, data and scratch directories.');

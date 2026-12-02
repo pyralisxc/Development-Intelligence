@@ -19,7 +19,7 @@ try {
  const installed=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});assert.equal(installed.status,0,installed.stderr);assert.equal(JSON.parse(installed.stdout).desktop,null);
  assert.equal((await readReleaseState(app)).highest.main,1);
  const run=spawnSync(process.execPath,[path.join(app,'local-bootstrap.mjs'),'command','history'],{encoding:'utf8',windowsHide:true});assert.equal(run.status,0,run.stderr);assert.deepEqual(JSON.parse(run.stdout),['history']);
- await writeFile(path.join(data,'sentinel'),'keep');const repeat=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});assert.notEqual(repeat.status,0);assert.equal(await readFile(path.join(data,'sentinel'),'utf8'),'keep');
+ await writeFile(path.join(data,'sentinel'),'keep');const repeat=spawnSync(process.execPath,args,{encoding:'utf8',windowsHide:true});assert.notEqual(repeat.status,0);assert.match(repeat.stderr,/Migration for existing installations is not available yet/);assert.equal(await readFile(path.join(data,'sentinel'),'utf8'),'keep');
  const other=spawnSync(process.execPath,[path.join(source,'scripts','install-local.mjs'),'--versioned','--no-registration','--install-dir',path.join(temporary,'other'),'--data-dir',data,'--scratch-dir',path.join(temporary,'other-scratch')],{encoding:'utf8',windowsHide:true});assert.notEqual(other.status,0);assert.equal(await readFile(path.join(data,'sentinel'),'utf8'),'keep');
  console.log('Fresh versioned installation launches and refuses existing installation or data.');
 } finally {await rm(temporary,{recursive:true,force:true,maxRetries:10,retryDelay:200})}
