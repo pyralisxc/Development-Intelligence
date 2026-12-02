@@ -163,8 +163,16 @@ internal static class LocalSetup
                 var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 long expanded = 0;
                 if (archive.Entries.Count > MaxEntries) throw new InvalidDataException("The installation package is too large.");
+                int completed = 0;
+                DateTime lastProgress = DateTime.UtcNow;
                 foreach (var entry in archive.Entries)
                 {
+                    completed++;
+                    if ((DateTime.UtcNow - lastProgress).TotalSeconds >= 5)
+                    {
+                        Console.WriteLine("Preparing files: " + completed + " of " + archive.Entries.Count + "...");
+                        lastProgress = DateTime.UtcNow;
+                    }
                     string name = entry.FullName;
                     if (String.IsNullOrEmpty(name) || name.StartsWith("/", StringComparison.Ordinal) || name.IndexOf('\\') >= 0 || name.IndexOf(':') >= 0 || name.IndexOf('\0') >= 0) throw new InvalidDataException("The installation package has an unsafe path.");
                     string[] parts = name.Split(new[] { '/' }, StringSplitOptions.RemoveEmptyEntries);
@@ -194,12 +202,14 @@ internal static class LocalSetup
     private static int Main(string[] args)
     {
         string temporary = null;
+        bool showCompletion = false;
         try
         {
             AppContext.SetSwitch("Switch.System.IO.UseLegacyPathHandling", false);
             AppContext.SetSwitch("Switch.System.IO.BlockLongPaths", false);
             var selected = new List<string>();
             if (!SelectOperation(args, selected)) return 0;
+            showCompletion = true;
             temporary = PrivateTemporaryDirectory();
             Console.WriteLine("Preparing Development Intelligence setup...");
             ExtractPackage(temporary);
@@ -217,18 +227,18 @@ internal static class LocalSetup
             {
                 if (child == null) throw new IOException("Could not start the installer.");
                 child.WaitForExit();
-                int result = child.ExitCode;
-                PauseIfLaunchedFromDesktop(args);
-                return result;
+                return child.ExitCode;
             }
         }
-        catch (Exception error) { Console.Error.WriteLine("Development Intelligence setup could not complete: " + error.Message); PauseIfLaunchedFromDesktop(args); return 1; }
+        catch (Exception error) { Console.Error.WriteLine("Development Intelligence setup could not complete: " + error.Message); return 1; }
         finally
         {
             if (temporary != null)
             {
+                Console.WriteLine("Cleaning up temporary setup files...");
                 Cleanup(temporary);
             }
+            if (showCompletion) PauseIfLaunchedFromDesktop(args);
         }
     }
 }
