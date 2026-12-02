@@ -109,7 +109,7 @@ internal static class LocalSetup
         // Explicit command-line options retain their existing behavior. The
         // menu is for someone opening setup directly from their desktop.
         if (args.Length != 0) { selected.AddRange(args); return true; }
-        Console.WriteLine("1. Install DI on this computer");
+        Console.WriteLine("1. Install DI on this computer (offline; Main is the default connection)");
         Console.WriteLine("2. Inspect an existing installation before migration");
         Console.WriteLine("3. Migrate an existing installation");
         Console.WriteLine("4. Recover an interrupted migration");
