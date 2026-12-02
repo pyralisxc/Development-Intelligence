@@ -9,20 +9,44 @@ import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
-const versioned = args.includes('--versioned');
+const migrate = args.includes('--migrate');
+const recoverMigration = args.includes('--recover-migration');
+const versioned = args.includes('--versioned') || migrate || recoverMigration;
 const migrationPreflight = args.includes('--migration-preflight');
 const noRegistration = args.includes('--no-registration');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
 if (args.includes('--help')) {
-  console.log('node scripts/install-local.mjs [--versioned] [--migration-preflight] [--no-registration] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
+  console.log('node scripts/install-local.mjs [--versioned] [--migration-preflight | --migrate --confirm-quiescent | --recover-migration] [--no-registration] [--repo-path PATH] [--project NAME] [--install-dir PATH] [--data-dir PATH] [--scratch-dir PATH] [--retain COUNT] [--cache-size COUNT] [--graph-worker-heap-mb MB] [--scip-heap-mb MB] [--port PORT]');
   process.exit(0);
 }
 if (!['linux', 'win32'].includes(process.platform)) throw new Error('Local installation currently supports Linux and Windows');
 if (migrationPreflight && !versioned) throw new Error('Migration preflight requires --versioned.');
+if ([migrationPreflight, migrate, recoverMigration].filter(Boolean).length > 1) throw new Error('Choose one migration operation.');
 const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(Number);
 if (nodeMajor < 22 || (nodeMajor === 22 && (nodeMinor < 23 || (nodeMinor === 23 && nodePatch < 4))) || (nodeMajor === 23 && nodeMinor < 4)) throw new Error('Node.js 22.23.4 or 23.4 (or a later supported version) is required to install');
 const appData = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
 const installDir = path.resolve(option('--install-dir', path.join(appData, 'development-intelligence-local')));
+if ((migrate || recoverMigration) && ['--data-dir', '--scratch-dir', '--repo-path', '--project', '--desktop-dir', '--retain', '--cache-size', '--graph-worker-heap-mb', '--scip-heap-mb', '--port'].some(flag => args.includes(flag))) throw new Error('Migration preserves the existing settings; change them after migration instead.');
+if (recoverMigration) {
+  const { recoverLegacySwap } = await import('./local-migration.mjs');
+  const result = await recoverLegacySwap(installDir);
+  console.log(JSON.stringify({ operation: 'migration-recovery', ...(result || { outcome: 'nothing-to-recover' }) }, null, 2));
+  process.exit(0);
+}
+if (migrate) {
+  const { migrateLegacyInstallation } = await import('./local-migration.mjs');
+  let lastPhase = '', lastReport = 0;
+  const result = await migrateLegacyInstallation({ installDirectory: installDir, sourceDirectory: source, confirmedQuiescent: args.includes('--confirm-quiescent') }, async progress => {
+    if (progress.phase !== lastPhase || Date.now() - lastReport >= 5000) {
+      lastPhase = progress.phase; lastReport = Date.now();
+      const message = progress.phase === 'preparing' ? 'Preparing the new local installation.' : progress.phase === 'backup' ? 'Backing up local DI data.' : progress.phase === 'validation' ? 'Checking the backup and candidate compatibility.' : 'Recovered the previous installation.';
+      process.stderr.write(`${message}\n`);
+    }
+  });
+  const settings = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8'));
+  console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), dataDir: settings.dataDir, scratchDir: settings.scratchDir, ...result }, null, 2));
+  process.exit(0);
+}
 let prior = {}, priorExists = false;
 try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); priorExists = true; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }

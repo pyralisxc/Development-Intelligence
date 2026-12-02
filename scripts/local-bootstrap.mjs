@@ -7,6 +7,10 @@ import { BOOTSTRAP_API_VERSION, readReleaseState, releaseDirectory, versionManif
 // This entry point stays outside the version being replaced. Every launched
 // process resolves one immutable engine generation before starting work.
 const root = await fs.realpath(path.dirname(fileURLToPath(import.meta.url)));
+try {
+  await fs.lstat(path.join(root, '.di-migration-pending'));
+  throw new Error('A DI migration is incomplete. Run the installer again to recover it.');
+} catch (error) { if (error.code !== 'ENOENT') throw error; }
 const mode = process.argv[2];
 if (mode !== 'home' && mode !== 'command') throw new Error('Choose the DI home or command entry point');
 process.env.DEVINT_INSTALL_ROOT = root;

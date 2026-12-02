@@ -43,6 +43,8 @@ jobs:
           node scripts/check-legacy-process.mjs
           node scripts/check-legacy-data.mjs
           node scripts/check-migration-backup.mjs
+          node scripts/check-migration-swap.mjs
+          node scripts/check-migration-install.mjs
       - name: Load native shell grammars
         run: |
           node --input-type=module <<'NODE'

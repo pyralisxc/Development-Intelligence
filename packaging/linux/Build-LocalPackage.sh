@@ -11,7 +11,7 @@ cd "$root"
 npm run build
 cp -R dist node_modules "$bundle/"
 cp package.json package-lock.json "$bundle/"
-cp scripts/install-local.mjs scripts/local-legacy-preflight.mjs scripts/local-legacy-data-check.mjs scripts/local-migration-backup.mjs scripts/local-launcher.mjs scripts/local-home.mjs scripts/local-bootstrap.mjs scripts/local-process-guard.mjs scripts/local-release-state.mjs scripts/local-release-verification.mjs scripts/local-release-download.mjs scripts/local-release-prepare.mjs scripts/local-release-apply.mjs scripts/local-release-probe.mjs scripts/local-release-task.mjs scripts/local-uninstall-helper.mjs scripts/run-oss-understanding.mjs scripts/node-test-events-reporter.mjs "$bundle/scripts/"
+cp scripts/install-local.mjs scripts/local-legacy-preflight.mjs scripts/local-legacy-data-check.mjs scripts/local-migration-backup.mjs scripts/local-migration-swap.mjs scripts/local-migration.mjs scripts/local-launcher.mjs scripts/local-home.mjs scripts/local-bootstrap.mjs scripts/local-process-guard.mjs scripts/local-release-state.mjs scripts/local-release-verification.mjs scripts/local-release-download.mjs scripts/local-release-prepare.mjs scripts/local-release-apply.mjs scripts/local-release-probe.mjs scripts/local-release-task.mjs scripts/local-uninstall-helper.mjs scripts/run-oss-understanding.mjs scripts/node-test-events-reporter.mjs "$bundle/scripts/"
 cp "$(command -v node)" "$bundle/runtime/node"
 revision=$(git rev-parse HEAD)
 case "${GITHUB_REF:-}" in refs/heads/main) track=main;; refs/heads/preview) track=preview;; *) track=development;; esac

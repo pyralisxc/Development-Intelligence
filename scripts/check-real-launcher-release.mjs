@@ -63,7 +63,8 @@ try {
   await writeFile(manifestPath, JSON.stringify(manifest));
   const legacy = path.join(root, 'legacy');
   await mkdir(legacy);
-  await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ installDir: legacy, dataDir: snapshot, scratchDir: path.join(root, 'legacy-scratch') }));
+  const legacySettings = JSON.parse(await readFile(path.join(app, 'local-settings.json'), 'utf8'));
+  await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ ...legacySettings, installDir: legacy, dataDir: snapshot, scratchDir: path.join(root, 'legacy-scratch') }));
   await writeFile(path.join(legacy, 'sentinel'), 'keep');
   const preflight = spawnSync(process.execPath, [path.join(source, 'scripts', 'install-local.mjs'), '--versioned', '--migration-preflight', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 180_000 });
   assert.equal(preflight.status, 0, preflight.stderr);
@@ -72,6 +73,14 @@ try {
   assert.deepEqual(observed.graphs, { projects: 1, generations: 1 });
   assert.equal(observed.linkedComputers, 0);
   assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');
+  const migration = spawnSync(process.execPath, [path.join(source, 'scripts', 'install-local.mjs'), '--migrate', '--confirm-quiescent', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 900_000 });
+  assert.equal(migration.status, 0, migration.stderr);
+  const migrated = JSON.parse(migration.stdout);
+  assert.equal(await readFile(path.join(migrated.previousInstallation, 'sentinel'), 'utf8'), 'keep');
+  assert.deepEqual(await validateLegacyDataSnapshot(migrated.dataBackup, source), { projects: 1, generations: 1, linkedComputers: 0 });
+  const migratedHistory = spawnSync(process.execPath, [path.join(legacy, 'local-launcher.mjs'), 'history'], { encoding: 'utf8', windowsHide: true, timeout: 300_000 });
+  assert.equal(migratedHistory.status, 0, migratedHistory.stderr);
+  assert.equal(migratedHistory.stdout, originalHistory.stdout);
   await writeFile(path.join(data, 'sentinel'), 'preserve');
   const old = await readReleaseState(app), next = { ...release, sourceRevision: 'b'.repeat(40), sequence: 2 };
   await writeFile(path.join(source, 'release.json'), JSON.stringify(next));
@@ -90,5 +99,5 @@ try {
   assert.equal(restoredHistory.status, 0, restoredHistory.stderr);
   assert.equal(restoredHistory.stdout, originalHistory.stdout);
   assert.equal(await readFile(path.join(data, 'sentinel'), 'utf8'), 'preserve');
-  console.log('The built local Workbench passed a staged startup, activation, and rollback with preserved data.');
+  console.log('The built local Workbench preserved a real graph across migration, activation, and rollback.');
 } finally { await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 250 }); }

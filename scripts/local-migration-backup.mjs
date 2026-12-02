@@ -8,6 +8,12 @@ async function digest(file) {
   for await (const chunk of createReadStream(file)) hash.update(chunk);
   return hash.digest('hex');
 }
+async function syncDirectory(directory) {
+  // Node does not expose a directory handle suitable for flushing on Windows.
+  if (process.platform === 'win32') return;
+  const handle = await fs.open(directory, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
 async function privateDirectory(directory) {
   if (process.platform !== 'win32') { await fs.chmod(directory, 0o700); return; }
   const script = `$ErrorActionPreference='Stop'
@@ -41,14 +47,24 @@ async function verifiedCopy(source, destination, progress) {
     progress.directories.push({ source, names, mtimeMs: after.mtimeMs, mode: after.mode & 0o777 });
     if (process.platform !== 'win32') await fs.chmod(destination, stat.mode & 0o777);
     await fs.utimes(destination, stat.atime, stat.mtime);
+    await syncDirectory(destination);
     return;
   }
   if (!stat.isFile()) throw new Error('Migration backup contains an unsupported file');
   await fs.copyFile(source, destination, fs.constants.COPYFILE_EXCL);
-  if (process.platform !== 'win32') await fs.chmod(destination, stat.mode & 0o777);
-  const [sourceHash, destinationHash, after] = await Promise.all([digest(source), digest(destination), fs.lstat(source)]);
-  if (!after.isFile() || after.isSymbolicLink() || sourceHash !== destinationHash || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || (stat.mode & 0o777) !== (after.mode & 0o777)) throw new Error('Local data changed while the migration backup was being made');
-  await fs.utimes(destination, stat.atime, stat.mtime);
+  // Keep a writable handle until data and preserved metadata have been flushed,
+  // even when the original file is read-only.
+  await fs.chmod(destination, 0o600);
+  const handle = await fs.open(destination, 'r+');
+  let sourceHash, after;
+  try {
+    let destinationHash;
+    [sourceHash, destinationHash, after] = await Promise.all([digest(source), digest(destination), fs.lstat(source)]);
+    if (!after.isFile() || after.isSymbolicLink() || sourceHash !== destinationHash || stat.size !== after.size || stat.mtimeMs !== after.mtimeMs || (stat.mode & 0o777) !== (after.mode & 0o777)) throw new Error('Local data changed while the migration backup was being made');
+    await fs.utimes(destination, stat.atime, stat.mtime);
+    await fs.chmod(destination, stat.mode & 0o777);
+    await handle.sync();
+  } finally { await handle.close(); }
   progress.records.push({ source, hash: sourceHash, size: after.size, mtimeMs: after.mtimeMs, mode: after.mode & 0o777 });
   progress.bytes += after.size;
   await progress.report({ files: progress.records.length, bytes: progress.bytes });
@@ -67,6 +83,7 @@ export async function createMigrationBackup(dataDirectory, report = async () => 
   const canonicalParent = await fs.realpath(parent);
   const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
   if (normalize(canonicalParent) !== normalize(parent)) throw new Error('The migration backup location is not a safe directory');
+  await syncDirectory(root);
   const staging = await fs.mkdtemp(path.join(canonicalParent, '.pending-'));
   let completed = false;
   try {
@@ -87,7 +104,9 @@ export async function createMigrationBackup(dataDirectory, report = async () => 
     const rootFinal = await fs.lstat(root);
     if (!rootFinal.isDirectory() || rootFinal.isSymbolicLink() || rootStat.mtimeMs !== rootFinal.mtimeMs || (rootStat.mode & 0o777) !== (rootFinal.mode & 0o777) || JSON.stringify((await fs.readdir(root)).filter(name => name !== '.di-migration-backups').sort()) !== JSON.stringify(names)) throw new Error('Local data changed while the migration backup was being made');
     const destination = path.join(canonicalParent, `backup-${randomUUID()}`);
+    await syncDirectory(staging);
     await fs.rename(staging, destination);
+    await syncDirectory(canonicalParent);
     completed = true;
     return destination;
   } finally {
@@ -99,4 +118,30 @@ export async function createMigrationBackup(dataDirectory, report = async () => 
       }
     }
   }
+}
+
+/** Recheck a completed private backup against the still-quiescent data. */
+export async function verifyMigrationBackup(dataDirectory, backupDirectory) {
+  const root = await fs.realpath(dataDirectory), backup = await fs.realpath(backupDirectory);
+  const expectedParent = path.join(root, '.di-migration-backups');
+  const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+  if (normalize(path.dirname(backup)) !== normalize(expectedParent) || !/^backup-[0-9a-f-]{36}$/u.test(path.basename(backup))) throw new Error('The migration backup location is invalid');
+  const compare = async (source, copy, top = false) => {
+    const [original, saved] = await Promise.all([fs.lstat(source), fs.lstat(copy)]);
+    if (original.isSymbolicLink() || saved.isSymbolicLink()) throw new Error('Migration backup cannot include symbolic links');
+    if (original.isDirectory() && saved.isDirectory()) {
+      if (!top && process.platform !== 'win32' && (original.mode & 0o777) !== (saved.mode & 0o777)) throw new Error('Local data changed after the migration backup was made');
+      const sourceNames = (await fs.readdir(source)).filter(name => !top || name !== '.di-migration-backups').sort();
+      const copyNames = (await fs.readdir(copy)).sort();
+      if (JSON.stringify(sourceNames) !== JSON.stringify(copyNames)) throw new Error('Local data changed after the migration backup was made');
+      for (const name of sourceNames) await compare(path.join(source, name), path.join(copy, name));
+      const after = await fs.lstat(source);
+      if (!after.isDirectory() || after.isSymbolicLink() || after.mtimeMs !== original.mtimeMs || (after.mode & 0o777) !== (original.mode & 0o777) || JSON.stringify((await fs.readdir(source)).filter(name => !top || name !== '.di-migration-backups').sort()) !== JSON.stringify(sourceNames)) throw new Error('Local data changed after the migration backup was made');
+      return;
+    }
+    if (!original.isFile() || !saved.isFile() || original.size !== saved.size || (process.platform !== 'win32' && (original.mode & 0o777) !== (saved.mode & 0o777))) throw new Error('Local data changed after the migration backup was made');
+    const [sourceHash, savedHash, after] = await Promise.all([digest(source), digest(copy), fs.lstat(source)]);
+    if (!after.isFile() || after.isSymbolicLink() || original.size !== after.size || original.mtimeMs !== after.mtimeMs || (original.mode & 0o777) !== (after.mode & 0o777) || sourceHash !== savedHash) throw new Error('Local data changed after the migration backup was made');
+  };
+  await compare(root, backup, true);
 }

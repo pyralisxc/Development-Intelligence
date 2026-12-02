@@ -16,7 +16,7 @@ async function versionStore(root) {
   if (normalize(actual) !== normalize(expected)) throw new Error('The version store must be inside the installation');
   return actual;
 }
-async function renameWithRetry(source, destination) {
+export async function renameWithRetry(source, destination) {
   for (let attempt = 0; ; attempt++) {
     try { await fs.rename(source, destination); return; }
     catch (error) {
@@ -44,7 +44,7 @@ export async function readReleaseState(root) {
 /** The OS releases this installation's update lease even if its holder crashes. */
 export async function withReleaseLease(root, operation, kind = 'activation') {
   const resolved = await fs.realpath(root);
-  if (!['activation', 'preparation', 'task', 'authentication'].includes(kind)) throw new Error('Invalid release operation');
+  if (!['activation', 'preparation', 'task', 'authentication', 'migration'].includes(kind)) throw new Error('Invalid release operation');
   const digest = createHash('sha256').update(`${kind}:${process.platform === 'win32' ? resolved.toLowerCase() : resolved}`).digest('hex');
   // Local sockets are released on exit and cannot collide with network ports.
   const address = process.platform === 'win32' ? `\\\\.\\pipe\\di-release-${digest}` : `\0di-release-${digest}`;

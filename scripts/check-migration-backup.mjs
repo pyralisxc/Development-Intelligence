@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, writeFile, readFile, readdir, symlink, unlink, stat, rm
 import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { createMigrationBackup } from './local-migration-backup.mjs';
+import { createMigrationBackup, verifyMigrationBackup } from './local-migration-backup.mjs';
 
 const root = await mkdtemp(path.join(os.tmpdir(), 'di-migration-backup-'));
 try {
@@ -22,6 +22,11 @@ try {
   assert.equal(await readFile(path.join(first, 'source-graphs', 'graph'), 'utf8'), 'retained graph');
   assert.equal(await readFile(path.join(first, 'account', 'link'), 'utf8'), 'fixture credential');
   assert.equal(await readFile(path.join(data, 'account', 'link'), 'utf8'), 'fixture credential');
+  await verifyMigrationBackup(data, first);
+  await writeFile(path.join(data, 'source-graphs', 'graph'), 'changed graph');
+  await assert.rejects(verifyMigrationBackup(data, first), /Local data changed/);
+  await writeFile(path.join(data, 'source-graphs', 'graph'), 'retained graph');
+  await verifyMigrationBackup(data, first);
   if (process.platform === 'win32') {
     const script = `$root=[Environment]::GetEnvironmentVariable('DI_CHECK_BACKUP'); $acl=[IO.Directory]::GetAccessControl($root); $childAcl=[IO.Directory]::GetAccessControl([IO.Path]::Combine($root,'account')); $fileAcl=[IO.File]::GetAccessControl([IO.Path]::Combine($root,'account','link')); $me=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value; $system='S-1-5-18'; $ids=@($acl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }); $childIds=@($childAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }); $fileIds=@($fileAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value }); if (-not $acl.AreAccessRulesProtected -or @($ids + $childIds + $fileIds | Where-Object { $_ -ne $me -and $_ -ne $system }).Count -gt 0) { exit 1 }`;
     const checked = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(script, 'utf16le').toString('base64')], { env: { ...process.env, DI_CHECK_BACKUP: first }, encoding: 'utf8', windowsHide: true });

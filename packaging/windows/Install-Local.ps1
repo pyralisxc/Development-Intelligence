@@ -13,6 +13,9 @@ param(
   [switch]$SkipInitialBuild,
   [switch]$Versioned,
   [switch]$MigrationPreflight,
+  [switch]$Migrate,
+  [switch]$RecoverMigration,
+  [switch]$ConfirmQuiescent,
   [switch]$NoRegistration,
   [switch]$NonInteractive
 )
@@ -20,7 +23,14 @@ $ErrorActionPreference = 'Stop'
 $bundle = if (Test-Path (Join-Path $PSScriptRoot 'scripts\install-local.mjs')) { $PSScriptRoot } else { Split-Path -Parent (Split-Path -Parent $PSScriptRoot) }
 $node = Join-Path $bundle 'runtime\node.exe'
 $installer = Join-Path $bundle 'scripts\install-local.mjs'
-if (-not $NonInteractive -and -not $MigrationPreflight) {
+if (@($MigrationPreflight, $Migrate, $RecoverMigration | Where-Object { $_ }).Count -gt 1) { throw 'Choose one migration operation.' }
+if ($Migrate -and -not $ConfirmQuiescent) {
+  if ($NonInteractive) { throw 'Close DI on every computer using this data directory, then provide -ConfirmQuiescent.' }
+  Write-Host 'Close DI on every computer using this data directory. Migration cannot check other computers.'
+  if ((Read-Host 'Type MIGRATE to confirm') -cne 'MIGRATE') { throw 'Migration was cancelled; nothing was changed.' }
+  $ConfirmQuiescent = $true
+}
+if (-not $NonInteractive -and -not $MigrationPreflight -and -not $Migrate -and -not $RecoverMigration) {
   if (-not $InstallDir) { $InstallDir = Read-Host 'Install directory (Enter uses Local AppData)' }
   if (-not $DataDir) { $DataDir = Read-Host 'Graph data directory (Enter uses Local AppData)' }
   if (-not $ScratchDir) { $ScratchDir = Read-Host 'Scratch directory (Enter uses the graph data directory)' }
@@ -29,8 +39,10 @@ if (-not $NonInteractive -and -not $MigrationPreflight) {
   if (-not $Port) { $value = Read-Host 'Workbench port (Enter keeps the default)'; if ($value) { $Port = [int]$value } }
 }
 $arguments = @($installer)
-if ($Versioned -or $MigrationPreflight) { $arguments += '--versioned' }
+if ($Versioned -or $MigrationPreflight -or $Migrate) { $arguments += '--versioned' }
 if ($MigrationPreflight) { $arguments += '--migration-preflight' }
+if ($Migrate) { $arguments += @('--migrate', '--confirm-quiescent') }
+if ($RecoverMigration) { $arguments += '--recover-migration' }
 if ($NoRegistration) { $arguments += '--no-registration' }
 if ($RepoPath) { $arguments += @('--repo-path', $RepoPath) }
 if ($Retain) { $arguments += @('--retain', "$Retain") }
@@ -43,11 +55,14 @@ if ($InstallDir) { $arguments += @('--install-dir', $InstallDir) }
 if ($DataDir) { $arguments += @('--data-dir', $DataDir) }
 if ($ScratchDir) { $arguments += @('--scratch-dir', $ScratchDir) }
 if ($DesktopDir) { $arguments += @('--desktop-dir', $DesktopDir) }
-$result = & $node @arguments
-if ($LASTEXITCODE -ne 0) { throw "Local installation failed (exit $LASTEXITCODE)." }
+$previousPreference = $ErrorActionPreference
+try { $ErrorActionPreference = 'Continue'; $result = & $node @arguments; $exitCode = $LASTEXITCODE }
+finally { $ErrorActionPreference = $previousPreference }
+if ($exitCode -ne 0) { throw "Local installation failed (exit $exitCode)." }
 $result | ForEach-Object { Write-Host $_ }
-if ($MigrationPreflight) { return }
+if ($MigrationPreflight -or $RecoverMigration) { return }
 $installed = ($result -join "`n") | ConvertFrom-Json
+if ($Migrate) { Write-Host 'Migration completed. The previous installation and a private data backup have been retained.'; return }
 if ($RepoPath -and -not $SkipInitialBuild) {
   Write-Host 'Building the current local files. This may take time for a large repository.'
   & $installed.launcher build

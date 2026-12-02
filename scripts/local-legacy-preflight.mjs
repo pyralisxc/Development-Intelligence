@@ -61,6 +61,8 @@ if ($found) { [Console]::Out.Write('running') } elseif ($unknown) { [Console]::O
         catch (error) {
           if (error.code !== 'ENOENT' && error.code !== 'ESRCH' && !(error.code === 'EACCES' && name !== 'node')) throw error;
         }
+        const executableName = path.basename(executable.replace(/ \(deleted\)$/u, ''));
+        if (!['node', 'nodejs'].includes(name) && !['node', 'nodejs'].includes(executableName)) continue;
         const haystack = `${executable} ${command.replaceAll('\0', ' ')}`.replaceAll('\\', '/').toLowerCase();
         if (normalized.some(root => haystack.includes(root))) { found = true; break; }
       } catch (error) {
