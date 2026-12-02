@@ -52,4 +52,3 @@ export async function checkPreviewReleaseAccess(home: string): Promise<string> {
   if (!response.ok || (await response.json() as { allowed?: boolean }).allowed !== true) throw new Error('Preview developer access is unavailable or has been removed');
   return origin;
 }
-

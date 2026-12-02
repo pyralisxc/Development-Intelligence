@@ -79,4 +79,3 @@ export async function authorizeInBrowser(workbench: string, openVerification: ((
     throw error;
   } finally { clearTimeout(timer); callback.close(); }
 }
-
