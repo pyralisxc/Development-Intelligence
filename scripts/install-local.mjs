@@ -4,14 +4,14 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
+import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState, migrationPathKey, withReleaseLease } from './local-release-state.mjs';
 import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const migrate = args.includes('--migrate');
 const recoverMigration = args.includes('--recover-migration');
-const versioned = args.includes('--versioned') || migrate || recoverMigration;
+let versioned = args.includes('--versioned') || migrate || recoverMigration;
 const migrationPreflight = args.includes('--migration-preflight');
 const noRegistration = args.includes('--no-registration');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
@@ -26,12 +26,25 @@ const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(N
 if (nodeMajor < 22 || (nodeMajor === 22 && (nodeMinor < 23 || (nodeMinor === 23 && nodePatch < 4))) || (nodeMajor === 23 && nodeMinor < 4)) throw new Error('Node.js 22.23.4 or 23.4 (or a later supported version) is required to install');
 const appData = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
 const installDir = path.resolve(option('--install-dir', path.join(appData, 'development-intelligence-local')));
+const stageRoot = option('--migration-stage-root', null), stageId = option('--migration-stage-id', null);
+if ((stageRoot === null) !== (stageId === null) || (stageRoot !== null && (migrate || recoverMigration || migrationPreflight || !args.includes('--versioned') || !noRegistration || !args.includes('--data-dir') || !args.includes('--scratch-dir')))) throw new Error('The migration preparation options are invalid.');
 if ((migrate || recoverMigration) && ['--data-dir', '--scratch-dir', '--repo-path', '--project', '--desktop-dir', '--retain', '--cache-size', '--graph-worker-heap-mb', '--scip-heap-mb', '--port'].some(flag => args.includes(flag))) throw new Error('Migration preserves the existing settings; change them after migration instead.');
 if (recoverMigration) {
   const { recoverLegacySwap } = await import('./local-migration.mjs');
   const result = await recoverLegacySwap(installDir);
   console.log(JSON.stringify({ operation: 'migration-recovery', ...(result || { outcome: 'nothing-to-recover' }) }, null, 2));
   process.exit(0);
+}
+async function checkPendingMigration() {
+  let parent;
+  try { parent = await fs.realpath(path.dirname(installDir)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (parent) {
+    const canonicalRoot = path.join(parent, path.basename(installDir));
+    const journal = path.join(parent, `.di-migration-${migrationPathKey(canonicalRoot)}.json`);
+    const pending = await fs.lstat(journal).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
+    if (pending) throw new Error('A migration is incomplete. Run this installer with the recovery option before installing again. No installation or data files were changed.');
+  }
 }
 if (migrate) {
   const { migrateLegacyInstallation } = await import('./local-migration.mjs');
@@ -47,9 +60,25 @@ if (migrate) {
   console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), dataDir: settings.dataDir, scratchDir: settings.scratchDir, ...result }, null, 2));
   process.exit(0);
 }
+const performInstall = async () => {
+await checkPendingMigration();
 let prior = {}, priorExists = false;
 try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); priorExists = true; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
+// Release packages enter the versioned launcher for fresh installs. Development
+// bundles keep their existing workflow; an existing install is never silently
+// migrated or overwritten by this path.
+if (!versioned) {
+  try {
+    const release = JSON.parse((await fs.readFile(path.join(source, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
+    versioned = release?.track !== 'development';
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const trustExists = await fs.access(path.join(source, 'release-trust.json')).then(() => true, missing => { if (missing.code === 'ENOENT') return false; throw missing; });
+    if (trustExists) throw new Error('The package release metadata is missing. No installation or data files were changed.');
+  }
+}
+if (!versioned && priorExists) throw new Error('This installation already exists. Update it from DI home, or use the installer migration option for an older installation. No installation or data files were changed.');
 const dataDir = path.resolve(option('--data-dir', prior.dataDir || path.join(appData, 'development-intelligence-data')));
 const scratchDir = path.resolve(option('--scratch-dir', prior.scratchDir || path.join(dataDir, 'scratch')));
 const requestedRepo = option('--repo-path', prior.repoPath || '');
@@ -82,14 +111,14 @@ if (versioned) {
       const { validateLegacyDataSnapshot } = await import('./local-legacy-data-check.mjs');
       const { linkedComputers, ...graphs } = await validateLegacyDataSnapshot(dataDir, source);
       await assertLegacyProcessesStopped([installDir]);
-      console.log(JSON.stringify({ migrationAvailable: false, observedLegacyProcesses: 'stopped', graphs, linkedComputers,
-        notice: 'This read-only observation holds no lock. Migration is not yet available, and the installation and data were not changed.' }, null, 2));
+      console.log(JSON.stringify({ migrationAvailable: true, observedLegacyProcesses: 'stopped', graphs, linkedComputers,
+        notice: 'This read-only observation holds no lock and changed no files. Before migrating, close DI on every computer using this data and confirm that it is stopped. Migration performs its own checks and retains a backup.' }, null, 2));
       process.exit(0);
     }
     let preflight = '';
     try { await assertLegacyProcessesStopped([installDir]); }
     catch (error) { preflight = error instanceof Error ? ` ${error.message}.` : ''; }
-    throw new Error(`Migration for existing installations is not available yet.${preflight} No installation or data files were changed.`);
+    throw new Error(`This installation already exists. Update it from DI home, or use the installer migration option for an older installation.${preflight} No installation or data files were changed.`);
   }
   if (migrationPreflight) throw new Error('No existing installation was found for migration preflight.');
   const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
@@ -124,6 +153,9 @@ if (versioned) {
   } catch { throw new Error('The package release trust configuration is invalid.'); }
   initialId = await stageReleaseDirectory(installDir, source, initialRelease);
   for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs', 'local-release-state.mjs']) await fs.copyFile(path.join(source, 'scripts', file), path.join(installDir, file));
+  // Legacy shortcuts use these paths; old login entries must not reconnect.
+  await fs.writeFile(path.join(installDir, 'local-home.mjs'), "process.argv.splice(2, 0, 'home'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
+  await fs.writeFile(path.join(installDir, 'local-launcher.mjs'), "if (process.argv[2] === 'account-run') { console.error('Start connections manually from DI home or di-local.'); process.exit(1); }\nprocess.argv.splice(2, 0, 'command'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
   await fs.copyFile(path.join(source, 'release-trust.json'), path.join(installDir, 'release-trust.json'));
 } else {
 await fs.cp(path.join(source, 'dist'), path.join(installDir, 'dist'), { recursive: true });
@@ -220,3 +252,13 @@ if (process.platform === 'win32') {
   }
 }
 console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), desktop, dataDir, scratchDir, project, repoPath, retain, cacheSize, port, graphWorkerHeapMB, scipHeapMB }, null, 2));
+};
+if (stageRoot !== null) {
+  const { assertRecordedMigrationStage } = await import('./local-migration-swap.mjs');
+  await assertRecordedMigrationStage({ installDirectory: stageRoot, stageDirectory: installDir, dataDirectory: option('--data-dir', ''), scratchDirectory: option('--scratch-dir', ''), id: stageId });
+  await performInstall();
+} else {
+  const parent = path.dirname(installDir);
+  await fs.mkdir(parent, { recursive: true });
+  await withReleaseLease(parent, performInstall, 'migration');
+}

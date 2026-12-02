@@ -21,7 +21,7 @@ try {
   await assert.rejects(assertLegacyProcessesStopped([original]), /Close the old DI Workbench/);
   const attempt = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--versioned', '--no-registration', '--install-dir', original], { encoding: 'utf8', windowsHide: true });
   assert.notEqual(attempt.status, 0);
-  assert.match(attempt.stderr, /Migration for existing installations is not available yet/);
+  assert.match(attempt.stderr, /This installation already exists/);
   assert.match(attempt.stderr, /Close the old DI Workbench/);
   assert.equal(await readFile(path.join(original, 'sentinel'), 'utf8'), 'keep');
   await assert.rejects(access(path.join(root, 'data')), { code: 'ENOENT' });

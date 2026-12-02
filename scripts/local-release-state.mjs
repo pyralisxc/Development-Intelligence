@@ -8,6 +8,11 @@ import { createServer } from 'node:net';
 const versionName = /^[a-f0-9]{40}-[a-f0-9]{16}$/u;
 const stateName = 'release-state.json';
 export const BOOTSTRAP_API_VERSION = 1;
+export function migrationPathKey(root) {
+  if (!path.isAbsolute(root)) throw new Error('The migration path is invalid');
+  const resolved = path.resolve(root);
+  return createHash('sha256').update(process.platform === 'win32' ? resolved.toLowerCase() : resolved).digest('hex').slice(0, 20);
+}
 
 function statePath(root) { return path.join(root, stateName); }
 async function versionStore(root) {
