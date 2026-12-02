@@ -28,7 +28,7 @@ $found = $false
 $unknown = $false
 foreach ($item in @(Get-CimInstance Win32_Process -Filter "Name='node.exe'")) {
   if ($item.ProcessId -eq $self) { continue }
-  if ($null -eq $item.ExecutablePath -and $null -eq $item.CommandLine) { $unknown = $true; continue }
+  if ($null -eq $item.ExecutablePath -or $null -eq $item.CommandLine) { $unknown = $true }
   $haystack = (([string]$item.ExecutablePath) + ' ' + ([string]$item.CommandLine)).Replace('\\','/').ToLowerInvariant()
   foreach ($root in $scanRoots) { if ($haystack.Contains([string]$root)) { $found = $true; break } }
 }
@@ -43,7 +43,6 @@ if ($found) { [Console]::Out.Write('running') } elseif ($unknown) { [Console]::O
   } else if (process.platform === 'linux') {
     let entries;
     try { entries = await fs.readdir('/proc'); } catch { throw new Error('Could not verify whether the old DI installation is stopped'); }
-    const uid = process.getuid();
     for (const entry of entries) {
       if (!/^\d+$/u.test(entry) || Number(entry) === process.pid) continue;
       const base = `/proc/${entry}`;
@@ -52,7 +51,6 @@ if ($found) { [Console]::Out.Write('running') } elseif ($unknown) { [Console]::O
         const owner = /^Uid:\s+(\d+)/mu.exec(status);
         const name = /^Name:\s+(.*)$/mu.exec(status)?.[1] ?? '';
         if (!owner) throw new Error('missing owner');
-        if (Number(owner[1]) !== uid && Number(owner[1]) !== 0) continue;
         const command = await fs.readFile(`${base}/cmdline`, 'utf8');
         let executable = '';
         try { executable = await fs.readlink(`${base}/exe`); }
