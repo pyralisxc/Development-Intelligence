@@ -143,6 +143,14 @@ else if (process.argv[2] === 'detach') {
   const { envelope: artifactEnvelope, target: artifactTarget } = await createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: { ...publishEnv, DEVINT_RELEASE_BLOB_TOKEN: '' }, signer: fixtureSigner, verifier: fixtureVerifier });
   const artifactRelease = await fixtureVerifier(artifactEnvelope, artifactTarget);
   await verifyReleasePackage(file, artifactRelease);
+  const signedPayloads = [];
+  const conflictedSigner = async payloadBytes => { signedPayloads.push(payloadBytes.toString('utf8')); if (signedPayloads.length === 1) throw Object.assign(new Error('transparency conflict'), { code: 'TLOG_CREATE_ENTRY_ERROR', cause: { statusCode: 409 } }); return fixtureSigner(payloadBytes); };
+  const retried = await createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: publishEnv, signer: conflictedSigner, verifier: fixtureVerifier });
+  assert.equal(signedPayloads.length, 2); assert.notEqual(signedPayloads[0], signedPayloads[1]);
+  await fixtureVerifier(retried.envelope, retried.target);
+  let failures = 0;
+  await assert.rejects(createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: publishEnv, signer: async () => { failures++; throw Object.assign(new Error('denied'), { code: 'TLOG_CREATE_ENTRY_ERROR', cause: { statusCode: 403 } }); }, verifier: fixtureVerifier }), /denied/);
+  assert.equal(failures, 1);
   await writeFile(file, Buffer.concat([bytes, Buffer.from('changed')]));
   await assert.rejects(verifyReleasePackage(file, artifactRelease), /size/);
   await writeFile(file, bytes);
