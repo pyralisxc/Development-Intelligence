@@ -104,9 +104,9 @@ else if (process.argv[2] === 'detach') {
   await writeFile(file, Buffer.alloc(bytes.length, 0));
   await assert.rejects(verifyReleasePackage(file, verified));
   process.env.DEVINT_RELEASE_BLOB_TOKEN = 'test-only';
-  let issued;
+  let issued, readOptions;
   const storage = {
-    get: async () => ({ statusCode: 200, stream: new Response(JSON.stringify(envelope)).body }),
+    get: async (_path, options) => { readOptions = options; return { statusCode: 200, stream: new Response(JSON.stringify(envelope)).body }; },
     issueSignedToken: async options => { issued = options; return {}; },
     presignUrl: async (_token, options) => ({ presignedUrl: `https://blob.example/${options.pathname}` }),
   };
@@ -115,6 +115,22 @@ else if (process.argv[2] === 'detach') {
   assert.deepEqual(issued.operations, ['get']);
   assert.match(issued.pathname, new RegExp(`^releases/main/${process.platform}/${process.arch}/`));
   assert.ok(issued.validUntil - Date.now() <= 120_000);
+  assert.equal(readOptions.token, 'test-only');
+  const priorStore = process.env.DEVINT_RELEASE_BLOB_STORE_ID, priorGraphStore = process.env.BLOB_STORE_ID, priorGraphToken = process.env.BLOB_READ_WRITE_TOKEN;
+  try {
+    process.env.DEVINT_RELEASE_BLOB_STORE_ID = 'store_release123';
+    process.env.BLOB_STORE_ID = 'store_graph123'; process.env.BLOB_READ_WRITE_TOKEN = 'graph-token';
+    await latestLocalRelease('main', process.platform, process.arch, storage, async () => 'release-oidc');
+    assert.equal(readOptions.storeId, 'store_release123'); assert.equal(readOptions.oidcToken, 'release-oidc'); assert.equal(readOptions.token, undefined);
+    assert.equal(issued.storeId, 'store_release123'); assert.equal(issued.oidcToken, 'release-oidc'); assert.equal(issued.token, undefined);
+    readOptions = null;
+    await assert.rejects(latestLocalRelease('main', process.platform, process.arch, storage, async () => ''), /identity is unavailable/);
+    assert.equal(readOptions, null);
+    process.env.DEVINT_RELEASE_BLOB_STORE_ID = 'invalid';
+    await assert.rejects(latestLocalRelease('main', process.platform, process.arch, storage, async () => 'release-oidc'), /configuration is invalid/);
+  } finally {
+    for (const [name, value] of [['DEVINT_RELEASE_BLOB_STORE_ID', priorStore], ['BLOB_STORE_ID', priorGraphStore], ['BLOB_READ_WRITE_TOKEN', priorGraphToken]]) { if (value === undefined) delete process.env[name]; else process.env[name] = value; }
+  }
   await assert.rejects(latestLocalRelease('preview', process.platform, process.arch, storage), /does not match/);
   // Exercise conditional publication with out-of-order jobs using an isolated
   // in-memory store. Real provider acceptance remains a separate check.
