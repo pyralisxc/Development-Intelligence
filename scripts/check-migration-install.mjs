@@ -46,6 +46,8 @@ try {
   assert.equal(settings.dataDir, data); assert.equal(settings.scratchDir, scratch);
   const legacyCommand = spawnSync(process.execPath, [path.join(legacy, 'local-launcher.mjs'), 'history'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
   assert.equal(legacyCommand.status, 0, legacyCommand.stderr); assert.match(legacyCommand.stdout, /history-ok/);
+  const oldAutostart = spawnSync(process.execPath, [path.join(legacy, 'local-launcher.mjs'), 'account-run'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+  assert.notEqual(oldAutostart.status, 0); assert.match(oldAutostart.stderr, /Start connections manually/);
   await access(path.join(legacy, process.platform === 'win32' ? 'protocol-link.ps1' : 'protocol-link.sh'));
   home = spawn(process.execPath, [path.join(legacy, 'local-home.mjs'), '--print-url'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   const url = await new Promise((resolve, reject) => { home.stdout.once('data', chunk => resolve(String(chunk).trim())); home.once('error', reject); home.once('exit', () => reject(new Error('Migrated home exited early'))); });

@@ -21,7 +21,10 @@ async function prepareCandidate(source, stage, data, scratch) {
 async function compatibilityEntrypoints(stage) {
   // Existing shortcuts and protocol handlers point to these stable root paths.
   await fs.writeFile(path.join(stage, 'local-home.mjs'), "process.argv.splice(2, 0, 'home'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
-  await fs.writeFile(path.join(stage, 'local-launcher.mjs'), "process.argv.splice(2, 0, 'command'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
+  // Old login entries invoke this exact path with account-run. They may still
+  // exist after the swap, so never let that legacy entry start a connection.
+  // Explicit commands use the new di-local entry point instead.
+  await fs.writeFile(path.join(stage, 'local-launcher.mjs'), "if (process.argv[2] === 'account-run') { console.error('Start connections manually from DI home or di-local.'); process.exit(1); }\nprocess.argv.splice(2, 0, 'command'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
   if (process.platform === 'win32') {
     await fs.writeFile(path.join(stage, 'protocol-link.ps1'), 'param([string]$Link)\r\n& (Join-Path $PSScriptRoot "runtime\\node.exe") (Join-Path $PSScriptRoot "local-bootstrap.mjs") command protocol-link $Link\r\nRead-Host "Press Enter to close"\r\n', { flag: 'wx' });
   } else {
