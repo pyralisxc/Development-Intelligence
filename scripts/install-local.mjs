@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState } from './local-release-state.mjs';
+import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState, migrationPathKey } from './local-release-state.mjs';
 import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -32,6 +32,17 @@ if (recoverMigration) {
   const result = await recoverLegacySwap(installDir);
   console.log(JSON.stringify({ operation: 'migration-recovery', ...(result || { outcome: 'nothing-to-recover' }) }, null, 2));
   process.exit(0);
+}
+if (!migrate) {
+  let parent;
+  try { parent = await fs.realpath(path.dirname(installDir)); }
+  catch (error) { if (error.code !== 'ENOENT') throw error; }
+  if (parent) {
+    const canonicalRoot = path.join(parent, path.basename(installDir));
+    const journal = path.join(parent, `.di-migration-${migrationPathKey(canonicalRoot)}.json`);
+    const pending = await fs.lstat(journal).then(() => true, error => { if (error.code === 'ENOENT') return false; throw error; });
+    if (pending) throw new Error('A migration is incomplete. Run this installer with the recovery option before installing again. No installation or data files were changed.');
+  }
 }
 if (migrate) {
   const { migrateLegacyInstallation } = await import('./local-migration.mjs');

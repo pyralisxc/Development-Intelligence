@@ -1,7 +1,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
-import { withReleaseLease, readReleaseState, releaseDirectory, renameWithRetry } from './local-release-state.mjs';
+import { randomBytes } from 'node:crypto';
+import { withReleaseLease, readReleaseState, releaseDirectory, renameWithRetry, migrationPathKey } from './local-release-state.mjs';
 import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 import { createMigrationBackup, verifyMigrationBackup } from './local-migration-backup.mjs';
 import { validateLegacyDataSnapshot } from './local-legacy-data-check.mjs';
@@ -41,7 +41,7 @@ async function roots(installDirectory, id) {
   const requested = path.resolve(installDirectory), parent = await fs.realpath(path.dirname(requested));
   if (!same(parent, path.dirname(requested)) || requested === path.parse(requested).root) throw new Error('Choose an installation directory without a linked parent');
   const root = path.join(parent, path.basename(requested));
-  const key = createHash('sha256').update(normalize(root)).digest('hex').slice(0, 20), prefix = `.di-migration-${key}-${id}`;
+  const key = migrationPathKey(root), prefix = `.di-migration-${key}-${id}`;
   return { root, parent, stage: path.join(parent, `${prefix}-stage`), previous: path.join(parent, `${prefix}-previous`), journal: path.join(parent, `.di-migration-${key}.json`) };
 }
 export async function legacyMigrationPaths(installDirectory, id) { return roots(installDirectory, id); }

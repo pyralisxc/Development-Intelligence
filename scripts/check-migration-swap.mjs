@@ -105,6 +105,11 @@ try {
     assert.equal(child.status, 73, `${phase}: ${child.stderr}`);
     let result;
     if (phase === 'old-renamed') {
+      const ordinaryInstall = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--no-registration', '--install-dir', item.installDirectory], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
+      assert.notEqual(ordinaryInstall.status, 0);
+      assert.match(ordinaryInstall.stderr, /migration is incomplete/i);
+      await assert.rejects(access(item.installDirectory), { code: 'ENOENT' });
+      assert.equal(await readFile(path.join(item.paths.previous, 'legacy-marker'), 'utf8'), 'old installation');
       let command;
       for (let attempt = 0; ; attempt++) {
         command = spawnSync(process.execPath, [path.resolve('scripts/install-local.mjs'), '--recover-migration', '--install-dir', item.installDirectory], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
