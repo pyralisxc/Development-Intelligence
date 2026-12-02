@@ -58,6 +58,12 @@ try {
   const staging = await fixture('interrupted-staging');
   const interrupted = spawnSync(process.execPath, [path.resolve('scripts/check-migration-swap.mjs'), '--interrupt-staging', staging.installDirectory, staging.data, staging.id], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
   assert.equal(interrupted.status, 73, interrupted.stderr);
+  const stagedNode = path.join(staging.stageDirectory, 'runtime', process.platform === 'win32' ? 'node.exe' : 'node');
+  const orphan = spawn(stagedNode, ['-e', "console.log('ready');setInterval(()=>{},1000)"], { stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true });
+  try {
+    await new Promise((resolve, reject) => { orphan.stdout.once('data', resolve); orphan.once('error', reject); orphan.once('exit', () => reject(new Error('Staged process exited early'))); });
+    await assert.rejects(recover(staging.installDirectory), /Close the old DI Workbench/);
+  } finally { orphan.kill(); await new Promise(resolve => orphan.once('exit', resolve)); }
   const stagingRecovery = await recover(staging.installDirectory);
   assert.equal(stagingRecovery.outcome, 'restored');
   assert.equal(stagingRecovery.retainedStage, staging.stageDirectory);

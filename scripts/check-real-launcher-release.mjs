@@ -6,6 +6,7 @@ import path from 'node:path';
 import { stageReleaseDirectory, activateStagedRelease, rollbackRelease, readReleaseState } from './local-release-state.mjs';
 import { probeStagedRelease } from './local-release-probe.mjs';
 import { validateLegacyDataSnapshot } from './local-legacy-data-check.mjs';
+import { protect } from '../dist/src/accounts/localBrowserAuth.js';
 
 // Exercise the built application, rather than the tiny simulated server used
 // by the release-feed fixture. Everything lives in a disposable directory.
@@ -61,6 +62,10 @@ try {
   await assert.rejects(validateLegacyDataSnapshot(snapshot, source), /legacy graph schema/);
   manifest.graph.schemaVersion = originalSchema;
   await writeFile(manifestPath, JSON.stringify(manifest));
+  const accountDirectory = path.join(snapshot, 'account');
+  await mkdir(accountDirectory);
+  const protectedCredential = protect(JSON.stringify({ origin: 'https://preview.test', clientId: 'fixture-client', tokenEndpoint: 'https://issuer.test/token', refreshToken: 'fixture-refresh', computerId: 'fixture-computer', secret: 'fixture-secret' }));
+  await writeFile(path.join(accountDirectory, 'linked-account.json'), protectedCredential);
   const legacy = path.join(root, 'legacy');
   await mkdir(legacy);
   const legacySettings = JSON.parse(await readFile(path.join(app, 'local-settings.json'), 'utf8'));
@@ -71,13 +76,15 @@ try {
   const observed = JSON.parse(preflight.stdout);
   assert.equal(observed.migrationAvailable, false);
   assert.deepEqual(observed.graphs, { projects: 1, generations: 1 });
-  assert.equal(observed.linkedComputers, 0);
+  assert.equal(observed.linkedComputers, 1);
   assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'keep');
   const migration = spawnSync(process.execPath, [path.join(source, 'scripts', 'install-local.mjs'), '--migrate', '--confirm-quiescent', '--install-dir', legacy], { encoding: 'utf8', windowsHide: true, timeout: 900_000 });
   assert.equal(migration.status, 0, migration.stderr);
   const migrated = JSON.parse(migration.stdout);
   assert.equal(await readFile(path.join(migrated.previousInstallation, 'sentinel'), 'utf8'), 'keep');
-  assert.deepEqual(await validateLegacyDataSnapshot(migrated.dataBackup, source), { projects: 1, generations: 1, linkedComputers: 0 });
+  assert.deepEqual(await validateLegacyDataSnapshot(migrated.dataBackup, source), { projects: 1, generations: 1, linkedComputers: 1 });
+  assert.equal(await readFile(path.join(accountDirectory, 'linked-account.json'), 'utf8'), protectedCredential);
+  assert.equal(await readFile(path.join(migrated.dataBackup, 'account', 'linked-account.json'), 'utf8'), protectedCredential);
   const migratedHistory = spawnSync(process.execPath, [path.join(legacy, 'local-launcher.mjs'), 'history'], { encoding: 'utf8', windowsHide: true, timeout: 300_000 });
   assert.equal(migratedHistory.status, 0, migratedHistory.stderr);
   assert.equal(migratedHistory.stdout, originalHistory.stdout);
