@@ -151,6 +151,9 @@ else if (process.argv[2] === 'detach') {
   let failures = 0;
   await assert.rejects(createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: publishEnv, signer: async () => { failures++; throw Object.assign(new Error('denied'), { code: 'TLOG_CREATE_ENTRY_ERROR', cause: { statusCode: 403 } }); }, verifier: fixtureVerifier }), /denied/);
   assert.equal(failures, 1);
+  failures = 0;
+  await assert.rejects(createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: publishEnv, signer: async () => { failures++; throw Object.assign(new Error('persistent conflict'), { code: 'TLOG_CREATE_ENTRY_ERROR', cause: { statusCode: 409 } }); }, verifier: fixtureVerifier }), /persistent conflict/);
+  assert.equal(failures, 3);
   await writeFile(file, Buffer.concat([bytes, Buffer.from('changed')]));
   await assert.rejects(verifyReleasePackage(file, artifactRelease), /size/);
   await writeFile(file, bytes);
