@@ -246,6 +246,8 @@ Runtime snapshots:
 
 The versioned launcher and its release service are under development. The ordinary installer remains the supported path until migration of existing installations and the hosted release configuration have been verified. Do not enable release publication merely because a package build succeeds.
 
+In the candidate installer, a fresh Main or Preview release package selects the versioned launcher automatically. Existing installations are never overwritten by that path; a versioned installation updates from DI home, while an older installation requires the separate migration operation. Development bundles retain their development install mode but also refuse to overwrite an existing installation. This default does not authenticate the first package: initial distribution still needs a trusted delivery and verification path before release.
+
 DI home reports whether a connection process is running without claiming that the Workbench is reachable. The optional **Check Workbench** action contacts the selected linked account and reports whether that request succeeded; it does not start a computer connection, and a successful check describes only that moment.
 
 A software release track and a Workbench connection are independent choices. A fresh launcher selects Main; selecting Preview requires an explicit developer grant and an explicitly linked Main and Preview account. Signing in for Preview releases does not link or connect a computer. An installed release remains usable offline if that access is later revoked, but Preview download and activation check access again.

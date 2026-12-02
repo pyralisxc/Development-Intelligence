@@ -11,7 +11,7 @@ const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
 const migrate = args.includes('--migrate');
 const recoverMigration = args.includes('--recover-migration');
-const versioned = args.includes('--versioned') || migrate || recoverMigration;
+let versioned = args.includes('--versioned') || migrate || recoverMigration;
 const migrationPreflight = args.includes('--migration-preflight');
 const noRegistration = args.includes('--no-registration');
 const option = (name, fallback) => { const index = args.indexOf(name); return index < 0 ? fallback : args[index + 1] ?? (() => { throw new Error(`${name} needs a value`); })(); };
@@ -50,6 +50,20 @@ if (migrate) {
 let prior = {}, priorExists = false;
 try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); priorExists = true; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
+// Release packages enter the versioned launcher for fresh installs. Development
+// bundles keep their existing workflow; an existing install is never silently
+// migrated or overwritten by this path.
+if (!versioned) {
+  try {
+    const release = JSON.parse((await fs.readFile(path.join(source, 'release.json'), 'utf8')).replace(/^\uFEFF/u, ''));
+    versioned = release?.track !== 'development';
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const trustExists = await fs.access(path.join(source, 'release-trust.json')).then(() => true, missing => { if (missing.code === 'ENOENT') return false; throw missing; });
+    if (trustExists) throw new Error('The package release metadata is missing. No installation or data files were changed.');
+  }
+}
+if (!versioned && priorExists) throw new Error('This installation already exists. Update it from DI home, or use the installer migration option for an older installation. No installation or data files were changed.');
 const dataDir = path.resolve(option('--data-dir', prior.dataDir || path.join(appData, 'development-intelligence-data')));
 const scratchDir = path.resolve(option('--scratch-dir', prior.scratchDir || path.join(dataDir, 'scratch')));
 const requestedRepo = option('--repo-path', prior.repoPath || '');
@@ -89,7 +103,7 @@ if (versioned) {
     let preflight = '';
     try { await assertLegacyProcessesStopped([installDir]); }
     catch (error) { preflight = error instanceof Error ? ` ${error.message}.` : ''; }
-    throw new Error(`Migration for existing installations is not available yet.${preflight} No installation or data files were changed.`);
+    throw new Error(`This installation already exists. Update it from DI home, or use the installer migration option for an older installation.${preflight} No installation or data files were changed.`);
   }
   if (migrationPreflight) throw new Error('No existing installation was found for migration preflight.');
   const within = (parent, child) => { const relative = path.relative(parent, child); return !relative || (relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)); };
@@ -124,6 +138,9 @@ if (versioned) {
   } catch { throw new Error('The package release trust configuration is invalid.'); }
   initialId = await stageReleaseDirectory(installDir, source, initialRelease);
   for (const file of ['local-bootstrap.mjs', 'local-process-guard.mjs', 'local-release-state.mjs']) await fs.copyFile(path.join(source, 'scripts', file), path.join(installDir, file));
+  // Legacy shortcuts use these paths; old login entries must not reconnect.
+  await fs.writeFile(path.join(installDir, 'local-home.mjs'), "process.argv.splice(2, 0, 'home'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
+  await fs.writeFile(path.join(installDir, 'local-launcher.mjs'), "if (process.argv[2] === 'account-run') { console.error('Start connections manually from DI home or di-local.'); process.exit(1); }\nprocess.argv.splice(2, 0, 'command'); await import('./local-bootstrap.mjs');\n", { flag: 'wx' });
   await fs.copyFile(path.join(source, 'release-trust.json'), path.join(installDir, 'release-trust.json'));
 } else {
 await fs.cp(path.join(source, 'dist'), path.join(installDir, 'dist'), { recursive: true });
