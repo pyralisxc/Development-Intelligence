@@ -5,13 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { sign as signSigstore } from 'sigstore';
 import { verifyReleaseEnvelope } from './local-release-verification.mjs';
 
-// Run only in the release workflow. GitHub OIDC supplies the short-lived
-// signing identity; the dedicated release-store token never enters a package.
-export async function publishLocalRelease({ archive, metadataPath, env = process.env, storage = { get, put }, signer = signSigstore, verifier = verifyReleaseEnvelope }) {
-const token = env.DEVINT_RELEASE_BLOB_TOKEN?.trim();
+// GitHub OIDC supplies the short-lived signing identity. This also allows an
+// independently verifiable package artifact before a release store exists.
+export async function createLocalReleaseEnvelope({ archive, metadataPath, env = process.env, signer = signSigstore, verifier = verifyReleaseEnvelope }) {
 const ref = env.GITHUB_REF, revision = env.GITHUB_SHA;
 const sequence = Number(env.GITHUB_RUN_NUMBER);
-if (!archive || !metadataPath || !token || !['refs/heads/main', 'refs/heads/preview'].includes(ref) ||
+if (!archive || !metadataPath || !['refs/heads/main', 'refs/heads/preview'].includes(ref) ||
     !/^[a-f0-9]{40}$/u.test(revision ?? '') || !Number.isSafeInteger(sequence) || sequence < 1) throw new Error('Release job configuration is incomplete');
 const track = ref === 'refs/heads/main' ? 'main' : 'preview';
 const packageMetadata = JSON.parse((await fs.readFile(metadataPath, 'utf8')).replace(/^\uFEFF/u, ''));
@@ -30,13 +29,21 @@ if (!stat.isFile() || !Number.isSafeInteger(size) || size < 1 || size > 4 * 1024
 const hash = createHash('sha256');
 for await (const chunk of createReadStream(archive)) hash.update(chunk);
 const sha256 = hash.digest('hex');
-const prefix = `releases/${track}/${packageMetadata.platform}/${packageMetadata.architecture}`;
-const object = `${prefix}/${revision}-${sha256}.${packageMetadata.platform === 'win32' ? 'zip' : 'tar.gz'}`;
 const payload = Buffer.from(JSON.stringify({ format: 1, track, platform: packageMetadata.platform, architecture: packageMetadata.architecture,
   version: packageMetadata.version, sourceRevision: revision, minimumLauncher: packageMetadata.minimumLauncher, launcherVersion: packageMetadata.launcherVersion, minimumBootstrap: packageMetadata.minimumBootstrap, engineAPI: packageMetadata.engineAPI, launcherEngineMin: packageMetadata.launcherEngineMin, launcherEngineMax: packageMetadata.launcherEngineMax, data, sequence, sha256, size, issuedAt: Date.now(), expiresAt: Date.now() + 365 * 24 * 60 * 60_000 }));
 const envelope = { payload: payload.toString('base64url'), bundle: await signer(payload) };
 const target = { track, platform: packageMetadata.platform, architecture: packageMetadata.architecture, minimumSequence: 0, bootstrapVersion: Number.MAX_SAFE_INTEGER };
 await verifier(envelope, target);
+return { envelope, packageMetadata, track, sequence, revision, sha256, target };
+}
+
+// The dedicated release-store token never enters a package or envelope.
+export async function publishLocalRelease({ archive, metadataPath, env = process.env, storage = { get, put }, signer = signSigstore, verifier = verifyReleaseEnvelope }) {
+const token = env.DEVINT_RELEASE_BLOB_TOKEN?.trim();
+if (!token) throw new Error('Release job configuration is incomplete');
+const { envelope, packageMetadata, track, sequence, revision, sha256, target } = await createLocalReleaseEnvelope({ archive, metadataPath, env, signer, verifier });
+const prefix = `releases/${track}/${packageMetadata.platform}/${packageMetadata.architecture}`;
+const object = `${prefix}/${revision}-${sha256}.${packageMetadata.platform === 'win32' ? 'zip' : 'tar.gz'}`;
 
 // Immutable content-addressed objects may already exist during a retry.
 try { await storage.put(object, createReadStream(archive), { access: 'private', token, multipart: true, addRandomSuffix: false, allowOverwrite: false }); }

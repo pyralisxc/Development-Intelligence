@@ -67,11 +67,16 @@ jobs:
           NODE
           "$bundle/Install-Local.sh" --versioned --install-dir "$RUNNER_TEMP/di-versioned" --data-dir "$RUNNER_TEMP/di-versioned-data" --scratch-dir "$RUNNER_TEMP/di-versioned-scratch" --desktop-dir "$RUNNER_TEMP/di-versioned-shortcuts" --port 18997
           "$RUNNER_TEMP/di-versioned/di-local" account-status | grep -q 'not linked'
+      - name: Sign the release package artifact
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/preview'
+        run: node scripts/sign-local-package.mjs .package-build/local-linux/Development-Intelligence-Local-linux-*.tar.gz .package-build/local-linux/release.json
       - name: Preserve local Linux distribution
         uses: actions/upload-artifact@v4
         with:
           name: development-intelligence-local-linux-${{ github.event.pull_request.head.sha || github.sha }}
-          path: .package-build/local-linux/*.tar.gz
+          path: |
+            .package-build/local-linux/*.tar.gz
+            .package-build/local-linux/*.tar.gz.sigstore.json
           retention-days: 7
           if-no-files-found: error
       - name: Publish Preview release when configured

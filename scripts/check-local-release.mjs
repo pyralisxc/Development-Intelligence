@@ -11,7 +11,7 @@ import path from 'node:path';
 import { stageReleaseDirectory, initializeReleaseState, readReleaseState, activateStagedRelease, rollbackRelease, withReleaseLease, compatibleRelease } from './local-release-state.mjs';
 import { verifyReleaseEnvelope, verifyReleasePackage } from './local-release-verification.mjs';
 import { latestLocalRelease } from '../dist/src/accounts/releases.js';
-import { publishLocalRelease } from './publish-local-release.mjs';
+import { publishLocalRelease, createLocalReleaseEnvelope } from './publish-local-release.mjs';
 import { downloadRelease, extractRelease } from './local-release-download.mjs';
 import { prepareLocalRelease } from './local-release-prepare.mjs';
 import { applyPendingLocalRelease } from './local-release-apply.mjs';
@@ -140,6 +140,13 @@ else if (process.argv[2] === 'detach') {
   await writeFile(file, bytes);
   const publishEnv = { DEVINT_RELEASE_BLOB_TOKEN: 'test-only',
     GITHUB_REF: 'refs/heads/main', GITHUB_SHA: release.sourceRevision, GITHUB_RUN_NUMBER: '2' };
+  const { envelope: artifactEnvelope, target: artifactTarget } = await createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: { ...publishEnv, DEVINT_RELEASE_BLOB_TOKEN: '' }, signer: fixtureSigner, verifier: fixtureVerifier });
+  const artifactRelease = await fixtureVerifier(artifactEnvelope, artifactTarget);
+  await verifyReleasePackage(file, artifactRelease);
+  await writeFile(file, Buffer.concat([bytes, Buffer.from('changed')]));
+  await assert.rejects(verifyReleasePackage(file, artifactRelease), /size/);
+  await writeFile(file, bytes);
+  await assert.rejects(createLocalReleaseEnvelope({ archive: file, metadataPath: releaseFile, env: { ...publishEnv, GITHUB_REF: 'refs/heads/preview' }, signer: fixtureSigner, verifier: fixtureVerifier }), /identity/);
   await publishLocalRelease({ archive: file, metadataPath: releaseFile, env: publishEnv, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier });
   await Promise.all(['3', '4'].map(sequence => publishLocalRelease({ archive: file, metadataPath: releaseFiles.get(sequence), env: { ...publishEnv, GITHUB_RUN_NUMBER: sequence }, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier })));
   await publishLocalRelease({ archive: file, metadataPath: releaseFiles.get('1'), env: { ...publishEnv, GITHUB_RUN_NUMBER: '1' }, storage: publisherStore, signer: fixtureSigner, verifier: fixtureVerifier });
