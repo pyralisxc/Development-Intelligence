@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState, migrationPathKey } from './local-release-state.mjs';
+import { BOOTSTRAP_API_VERSION, stageReleaseDirectory, initializeReleaseState, migrationPathKey, withReleaseLease } from './local-release-state.mjs';
 import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 
 const source = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,6 +26,8 @@ const [nodeMajor, nodeMinor, nodePatch] = process.versions.node.split('.').map(N
 if (nodeMajor < 22 || (nodeMajor === 22 && (nodeMinor < 23 || (nodeMinor === 23 && nodePatch < 4))) || (nodeMajor === 23 && nodeMinor < 4)) throw new Error('Node.js 22.23.4 or 23.4 (or a later supported version) is required to install');
 const appData = process.platform === 'win32' ? process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local') : process.env.XDG_DATA_HOME || path.join(os.homedir(), '.local', 'share');
 const installDir = path.resolve(option('--install-dir', path.join(appData, 'development-intelligence-local')));
+const stageRoot = option('--migration-stage-root', null), stageId = option('--migration-stage-id', null);
+if ((stageRoot === null) !== (stageId === null) || (stageRoot !== null && (migrate || recoverMigration || migrationPreflight || !args.includes('--versioned') || !noRegistration || !args.includes('--data-dir') || !args.includes('--scratch-dir')))) throw new Error('The migration preparation options are invalid.');
 if ((migrate || recoverMigration) && ['--data-dir', '--scratch-dir', '--repo-path', '--project', '--desktop-dir', '--retain', '--cache-size', '--graph-worker-heap-mb', '--scip-heap-mb', '--port'].some(flag => args.includes(flag))) throw new Error('Migration preserves the existing settings; change them after migration instead.');
 if (recoverMigration) {
   const { recoverLegacySwap } = await import('./local-migration.mjs');
@@ -33,7 +35,7 @@ if (recoverMigration) {
   console.log(JSON.stringify({ operation: 'migration-recovery', ...(result || { outcome: 'nothing-to-recover' }) }, null, 2));
   process.exit(0);
 }
-if (!migrate) {
+async function checkPendingMigration() {
   let parent;
   try { parent = await fs.realpath(path.dirname(installDir)); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -58,6 +60,8 @@ if (migrate) {
   console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), dataDir: settings.dataDir, scratchDir: settings.scratchDir, ...result }, null, 2));
   process.exit(0);
 }
+const performInstall = async () => {
+await checkPendingMigration();
 let prior = {}, priorExists = false;
 try { prior = JSON.parse(await fs.readFile(path.join(installDir, 'local-settings.json'), 'utf8')); priorExists = true; }
 catch (error) { if (error.code !== 'ENOENT') throw error; }
@@ -248,3 +252,13 @@ if (process.platform === 'win32') {
   }
 }
 console.log(JSON.stringify({ installed: installDir, launcher: path.join(installDir, process.platform === 'win32' ? 'di-local.cmd' : 'di-local'), desktop, dataDir, scratchDir, project, repoPath, retain, cacheSize, port, graphWorkerHeapMB, scipHeapMB }, null, 2));
+};
+if (stageRoot !== null) {
+  const { assertRecordedMigrationStage } = await import('./local-migration-swap.mjs');
+  await assertRecordedMigrationStage({ installDirectory: stageRoot, stageDirectory: installDir, dataDirectory: option('--data-dir', ''), scratchDirectory: option('--scratch-dir', ''), id: stageId });
+  await performInstall();
+} else {
+  const parent = path.dirname(installDir);
+  await fs.mkdir(parent, { recursive: true });
+  await withReleaseLease(parent, performInstall, 'migration');
+}

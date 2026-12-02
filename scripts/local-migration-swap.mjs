@@ -141,6 +141,15 @@ export async function beginLegacyPreparationUnderLease(lease, { installDirectory
   await atomicFile(paths.journal, { format: 1, id, phase: 'staging', installDir: paths.root, dataDir: data, candidate: null, dataBackup: null }, true);
 }
 
+/** The isolated child runs while its parent holds the migration lease. It may
+ * only prepare the exact disposable paths recorded by that parent. */
+export async function assertRecordedMigrationStage({ installDirectory, stageDirectory, dataDirectory, scratchDirectory, id }) {
+  const paths = await roots(installDirectory, id), record = await journalAt(paths.root);
+  if (!record || record.value.id !== id || record.value.phase !== 'staging' ||
+      !same(path.resolve(stageDirectory), paths.stage) || !same(path.resolve(dataDirectory), `${paths.stage}-data`) ||
+      !same(path.resolve(scratchDirectory), `${paths.stage}-scratch`)) throw new Error('The migration preparation record is invalid');
+}
+
 /** Commit an already staged, gated candidate. The caller must have informed the
  * user to stop DI on every computer that can write this data directory. */
 export async function commitLegacySwap({ installDirectory, stageDirectory, id }, { progress = async () => {}, afterPhase = async () => {} } = {}) {

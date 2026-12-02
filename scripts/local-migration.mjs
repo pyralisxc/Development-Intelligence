@@ -8,9 +8,9 @@ import { assertLegacyProcessesStopped } from './local-legacy-preflight.mjs';
 const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
 const inside = (parent, child) => { const rel = path.relative(normalize(parent), normalize(child)); return !rel || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel)); };
 async function exists(file) { try { await fs.lstat(file); return true; } catch (error) { if (error.code === 'ENOENT') return false; throw error; } }
-async function prepareCandidate(source, stage, data, scratch) {
+async function prepareCandidate(source, stage, data, scratch, original, id) {
   const installer = path.join(source, 'scripts', 'install-local.mjs');
-  const child = spawn(process.execPath, [installer, '--versioned', '--no-registration', '--install-dir', stage, '--data-dir', data, '--scratch-dir', scratch], { stdio: 'ignore', windowsHide: true });
+  const child = spawn(process.execPath, [installer, '--versioned', '--no-registration', '--install-dir', stage, '--data-dir', data, '--scratch-dir', scratch, '--migration-stage-root', original, '--migration-stage-id', id], { stdio: 'ignore', windowsHide: true });
   const exit = await new Promise((resolve, reject) => {
     const timer = setTimeout(() => child.kill(), 15 * 60_000);
     child.once('error', error => { clearTimeout(timer); reject(error); });
@@ -65,7 +65,7 @@ export async function migrateLegacyInstallation({ installDirectory, sourceDirect
     await beginLegacyPreparationUnderLease(lease, { installDirectory: paths.root, dataDirectory: data, id });
     for (const directory of temporary) { await fs.mkdir(directory); created.push(directory); }
     await progress({ phase: 'preparing' });
-    await prepareCandidate(source, paths.stage, dummyData, dummyScratch);
+    await prepareCandidate(source, paths.stage, dummyData, dummyScratch, paths.root, id);
     await compatibilityEntrypoints(paths.stage);
     await fs.writeFile(path.join(paths.stage, '.di-migration-pending'), JSON.stringify({ format: 1, id }), { flag: 'wx', mode: 0o600 });
     result = await commitLegacySwapUnderLease(lease, { installDirectory: paths.root, stageDirectory: paths.stage, id }, { progress });
