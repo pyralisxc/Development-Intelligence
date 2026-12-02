@@ -22,13 +22,14 @@ async function saveReleaseCredentials(home: string, credentials: ReleaseCredenti
 }
 
 /** Preview release sign-in is independent of computer linking and connection. */
-export async function signInPreviewReleases(home: string, workbench: string, openVerification?: (url: string) => void): Promise<void> {
+export async function signInPreviewReleases(home: string, workbench: string, openVerification?: (url: string) => void, signal?: AbortSignal): Promise<void> {
   await authorizeInBrowser(workbench, openVerification, async (origin, config, discovery, tokens) => {
-    const response = await fetch(new URL('/account/releases/access', origin), { headers: { authorization: `Bearer ${tokens.access_token}` }, redirect: 'error', signal: AbortSignal.timeout(20_000) });
+    const timeout = AbortSignal.timeout(20_000);
+    const response = await fetch(new URL('/account/releases/access', origin), { headers: { authorization: `Bearer ${tokens.access_token}` }, redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     if (!response.ok || (await response.json() as { allowed?: boolean }).allowed !== true) throw new Error('This Preview account is not linked to an owner-granted Main developer account');
-    await withDirectoryLock(path.join(home, '.release-credential.lock'), () => saveReleaseCredentials(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token }));
+    await withDirectoryLock(path.join(home, '.release-credential.lock'), () => { signal?.throwIfAborted(); return saveReleaseCredentials(home, { origin, clientId: config.clientId, tokenEndpoint: discovery.token_endpoint, refreshToken: tokens.refresh_token }); });
     return 'Preview release sign-in complete. Return to the DI launcher.';
-  });
+  }, signal);
 }
 
 export async function signOutPreviewReleases(home: string): Promise<void> {

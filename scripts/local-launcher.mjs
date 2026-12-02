@@ -6,6 +6,13 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createServer } from 'node:net';
 
+// A launcher window can request cancellation without killing this process
+// while it owns the credential lock. Disconnect also cancels an orphaned flow.
+const releaseSignInAbort = new AbortController();
+if (process.argv[2] === 'release-signin' && process.send) {
+  process.on('message', message => { if (message?.type === 'cancel-signin') releaseSignInAbort.abort(new Error('Sign-in cancelled')); });
+  process.once('disconnect', () => releaseSignInAbort.abort(new Error('Sign-in cancelled')));
+}
 const launcherHome = path.dirname(fileURLToPath(import.meta.url));
 const home = process.env.DEVINT_ENGINE_ROOT || launcherHome;
 const settingsPath = path.join(process.env.DEVINT_INSTALL_ROOT || home, 'local-settings.json');
@@ -104,7 +111,7 @@ if (command === 'release-signin' || command === 'release-signout' || command ===
     await accountOperation(() => account.signInPreviewReleases(releaseAccountRoot, origin, url => {
       const opener = process.platform === 'win32' ? spawn('rundll32.exe', ['url.dll,FileProtocolHandler', url], { detached: true, stdio: 'ignore', windowsHide: true }) : spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
       opener.on('error', () => console.error('Could not open the browser for sign-in.')); opener.unref();
-    }));
+    }, releaseSignInAbort.signal));
     console.log('Preview release account signed in.');
   } else if (command === 'release-signout') { await accountOperation(() => account.signOutPreviewReleases(releaseAccountRoot)); console.log('Preview release account signed out on this computer.'); }
   else { const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8')); const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); if (trust.format !== 2 || origin !== workbenchOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service'); console.log(`Preview developer access is available at ${origin}.`); }

@@ -18,21 +18,23 @@ export function protect(text: string, decrypt = false): string {
   if (result.status !== 0 || !result.stdout) throw new Error('Could not access this Windows user’s protected credential store');
   return result.stdout;
 }
-export async function postForm(url: string, form: Record<string, string>): Promise<any> {
-  const response = await fetch(trustedUrl(url), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'error', signal: AbortSignal.timeout(30_000) });
+export async function postForm(url: string, form: Record<string, string>, signal?: AbortSignal): Promise<any> {
+  const timeout = AbortSignal.timeout(30_000);
+  const response = await fetch(trustedUrl(url), { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(form), redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
   const result = await response.json() as any;
   if (!response.ok && !result.error) throw new Error(`Authorization request failed (${response.status})`);
   return result;
 }
 /** Use a verified provider and loopback PKCE flow for a local account operation. */
 export async function authorizeInBrowser(workbench: string, openVerification: ((url: string) => void) | undefined,
-  complete: (origin: string, config: { issuer: string; clientId: string }, discovery: Discovery, tokens: any) => Promise<string>): Promise<void> {
+  complete: (origin: string, config: { issuer: string; clientId: string }, discovery: Discovery, tokens: any) => Promise<string>, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
   const origin = trustedUrl(workbench, true).origin;
-  const configResponse = await fetch(new URL('/account/client-config', origin), { redirect: 'error' });
+  const configResponse = await fetch(new URL('/account/client-config', origin), { redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) });
   if (!configResponse.ok) throw new Error('This Workbench does not yet offer computer linking');
   const config = await configResponse.json() as { issuer: string; clientId: string };
   const issuer = trustedUrl(config.issuer);
-  const discoveryResponse = await fetch(new URL('/.well-known/openid-configuration', issuer), { redirect: 'error' });
+  const discoveryResponse = await fetch(new URL('/.well-known/openid-configuration', issuer), { redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000) });
   if (!discoveryResponse.ok) throw new Error('Clerk authorization discovery failed');
   const discovery = await discoveryResponse.json() as Discovery;
   for (const endpoint of [discovery.authorization_endpoint, discovery.token_endpoint]) {
@@ -63,13 +65,18 @@ export async function authorizeInBrowser(workbench: string, openVerification: ((
   });
   await new Promise<void>((resolve, reject) => { callback.once('error', reject); callback.listen(49177, '127.0.0.1', () => { callback.off('error', reject); resolve(); }); });
   const timer = setTimeout(() => rejectCode(new Error('Sign-in timed out; start again')), 10 * 60_000);
+  const cancel = () => rejectCode(new Error('Sign-in cancelled'));
+  signal?.addEventListener('abort', cancel, { once: true });
   try {
+    if (signal?.aborted) cancel();
     const authorization = trustedUrl(discovery.authorization_endpoint);
     authorization.search = new URLSearchParams({ client_id: config.clientId, response_type: 'code', redirect_uri: redirectUri, scope: 'openid profile offline_access', state, code_challenge: challenge, code_challenge_method: 'S256' }).toString();
-    console.log('Continue sign-in in your browser.');
-    openVerification(authorization.href);
+    if (!signal?.aborted) {
+      console.log('Continue sign-in in your browser.');
+      openVerification(authorization.href);
+    }
     const code = await codePromise;
-    const tokens = await postForm(discovery.token_endpoint, { client_id: config.clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier });
+    const tokens = await postForm(discovery.token_endpoint, { client_id: config.clientId, grant_type: 'authorization_code', code, redirect_uri: redirectUri, code_verifier: verifier }, signal);
     if (tokens.error || !tokens.access_token || !tokens.refresh_token) throw new Error(`Authorization did not complete: ${tokens.error || 'missing credentials'}`);
     const message = await complete(origin, config, discovery, tokens);
     callbackResponse?.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
@@ -77,5 +84,9 @@ export async function authorizeInBrowser(workbench: string, openVerification: ((
   } catch (error) {
     if (callbackResponse && !callbackResponse.headersSent) { callbackResponse.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); callbackResponse.end('Sign-in did not complete. Return to DI and try again.'); }
     throw error;
-  } finally { clearTimeout(timer); callback.close(); }
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+    await new Promise<void>(resolve => callback.close(() => resolve()));
+  }
 }

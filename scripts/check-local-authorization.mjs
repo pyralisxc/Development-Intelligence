@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, access, rm, mkdir, copyFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, access, rm, mkdir, copyFile, writeFile, readFile } from 'node:fs/promises';
 import { spawn, spawnSync } from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
@@ -12,13 +12,17 @@ const root = await mkdtemp(path.join(os.tmpdir(), 'di-auth-check-'));
 const nativeFetch = globalThis.fetch;
 let linked = 0;
 let granted = true;
+let heldAccess;
 globalThis.fetch = async (input, init = {}) => {
   const url = new URL(input);
   if (url.origin === 'http://127.0.0.1:49177') return nativeFetch(input, init);
   if (url.pathname === '/account/client-config') return Response.json({ issuer: 'https://issuer.test', clientId: 'client' });
   if (url.pathname === '/.well-known/openid-configuration') return Response.json({ authorization_endpoint: 'https://issuer.test/authorize', token_endpoint: 'https://issuer.test/token' });
   if (url.pathname === '/token') return Response.json({ access_token: 'access', refresh_token: 'refresh', expires_in: 3600 });
-  if (url.pathname === '/account/releases/access') return Response.json({ allowed: granted });
+  if (url.pathname === '/account/releases/access') {
+    if (heldAccess) { heldAccess.entered(); return { ok: true, json: () => heldAccess.response }; }
+    return Response.json({ allowed: granted });
+  }
   if (url.pathname === '/account/workspace') { linked++; return Response.json({ computer: { id: 'id', name: 'Test computer' }, secret: 'secret' }); }
   throw new Error(`Unexpected endpoint ${url.pathname}`);
 };
@@ -37,6 +41,30 @@ try {
   assert.equal(credential.accessToken, 'access');
   granted = false;
   await assert.rejects(checkPreviewReleaseAccess(release), /access is unavailable or has been removed/);
+  const existingCredential = await readFile(path.join(release, 'preview-release-account.json'), 'utf8');
+  const cancellation = new AbortController();
+  let opened;
+  const browserOpened = new Promise(resolve => { opened = resolve; });
+  const waiting = signInPreviewReleases(release, 'https://preview.test', () => opened(), cancellation.signal);
+  await browserOpened;
+  cancellation.abort();
+  await assert.rejects(waiting, /Sign-in cancelled/);
+  assert.equal(await readFile(path.join(release, 'preview-release-account.json'), 'utf8'), existingCredential);
+  await assert.rejects(access(path.join(release, '.release-credential.lock')), { code: 'ENOENT' });
+  granted = true;
+  let entered, respond;
+  const accessEntered = new Promise(resolve => { entered = resolve; });
+  const accessResponse = new Promise(resolve => { respond = resolve; });
+  heldAccess = { entered, response: accessResponse };
+  const duringAccess = new AbortController();
+  const checking = signInPreviewReleases(release, 'https://preview.test', open, duringAccess.signal);
+  await accessEntered;
+  duringAccess.abort();
+  respond({ allowed: true });
+  await assert.rejects(checking);
+  heldAccess = null;
+  assert.equal(await readFile(path.join(release, 'preview-release-account.json'), 'utf8'), existingCredential);
+  await assert.rejects(access(path.join(release, '.release-credential.lock')), { code: 'ENOENT' });
   await signOutPreviewReleases(release);
   await assert.rejects(access(path.join(release, 'preview-release-account.json')));
   granted = false;

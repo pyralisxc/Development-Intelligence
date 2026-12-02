@@ -18,7 +18,7 @@ try {
  await writeFile(path.join(source,'release.json'),JSON.stringify(old));await writeFile(path.join(source,'package.json'),'{"type":"module"}');
  await writeFile(path.join(source,'dist/src/graphCli.js'),'');await writeFile(path.join(source,'dist/src/http.js'),"import {createServer} from 'node:http';export function createDevelopmentIntelligenceServer(){return createServer((_q,r)=>r.end('ok'))}");
  await writeFile(path.join(source,'dist/src/accounts/localComputer.js'),"export async function previewReleaseAccountOrigin(){throw Object.assign(Error('missing'),{code:'ENOENT'})}");
- await writeFile(path.join(source,'dist/launcher/release-auth.mjs'),"import {existsSync} from 'node:fs'; export async function previewReleaseAccountOrigin(){throw Object.assign(Error('missing'),{code:'ENOENT'})} export async function signInPreviewReleases(){if(existsSync(process.env.DI_TEST_RELEASE_HOLD_PATH)) await new Promise(()=>{}); throw Error('fixture private details')} export async function signOutPreviewReleases(){}");
+ await writeFile(path.join(source,'dist/launcher/release-auth.mjs'),"import {existsSync} from 'node:fs'; export async function previewReleaseAccountOrigin(){throw Object.assign(Error('missing'),{code:'ENOENT'})} export async function signInPreviewReleases(_home,_origin,_open,signal){if(existsSync(process.env.DI_TEST_RELEASE_HOLD_PATH)) await new Promise((_,reject)=>{if(signal.aborted)reject(Error('cancelled'));else signal.addEventListener('abort',()=>reject(Error('cancelled')),{once:true})}); throw Error('fixture private details')} export async function signOutPreviewReleases(){}");
  await copyFile(process.execPath,path.join(source,'runtime',process.platform==='win32'?'node.exe':'node'));
  const scripts=['local-home.mjs','local-launcher.mjs','local-release-task.mjs','local-release-prepare.mjs','local-release-apply.mjs','local-release-probe.mjs','local-release-state.mjs','local-release-verification.mjs','local-release-download.mjs','local-uninstall-helper.mjs'];
  for(const name of scripts)await copyFile(path.join('scripts',name),path.join(source,'scripts',name));
@@ -48,7 +48,8 @@ try {
  response=await fetch(url,{method:'POST',headers,body:'action=release-signin'});assert.equal(response.status,200);
  response=await fetch(url,{method:'POST',headers,body:'action=release-signout'});assert.equal(response.status,400);
  response=await fetch(url,{method:'POST',headers,body:'action=release-signin-cancel'});assert.equal(response.status,200);
- assert.match(await (await fetch(url)).text(),/Preview sign-in cancelled/);
+ let cancelledPage='';for(let attempt=0;attempt<100;attempt++){cancelledPage=await (await fetch(url)).text();if(cancelledPage.includes('Preview sign-in cancelled'))break;await new Promise(r=>setTimeout(r,100))}
+ assert.match(cancelledPage,/Preview sign-in cancelled/);
  response=await fetch(url,{method:'POST',headers,body:'action=release-signout'});assert.equal(response.status,200);
  response=await fetch(url,{method:'POST',headers,body:'action=release-download'});assert.equal(response.status,200);
  async function waitState(state){for(let i=0;i<600;i++){let x;try{x=JSON.parse(await readFile(path.join(app,'release-operation.json'),'utf8'))}catch{}if(x?.state===state)return x;if(x?.state==='failed')throw Error(x.message);await new Promise(r=>setTimeout(r,100))}throw Error('Timed out waiting for '+state)}
