@@ -111,8 +111,8 @@ if (versioned) {
       const { validateLegacyDataSnapshot } = await import('./local-legacy-data-check.mjs');
       const { linkedComputers, ...graphs } = await validateLegacyDataSnapshot(dataDir, source);
       await assertLegacyProcessesStopped([installDir]);
-      console.log(JSON.stringify({ migrationAvailable: false, observedLegacyProcesses: 'stopped', graphs, linkedComputers,
-        notice: 'This read-only observation holds no lock. Migration is not yet available, and the installation and data were not changed.' }, null, 2));
+      console.log(JSON.stringify({ migrationAvailable: true, observedLegacyProcesses: 'stopped', graphs, linkedComputers,
+        notice: 'This read-only observation holds no lock and changed no files. Before migrating, close DI on every computer using this data and confirm that it is stopped. Migration performs its own checks and retains a backup.' }, null, 2));
       process.exit(0);
     }
     let preflight = '';
