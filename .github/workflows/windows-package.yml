@@ -128,11 +128,19 @@ jobs:
             [IO.File]::WriteAllBytes($metadata, $originalMetadata)
             if ($null -eq $originalTrust) { Remove-Item -LiteralPath $trust -Force -ErrorAction SilentlyContinue } else { [IO.File]::WriteAllBytes($trust, $originalTrust) }
           }
+      - name: Sign the release package artifact
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/preview'
+        shell: pwsh
+        run: |
+          node scripts/sign-local-package.mjs .package-build/local-windows/Development-Intelligence-Local-win-x64.zip .package-build/local-windows/Development-Intelligence-Local/release.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Preserve local Windows distribution
         uses: actions/upload-artifact@v4
         with:
           name: development-intelligence-local-windows-${{ github.event.pull_request.head.sha || github.sha }}
-          path: .package-build/local-windows/*.zip
+          path: |
+            .package-build/local-windows/*.zip
+            .package-build/local-windows/*.zip.sigstore.json
           retention-days: 7
           if-no-files-found: error
       - name: Publish Preview release when configured
