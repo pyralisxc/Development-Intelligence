@@ -246,6 +246,8 @@ Runtime snapshots:
 
 The versioned launcher and its release service are under development. The ordinary installer remains the supported path until migration of existing installations and the hosted release configuration have been verified. Do not enable release publication merely because a package build succeeds.
 
+DI home reports whether a connection process is running without claiming that the Workbench is reachable. The optional **Check Workbench** action contacts the selected linked account and reports whether that request succeeded; it does not start a computer connection, and a successful check describes only that moment.
+
 A software release track and a Workbench connection are independent choices. A fresh launcher selects Main; selecting Preview requires an explicit developer grant and an explicitly linked Main and Preview account. Signing in for Preview releases does not link or connect a computer. An installed release remains usable offline if that access is later revoked, but Preview download and activation check access again.
 
 The launcher verifies a Sigstore bundle against the repository's immutable GitHub ID, exact workflow, branch and commit. It verifies the downloaded package's signed size and SHA-256 before staging it. The publishing workflows use GitHub's short-lived workload identity and a dedicated private release Blob store; they do not need a persistent signing key. The Preview and Main stores and their workflow credentials must be separate. The account service uses a short-lived read URL for a single package. GitHub secrets and Vercel environment variables must never be bundled into an installer.

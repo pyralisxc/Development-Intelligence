@@ -24,7 +24,11 @@ try {
   await writeFile(path.join(source, 'dist/src/http.js'), "import {createServer} from 'node:http'; export function createDevelopmentIntelligenceServer(){return createServer((_q,r)=>r.end('ok'))}");
   await writeFile(path.join(source, 'dist/src/intelligence/localGraphStore.js'), 'export async function localSourceGraphHistory(){}; export async function readLocalSourceGraph(){}');
   await writeFile(path.join(source, 'dist/src/types.js'), 'export const GRAPH_SCHEMA_VERSION=2');
-  await writeFile(path.join(source, 'dist/src/accounts/localComputer.js'), 'export async function completePendingUnlink(){return true}');
+  await writeFile(path.join(source, 'dist/src/accounts/localComputer.js'), `import {readFile} from 'node:fs/promises'; import path from 'node:path';
+    export async function completePendingUnlink(){return true}
+    export async function accountComputerIdentity(home){return JSON.parse(await readFile(path.join(home,'linked-account.json'),'utf8'))}
+    export async function accountWorkbenchOrigin(home){return (await accountComputerIdentity(home)).origin}
+    export async function computerHeartbeat(home){await accountComputerIdentity(home);await readFile(path.join(home,'reachable'));console.log('fixture is linked; connection is paused.')}`);
   await writeFile(path.join(source, 'dist/launcher/release-auth.mjs'), "export async function previewReleaseAccountOrigin(){throw Object.assign(Error('missing'),{code:'ENOENT'})}");
   await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ installDir: legacy, dataDir: data, scratchDir: scratch, desktopDir: path.join(root, 'shortcuts'), retain: 3, cacheSize: 3, port: 18787 }));
   await writeFile(path.join(legacy, 'legacy-marker'), 'keep old installation');
@@ -48,10 +52,16 @@ try {
   assert.equal(legacyCommand.status, 0, legacyCommand.stderr); assert.match(legacyCommand.stdout, /history-ok/);
   const oldAutostart = spawnSync(process.execPath, [path.join(legacy, 'local-launcher.mjs'), 'account-run'], { encoding: 'utf8', windowsHide: true, timeout: 30_000 });
   assert.notEqual(oldAutostart.status, 0); assert.match(oldAutostart.stderr, /Start connections manually/);
+  const account = path.join(data, 'account'); await mkdir(account);
+  await writeFile(path.join(account, 'linked-account.json'), JSON.stringify({ origin: 'https://preview.test', computerId: 'fixture' }));
   await access(path.join(legacy, process.platform === 'win32' ? 'protocol-link.ps1' : 'protocol-link.sh'));
   home = spawn(process.execPath, [path.join(legacy, 'local-home.mjs'), '--print-url'], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
   const url = await new Promise((resolve, reject) => { home.stdout.once('data', chunk => resolve(String(chunk).trim())); home.once('error', reject); home.once('exit', () => reject(new Error('Migrated home exited early'))); });
-  const page = await fetch(url); assert.equal(page.status, 200); assert.match(await page.text(), /Local Workbench/);
+  const page = await fetch(url); assert.equal(page.status, 200); const html = await page.text(); assert.match(html, /Local Workbench/); assert.match(html, /Check Workbench/);
+  const check = () => fetch(url, { method: 'POST', headers: { origin: new URL(url).origin, 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ action: 'check', origin: 'https://preview.test' }) });
+  const offline = await check(); assert.equal(offline.status, 400); assert.doesNotMatch(await offline.text(), /Workbench reached/);
+  await writeFile(path.join(account, 'reachable'), 'yes');
+  const online = await check(); assert.equal(online.status, 200); assert.match(await online.text(), /Workbench reached/);
   await fetch(url, { method: 'POST', headers: { origin: new URL(url).origin, 'content-type': 'application/x-www-form-urlencoded' }, body: 'action=close' });
   await new Promise(resolve => home.once('exit', resolve)); home = null;
   const leftovers = await readdir(root);

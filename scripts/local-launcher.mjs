@@ -117,7 +117,7 @@ if (command === 'release-signin' || command === 'release-signout' || command ===
   else { const trust = JSON.parse(await fs.readFile(path.join(process.env.DEVINT_INSTALL_ROOT || home, 'release-trust.json'), 'utf8')); const origin = await account.checkPreviewReleaseAccess(releaseAccountRoot); if (trust.format !== 2 || origin !== workbenchOrigin(trust.previewOrigin)) throw new Error('Preview sign-in belongs to a different release service'); console.log(`Preview developer access is available at ${origin}.`); }
   process.exit(0);
 }
-if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
+if (command === 'protocol-link' || command === 'link' || command === 'account-status' || command === 'account-check-workbench' || command === 'account-pause' || command === 'account-unlink' || command === 'account-run' || command === 'account-autostart' || command === 'unlink-local') {
   const account = await import(pathToFileURL(path.join(home, 'dist', 'src', 'accounts', 'localComputer.js')).href);
   const at = args.indexOf('--workbench');
   if (at >= 0 && !args[at + 1]) throw new Error('Provide a Workbench URL after --workbench.');
@@ -154,6 +154,7 @@ if (command === 'protocol-link' || command === 'link' || command === 'account-st
     try { await account.computerHeartbeat(stateDir); }
     catch (error) { if (error.code === 'ENOENT') console.log('This installation is not linked to a Workbench.'); else throw error; }
   }
+  else if (command === 'account-check-workbench') await account.computerHeartbeat(stateDir);
   else if (command === 'account-pause') await account.pauseLocalComputer(stateDir);
   else if (command === 'account-unlink') await account.unlinkComputer(stateDir);
   else if (command === 'account-autostart') {
