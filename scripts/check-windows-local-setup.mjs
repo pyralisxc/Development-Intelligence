@@ -85,6 +85,17 @@ if ($env:DI_SETUP_TEST_FAIL -eq '1') { exit 17 }
     const settings = JSON.parse(await readFile(path.join(app, 'local-settings.json'), 'utf8'));
     assert.ok(state.current); assert.equal(settings.dataDir, data); assert.equal(settings.scratchDir, scratchDir);
     console.log('The real Preview package installed through the unsigned setup into disposable locations.');
+    const legacy = path.join(root, 'legacy install'), legacyData = path.join(root, 'legacy-data');
+    await mkdir(legacy); await mkdir(legacyData);
+    await writeFile(path.join(legacy, 'local-settings.json'), JSON.stringify({ installDir: legacy, dataDir: legacyData, scratchDir: path.join(root, 'legacy-scratch') }));
+    await writeFile(path.join(legacy, 'sentinel'), 'preserve');
+    const inspected = spawnSync(actual, [], { input: `2\n${legacy}\n`, encoding: 'utf8', windowsHide: true, timeout: 900_000,
+      env: { ...process.env, TEMP: scratch, TMP: scratch } });
+    assert.equal(inspected.status, 0, inspected.stderr);
+    assert.match(inspected.stdout, /"migrationAvailable"\s*:\s*true/);
+    assert.match(inspected.stdout, /holds no lock/i);
+    assert.equal(await readFile(path.join(legacy, 'sentinel'), 'utf8'), 'preserve');
+    console.log('The real packaged setup inspected an existing installation without changing it.');
   }
   console.log('Windows setup preserves user-created files, propagates failures, and rejects unsafe archives.');
 } finally {
