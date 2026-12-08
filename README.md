@@ -300,3 +300,6 @@ For owner-scoped GitHub use, `DEVINT_GITHUB_ALLOWED_OWNERS` authorizes canonical
 
 It must not define project-specific semantic ontologies, product intent, source-authority maps, or analyzer branches keyed by project identity.
 
+## Agent plugin
+
+A private Git-installable plugin (usage skill, `AGENTS.md` snippet and MCP connection for Claude Code, Codex and Cursor) lives in `plugins/development-intelligence/`; see its README for install and the smoke test.
