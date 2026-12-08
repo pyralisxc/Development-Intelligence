@@ -1,0 +1,12 @@
+{
+  "name": "development-intelligence",
+  "interface": { "displayName": "Development Intelligence" },
+  "plugins": [
+    {
+      "name": "development-intelligence",
+      "source": { "source": "local", "path": "./plugins/development-intelligence" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Developer Tools"
+    }
+  ]
+}

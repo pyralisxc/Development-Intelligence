@@ -1,0 +1,7 @@
+{
+  "name": "development-intelligence",
+  "owner": { "name": "Pyralis" },
+  "plugins": [
+    { "name": "development-intelligence", "source": "plugins/development-intelligence", "description": "Development Intelligence MCP connection and tool-usage skill (private use)." }
+  ]
+}

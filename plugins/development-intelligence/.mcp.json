@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "development-intelligence": {
+      "type": "http",
+      "url": "${DEVINT_URL}/mcp",
+      "headers": { "Authorization": "Bearer ${DEVINT_TOKEN}" }
+    }
+  }
+}
